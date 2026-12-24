@@ -117,15 +117,15 @@ async def collect(preference, experiment):
 
 async def run(preference, rounds, seed):
     import numpy as np
-    from deep_jit.adaptive.coreai_probe import rt
+    from deep_jit.adaptive import coreai_probe
     from deep_jit.coreai import Graph, Runtime
 
     jit = Runtime(device=preference)
     deps = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in
-            (Path(__file__), Path(__file__).parents[2] / "deep_jit/adaptive/coreai_probe.py")}
+            (Path(__file__), Path(coreai_probe.__file__))}
 
     layers, x = parameters(seed)
-    binding = rt.NDArray(x)
+    binding = coreai_probe.rt.NDArray(x)
 
     async def open_graph(blocks, name, setup):
         start = now()

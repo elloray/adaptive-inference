@@ -6,7 +6,7 @@ from pathlib import Path
 
 from deep_jit.adaptive.hardware import publish
 
-BASE = Path(__file__).parent
+BASE = Path(__file__).resolve().parent
 
 
 def read(path):

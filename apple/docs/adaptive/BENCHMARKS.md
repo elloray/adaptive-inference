@@ -39,7 +39,7 @@ Use the existing model environment with PyTorch, Transformers, Tokenizers and Sa
 ```sh
 export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-python -B -m unittest discover -s tests/adaptive -v
+python -B -m unittest discover -s apple/tests/adaptive -v
 python -B -m examples.adaptive.validate --output build/boundaries.json
 python -B -m deep_jit.adaptive inspect "$SHARED_MODELS" "$HOME/.cache/huggingface/hub"
 python -B -m deep_jit.adaptive generate "$LOCAL_HF_QWEN2" '解释一下量子力学' \
