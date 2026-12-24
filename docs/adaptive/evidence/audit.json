@@ -1,0 +1,180 @@
+{
+  "optimization_commit": "4022f2c87f40f3c2fe0c5f9d48e16d828d42a1ff",
+  "sha256": {
+    "m4-20261224/windows.csv": "1b605f9b577261dcd46dcca0c35cf5fc9d3c8208ad4797964ec432484da3db3d",
+    "m4-long-20261224/initial.csv": "97ab44f2426a9975364f76ccf63c90ded62d6a9caaf0a3f11d495f857dacd1f0",
+    "calibrate-decoder-2048.json": "048d2e41808eadbbb7e4f5e2a838a6880a1d25d03f183815504ff152f10abdb7",
+    "evaluate-decoder-2048.json": "575e4b052b234515d94ed695f8cafc251833270729f5eba75903eb5d3d014eaf",
+    "calibrate-encoder-1024.json": "79ce814ec8b8fad4b85be1d6e0ec1db5ad54a6cad1b3139dc6ceb7244970fe24",
+    "evaluate-encoder-1024.json": "410a6e99217c1249b301ac198dfe0a4e6dcef5f2e2abe48b07b89f27685b2cf9"
+  },
+  "optimization_windows": 198,
+  "raw_power_groups": 65,
+  "replayed_plans": 3,
+  "long_context_initial": {
+    "gpu": {
+      "candidates": 6,
+      "failed": 0
+    },
+    "ane": {
+      "candidates": 28,
+      "failed": 22
+    }
+  },
+  "verified_groups": 65,
+  "total_windows": 393,
+  "evaluation_medians": {
+    "ablation/evaluate-decoder-33/request16/ane/full": {
+      "ms": 12.104717873286523,
+      "chip_mj": 90.35152627051748
+    },
+    "ablation/evaluate-decoder-33/request16/ane/gated": {
+      "ms": 21.301844492282203,
+      "chip_mj": 156.0693461543761
+    },
+    "ablation/evaluate-decoder-33/request16/gpu/full": {
+      "ms": 16.712111433541093,
+      "chip_mj": 230.7515758052287
+    },
+    "ablation/evaluate-encoder-513/encode/ane/dynamic": {
+      "ms": 4.816001362856836,
+      "chip_mj": 32.74140172514296
+    },
+    "ablation/evaluate-encoder-513/encode/ane/fused": {
+      "ms": 2.9149288805560896,
+      "chip_mj": 24.094541485308437
+    },
+    "ablation/evaluate-encoder-513/encode/ane/heads": {
+      "ms": 2.9386634598745967,
+      "chip_mj": 23.31248444911182
+    },
+    "ablation/evaluate-encoder-513/encode/ane/hq128": {
+      "ms": 2.847433375617937,
+      "chip_mj": 25.45744034731848
+    },
+    "ablation/evaluate-encoder-513/encode/ane/hq256": {
+      "ms": 2.8662095082367376,
+      "chip_mj": 23.47513742415638
+    },
+    "ablation/evaluate-encoder-513/encode/ane/hq512": {
+      "ms": 2.890000389646631,
+      "chip_mj": 23.996703867514046
+    },
+    "ablation/evaluate-encoder-513/encode/ane/multi": {
+      "ms": 3.6870730471836737,
+      "chip_mj": 29.143794101781584
+    },
+    "ablation/evaluate-encoder-513/encode/ane/original": {
+      "ms": 3.7386131319478504,
+      "chip_mj": 27.54634834536716
+    },
+    "ablation/evaluate-encoder-513/encode/ane/q128": {
+      "ms": 3.40124160478202,
+      "chip_mj": 25.727538947258658
+    },
+    "ablation/evaluate-encoder-513/encode/ane/q256": {
+      "ms": 3.6441631569995296,
+      "chip_mj": 24.138257115536103
+    },
+    "ablation/evaluate-encoder-513/encode/ane/q512": {
+      "ms": 3.688632041939687,
+      "chip_mj": 26.823236480417755
+    },
+    "ablation/evaluate-encoder-513/encode/default/original": {
+      "ms": 6.637051025218954,
+      "chip_mj": 69.35931279388542
+    },
+    "ablation/evaluate-encoder-513/encode/gpu/original": {
+      "ms": 8.015228009782732,
+      "chip_mj": 63.762340100119594
+    },
+    "backend/evaluate-decoder-2048/request16/ane/explicit": {
+      "ms": 61.41617932625002,
+      "chip_mj": 432.35659049993114
+    },
+    "backend/evaluate-decoder-2048/request16/ane/full": {
+      "ms": 484.80515821138397,
+      "chip_mj": 3848.4825335633996
+    },
+    "backend/evaluate-decoder-2048/request16/ane/gated": {
+      "ms": 100.13205838913564,
+      "chip_mj": 493.72637845761557
+    },
+    "backend/evaluate-decoder-2048/request16/gpu/explicit": {
+      "ms": 55.180958300715666,
+      "chip_mj": 767.4003903510196
+    },
+    "backend/evaluate-decoder-2048/request16/gpu/full": {
+      "ms": 505.0179690151708,
+      "chip_mj": 5695.33108680877
+    },
+    "backend/evaluate-decoder-2048/request16/gpu/gated": {
+      "ms": 57.01211333022608,
+      "chip_mj": 794.1377576703361
+    },
+    "backend/evaluate-decoder-2048/request16/gpu/slice": {
+      "ms": 57.2855511430784,
+      "chip_mj": 724.5316339512686
+    },
+    "backend/evaluate-encoder-1024/encode/ane/dynamic": {
+      "ms": 8.337974103536302,
+      "chip_mj": 76.00379618841764
+    },
+    "backend/evaluate-encoder-1024/encode/ane/fused": {
+      "ms": 5.315777036177355,
+      "chip_mj": 41.23975895521288
+    },
+    "backend/evaluate-encoder-1024/encode/ane/heads": {
+      "ms": 4.974487208600662,
+      "chip_mj": 38.74888428030202
+    },
+    "backend/evaluate-encoder-1024/encode/ane/original": {
+      "ms": 8.014180307276547,
+      "chip_mj": 66.51640333321907
+    },
+    "backend/evaluate-encoder-1024/encode/gpu/dynamic": {
+      "ms": 8.38920480335934,
+      "chip_mj": 72.68075201496876
+    },
+    "backend/evaluate-encoder-1024/encode/gpu/fused": {
+      "ms": 10.222246339699083,
+      "chip_mj": 153.24857492064658
+    },
+    "backend/evaluate-encoder-1024/encode/gpu/heads": {
+      "ms": 9.796585520252403,
+      "chip_mj": 149.56336585233885
+    },
+    "backend/evaluate-encoder-1024/encode/gpu/original": {
+      "ms": 10.181317488523437,
+      "chip_mj": 151.4512745272858
+    },
+    "decoder-retry/evaluate-decoder-33/request16/ane/explicit": {
+      "ms": 13.360432212163383,
+      "chip_mj": 95.0201503596639
+    },
+    "decoder-retry/evaluate-decoder-33/request16/ane/fixed": {
+      "ms": 13.304204229012576,
+      "chip_mj": 91.22362582528945
+    },
+    "decoder-retry/evaluate-decoder-33/request16/ane/full": {
+      "ms": 12.34037703813048,
+      "chip_mj": 88.754566169394
+    },
+    "decoder-retry/evaluate-decoder-33/request16/ane/gated": {
+      "ms": 21.24368510772719,
+      "chip_mj": 129.86302812213793
+    },
+    "decoder-retry/evaluate-decoder-33/request16/ane/split_channels": {
+      "ms": 13.806957015687408,
+      "chip_mj": 95.99012365592502
+    },
+    "decoder-retry/evaluate-decoder-33/request16/ane/split_heads": {
+      "ms": 13.734461492476091,
+      "chip_mj": 100.46132290302204
+    },
+    "decoder-retry/evaluate-decoder-33/request16/gpu/full": {
+      "ms": 16.41509976270456,
+      "chip_mj": 210.67638992560194
+    }
+  }
+}

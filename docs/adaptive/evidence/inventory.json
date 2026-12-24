@@ -1,0 +1,80 @@
+{
+  "cache": "fresh",
+  "created_at": "2026-12-24T11:21:48.881320+00:00",
+  "fingerprint": "1e7d603e1fcb1da787b512a8bb977b6dfc3945c0280b7cbd364915243695f638",
+  "identity": {
+    "ane": {
+      "coreml_available": true,
+      "cores": 16
+    },
+    "arch": "arm64",
+    "build": "26A434",
+    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "cpu": {
+      "hw.optional.arm.FEAT_BF16": 1,
+      "hw.optional.arm.FEAT_DotProd": 1,
+      "hw.optional.arm.FEAT_FP16": 1,
+      "hw.optional.arm.FEAT_I8MM": 1,
+      "hw.optional.neon": 1,
+      "hw.physicalcpu": 10,
+      "logical": 10,
+      "machdep.cpu.brand_string": "Apple M4"
+    },
+    "driver": "unknown",
+    "frameworks": {
+      "Accelerate": "Accelerate 1.11",
+      "CoreAI": "1",
+      "CoreML": "3600.25.2",
+      "Metal": "382.5.3"
+    },
+    "kernel": "Darwin Kernel Version 27.0.0: Tue Aug 11 21:02:57 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T8132",
+    "metal": {
+      "architecture": "applegpu_g16g",
+      "available": 1,
+      "max_buffer_bytes": 9534832640,
+      "max_threads_x": 1024,
+      "metal3": true,
+      "name": "Apple M4",
+      "recommended_working_set_bytes": 12713115648,
+      "unified_memory": true
+    },
+    "os": "27.0.1",
+    "packages": {
+      "coreai-core": "1.0.0",
+      "mlx": "missing",
+      "mlx-lm": "missing",
+      "numpy": "2.5.5",
+      "psutil": "7.2.2",
+      "torch": "missing",
+      "transformers": "missing"
+    },
+    "physical_bytes": 17179869184,
+    "probes": {
+      "apple.m": "ff057e42bdf2b51098afaabb01a15c3259f591548354eaa40d206d6a9d0719c8",
+      "coreai_probe.py": "3120d48a1adfaf71bf2ee3834c0d1665c4f65450ee6a894430835b72176f5a6e",
+      "hardware.py": "56fd90915c0619cfb8f0a753009d325b4b62653c87962addf9e2a6839602e893"
+    },
+    "python": "3.12.12",
+    "schema": 1,
+    "sdk": "27.3",
+    "swift": "Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)",
+    "system": "Darwin",
+    "thread_limit": "default"
+  },
+  "live": {
+    "available_bytes_estimate": 6000001024,
+    "load_average": [
+      3.8154296875,
+      3.2841796875,
+      3.1025390625
+    ],
+    "power_w": "unknown",
+    "pressure": "unknown",
+    "sampled_at": "2026-12-24T11:21:47.596591+00:00",
+    "system_free_percent": 71,
+    "temperature_c": "unknown",
+    "thermal_state": "nominal"
+  },
+  "measurements": {},
+  "rounds": 0
+}
