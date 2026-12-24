@@ -6,7 +6,7 @@ Each row names a hypothesis and an exit test. Independent correctness work can p
 |---|---|---|
 | 0 · audit | Prior measurements can be reproduced without another large sweep | Recompute archived windows and failure counts, replicate the isolated SDK smoke, map integration points and limits |
 | 1 · profiling | Execution checks give more useful capability data than device names | No-download profile CLI, fresh resource readings, versioned cache invalidation, serialized synchronized CPU, Metal and preferred Core AI probes with reference checks and raw times |
-| 2 · baseline | A local R1-Distill-Qwen checkpoint fits the budget | Offline tokenizer and safetensors, prefill then single-token decode, KV/logits against full recomputation, streamed text, cold/warm timing and MLX-LM where installed |
+| 2 · baseline | A future user-selected local checkpoint fits the budget | Offline tokenizer and safetensors, prefill then single-token decode, KV/logits against full recomputation, streamed text, cold/warm timing and MLX-LM where installed |
 | 3 · adapters | A common completion contract preserves correctness | Compare supported CPU, GPU and ANE-preferred graphs against one reference. Record unsupported combinations and failures |
 | 4 · specialization | Reuse can amortize compilation | Typed captured graph, shape propagation, cache identity, deduplication, bounded eviction and compile failure tests |
 | 5 · switching | Capacity can change without replay | Exercise every derived boundary, prompt jumps, distinct batches and sessions, masks, positions, OOM, fallback and switching peaks |

@@ -38,6 +38,8 @@ def report(evidence, out, *, request=None, layers=None, profile=None):
     if (evidence / "m5-history.json").exists():
         data["m5"] = read(evidence / "m5-history.json")
     for key, path in (("request", request), ("layers", layers), ("profile", profile)):
+        if path is None and key != "request" and (evidence / (key + ".json")).exists():
+            path = evidence / (key + ".json")
         if path:
             data[key] = read(path)
     if request:

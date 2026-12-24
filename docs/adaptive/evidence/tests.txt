@@ -1,5 +1,5 @@
 Skipping import of cpp extensions due to incompatible torch version. Please upgrade to torch >= 2.11.0 (found 2.9.0).
-W1224 19:39:49.611000 67000 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
+W1224 20:18:55.653000 73244 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
 test_compiled_hot_switch_boundaries (test_engine.DenseTests.test_compiled_hot_switch_boundaries) ... <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyPacked has no __module__ attribute
 <frozen importlib._bootstrap>:241: DeprecationWarning: builtin type SwigPyObject has no __module__ attribute
 ok
@@ -8,10 +8,11 @@ test_failure_fallback_and_oom (test_engine.DenseTests.test_failure_fallback_and_
 test_greedy_reference (test_engine.DenseTests.test_greedy_reference) ... ok
 test_late_compile_dedup_and_eviction (test_engine.DenseTests.test_late_compile_dedup_and_eviction) ... ok
 test_paged_prefix_dialogue_and_isolation (test_engine.DenseTests.test_paged_prefix_dialogue_and_isolation) ... ok
+test_running_session_picks_up_late_real_graph (test_engine.DenseTests.test_running_session_picks_up_late_real_graph) ... ok
 test_sessions_share_a_budget_and_release_pages (test_engine.DenseTests.test_sessions_share_a_budget_and_release_pages) ... ok
 test_stable_softmax_with_extreme_inputs_and_masked_tail (test_engine.DenseTests.test_stable_softmax_with_extreme_inputs_and_masked_tail) ... ok
 test_stream_and_cli (test_engine.DenseTests.test_stream_and_cli) ... Skipping import of cpp extensions due to incompatible torch version. Please upgrade to torch >= 2.11.0 (found 2.9.0).
-W1224 19:39:52.239000 67014 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
+W1224 20:18:57.813000 73262 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
 ok
 test_inventory (test_engine.ModelTests.test_inventory) ... ok
 test_no_implicit_device_or_download (test_engine.ModelTests.test_no_implicit_device_or_download) ... ok
@@ -22,6 +23,7 @@ test_failed_publication_preserves_previous (test_hardware.ProfileTests.test_fail
 test_invalidation_and_fresh_resources (test_hardware.ProfileTests.test_invalidation_and_fresh_resources) ... ok
 test_linear_fit (test_hardware.ProfileTests.test_linear_fit) ... ok
 test_malformed_and_tampered (test_hardware.ProfileTests.test_malformed_and_tampered) ... ok
+test_partial_layer_results_are_retained_but_not_qualified (test_hardware.ProfileTests.test_partial_layer_results_are_retained_but_not_qualified) ... ok
 test_queued_measurement_is_opt_in (test_hardware.ProfileTests.test_queued_measurement_is_opt_in) ... Waiting for <test-directory>/lock
 Waiting for <test-directory>/lock
 Waiting for <test-directory>/lock
@@ -30,7 +32,7 @@ test_request_trace_preserves_clock_and_filters_earlier_jobs (test_hardware.Profi
 test_summary_separates_first_token_and_decode (test_hardware.ProfileTests.test_summary_separates_first_token_and_decode) ... ok
 
 ----------------------------------------------------------------------
-Ran 19 tests in 6.010s
+Ran 21 tests in 4.874s
 
 OK
 sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute

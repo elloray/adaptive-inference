@@ -25,6 +25,11 @@ with sync_playwright() as pw:
         for option in page.locator("#case option").all():
             page.select_option("#case", option.get_attribute("value"))
             assert page.locator("#historical tbody tr").count()
+        if page.locator("#probes").is_visible():
+            assert page.locator("#probeRows tbody tr").count()
+        if page.locator("#stack").is_visible():
+            assert page.locator("#layerRows tbody tr").count() or page.locator("#failures").inner_text()
+            page.locator("#stack").screenshot(path=str(path.with_name(f"stack-{width}.png")))
         assert not errors, errors
         page.close()
         print("passed", width)

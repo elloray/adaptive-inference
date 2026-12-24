@@ -102,7 +102,20 @@ def fit(rows):
                 median_gap_per_removed_call_ns=median(gaps))
 
 
-async def run(root, preference, rounds, seed):
+async def collect(preference, experiment):
+    """Keep earlier observations when an SDK call or a later depth fails."""
+    result = dict(requested=preference, planned="unknown", actual="unknown",
+                  setup=[], rows=[], qualified=False)
+    try:
+        await experiment(result["setup"], result["rows"])
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+    result.update(fit=fit(result["rows"]), qualified=True)
+    return result
+
+
+async def run(preference, rounds, seed):
     import numpy as np
     from deep_jit.adaptive.coreai_probe import rt
     from deep_jit.coreai import Graph, Runtime
@@ -113,9 +126,8 @@ async def run(root, preference, rounds, seed):
 
     layers, x = parameters(seed)
     binding = rt.NDArray(x)
-    setup, rows = [], []
 
-    async def open_graph(blocks, name):
+    async def open_graph(blocks, name, setup):
         start = now()
         weights = {f"{i}.{key}": w for i, block in enumerate(blocks)
                    for key, w in zip(("qkv", "out", "up", "down"), block)}
@@ -140,31 +152,32 @@ async def run(root, preference, rounds, seed):
             raise ValueError("invalid output")
         return elapsed, y.astype(np.float32)
 
-    single = []
-    for depth in DEPTHS:
-        while len(single) < depth:
-            i = len(single)
-            single.append(await open_graph([layers[i]], "layer" + str(i)))
-        fused = [await open_graph(layers[:depth], "depth" + str(depth))] if depth > 1 else single
-        expected = reference(x, layers[:depth])
-        row = dict(depth=depth, separate_ns=[], fused_ns=[], max_abs=0., max_relative_l2=0.)
-        for r in range(-1, rounds):
-            pair = [("separate", single), ("fused", fused)]
-            for mode, stack in (pair if r % 2 == 0 else pair[::-1]):
-                elapsed, out = await forward(stack)
-                delta = out - expected
-                error = float(np.linalg.norm(delta) / np.linalg.norm(expected))
-                if not error < .005:
-                    raise ValueError(f"{mode} depth {depth}: relative L2 {error}")
-                row["max_abs"] = max(row["max_abs"], float(np.max(np.abs(delta))))
-                row["max_relative_l2"] = max(row["max_relative_l2"], error)
-                if r < 0:
-                    row[mode + "_first_ns"] = elapsed
-                else:
-                    row[mode + "_ns"].append(elapsed)
-        rows.append(row)
-    return dict(requested=preference, planned="unknown", actual="unknown",
-                setup=setup, rows=rows, fit=fit(rows))
+    async def experiment(setup, rows):
+        single = []
+        for depth in DEPTHS:
+            while len(single) < depth:
+                i = len(single)
+                single.append(await open_graph([layers[i]], "layer" + str(i), setup))
+            fused = [await open_graph(layers[:depth], "depth" + str(depth), setup)] if depth > 1 else single
+            expected = reference(x, layers[:depth])
+            row = dict(depth=depth, separate_ns=[], fused_ns=[], max_abs=0., max_relative_l2=0.)
+            for r in range(-1, rounds):
+                pair = [("separate", single), ("fused", fused)]
+                for mode, stack in (pair if r % 2 == 0 else pair[::-1]):
+                    elapsed, out = await forward(stack)
+                    delta = out - expected
+                    error = float(np.linalg.norm(delta) / np.linalg.norm(expected))
+                    if not error < .005:
+                        raise ValueError(f"{mode} depth {depth}: relative L2 {error}")
+                    row["max_abs"] = max(row["max_abs"], float(np.max(np.abs(delta))))
+                    row["max_relative_l2"] = max(row["max_relative_l2"], error)
+                    if r < 0:
+                        row[mode + "_first_ns"] = elapsed
+                    else:
+                        row[mode + "_ns"].append(elapsed)
+            rows.append(row)
+
+    return await collect(preference, experiment)
 
 
 def benchmark(rounds, seed):
@@ -182,15 +195,15 @@ def benchmark(rounds, seed):
                 env.pop("USE_LOCAL_COREAI", None)
                 result["results"][device] = worker(
                     [sys.executable, "-B", "-m", "examples.adaptive.layers", "--worker",
-                     device, work, str(rounds), str(seed)], env=env)
+                     device, str(rounds), str(seed)], env=env)
         result["finished_at"] = datetime.now(timezone.utc).isoformat()
     return result
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
-        _, _, device, work, rounds, seed = sys.argv
-        print(json.dumps(asyncio.run(run(Path(work), device, int(rounds), int(seed)))))
+        _, _, device, rounds, seed = sys.argv
+        print(json.dumps(asyncio.run(run(device, int(rounds), int(seed)))))
     else:
         parser = argparse.ArgumentParser()
         parser.add_argument("--rounds", type=int, default=15)

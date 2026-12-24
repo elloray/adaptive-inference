@@ -1,0 +1,295 @@
+{
+  "coreai": "1.0.0",
+  "finished_at": "2026-12-24T12:16:39.226529+00:00",
+  "heads": 4,
+  "live": {
+    "available_bytes_estimate": 6272679936,
+    "load_average": [
+      2.22119140625,
+      2.81005859375,
+      3.0888671875
+    ],
+    "power_w": "unknown",
+    "pressure": "unknown",
+    "sampled_at": "2026-12-24T12:16:36.395465+00:00",
+    "system_free_percent": 72,
+    "temperature_c": "unknown",
+    "thermal_state": "unknown"
+  },
+  "numpy": "2.5.5",
+  "os": "macOS-27.0.1-arm64-arm-64bit",
+  "results": {
+    "ane": {
+      "error": "exit 1:  ^^^^^^^^^^^^^^^^\n  File \"/opt/homebrew/Cellar/python@3.12/3.12.12_1/Frameworks/Python.framework/Versions/3.12/lib/python3.12/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/homebrew/Cellar/python@3.12/3.12.12_1/Frameworks/Python.framework/Versions/3.12/lib/python3.12/asyncio/base_events.py\", line 691, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"<worktree>/examples/adaptive/layers.py\", line 158, in run\n    raise ValueError(f\"{mode} depth {depth}: relative L2 {error}\")\nValueError: fused depth 2: relative L2 0.005030147731304169\n"
+    },
+    "gpu": {
+      "actual": "unknown",
+      "fit": {
+        "estimated_increment_ns": 82362.24347826088,
+        "estimated_intercept_ns": 686433.0869565217,
+        "median_gap_per_removed_call_ns": 489209.0,
+        "residual_ns": [
+          -101336.3304347826,
+          43758.42608695652,
+          111700.93913043477,
+          -54123.03478260874
+        ]
+      },
+      "planned": "unknown",
+      "requested": "gpu",
+      "rows": [
+        {
+          "depth": 1,
+          "fused_first_ns": 504769208,
+          "fused_ns": [
+            733166,
+            667459,
+            596375,
+            632958,
+            736792,
+            688750,
+            731791,
+            729750,
+            635083,
+            651625,
+            697333,
+            629667,
+            644459,
+            669625,
+            583833
+          ],
+          "max_abs": 0.002251744270324707,
+          "max_relative_l2": 0.00045694969594478607,
+          "separate_first_ns": 961708,
+          "separate_ns": [
+            740750,
+            719667,
+            665625,
+            936208,
+            731417,
+            687125,
+            750458,
+            867584,
+            722625,
+            1414375,
+            708125,
+            734208,
+            706250,
+            642167,
+            647459
+          ]
+        },
+        {
+          "depth": 2,
+          "fused_first_ns": 2137458,
+          "fused_ns": [
+            984666,
+            879000,
+            940166,
+            894916,
+            813666,
+            975791,
+            880291,
+            897000,
+            879250,
+            878958,
+            836917,
+            890542,
+            907000,
+            950625,
+            1021458
+          ],
+          "max_abs": 0.005137205123901367,
+          "max_relative_l2": 0.0006549252429977059,
+          "separate_first_ns": 2325208,
+          "separate_ns": [
+            1531000,
+            1289333,
+            2445708,
+            1418792,
+            1263042,
+            1452000,
+            1370500,
+            1384125,
+            1433041,
+            1357750,
+            1438167,
+            1258292,
+            1467208,
+            1372291,
+            1346875
+          ]
+        },
+        {
+          "depth": 4,
+          "fused_first_ns": 2894708,
+          "fused_ns": [
+            1136625,
+            1131917,
+            1168333,
+            1166000,
+            1215042,
+            1185583,
+            1308833,
+            974792,
+            962083,
+            933125,
+            903125,
+            879792,
+            919375,
+            1127583,
+            929958
+          ],
+          "max_abs": 0.008397102355957031,
+          "max_relative_l2": 0.0008994280942715704,
+          "separate_first_ns": 4332000,
+          "separate_ns": [
+            2472083,
+            2495958,
+            2565292,
+            2793500,
+            2680750,
+            2467833,
+            2363250,
+            2260041,
+            2196708,
+            2164500,
+            2270083,
+            2139459,
+            2185125,
+            2393750,
+            2171541
+          ]
+        },
+        {
+          "depth": 8,
+          "fused_first_ns": 4154791,
+          "fused_ns": [
+            1774833,
+            2307333,
+            1363208,
+            1244333,
+            1291208,
+            1228458,
+            1292375,
+            1278625,
+            1319250,
+            1330292,
+            1269209,
+            1185792,
+            1263542,
+            1198291,
+            1331958
+          ],
+          "max_abs": 0.011348724365234375,
+          "max_relative_l2": 0.0010893578873947263,
+          "separate_first_ns": 9673208,
+          "separate_ns": [
+            5947834,
+            5549291,
+            6161042,
+            5315583,
+            4790208,
+            4931708,
+            4502875,
+            4453417,
+            4802833,
+            4520166,
+            4837084,
+            4774000,
+            4505708,
+            4699917,
+            4778333
+          ]
+        }
+      ],
+      "setup": [
+        {
+          "build_publish_ns": 13686458,
+          "load_ns": 52515208,
+          "name": "layer0",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 6874417,
+          "load_ns": 30634375,
+          "name": "layer1",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 8481458,
+          "load_ns": 35673083,
+          "name": "depth2",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 6968292,
+          "load_ns": 32309167,
+          "name": "layer2",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 6687750,
+          "load_ns": 28738333,
+          "name": "layer3",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 11976083,
+          "load_ns": 51095667,
+          "name": "depth4",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 7635959,
+          "load_ns": 30832375,
+          "name": "layer4",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 7229625,
+          "load_ns": 29359084,
+          "name": "layer5",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 7075875,
+          "load_ns": 28146459,
+          "name": "layer6",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 7017709,
+          "load_ns": 30367625,
+          "name": "layer7",
+          "origin": "build",
+          "recovered": false
+        },
+        {
+          "build_publish_ns": 19729667,
+          "load_ns": 78593625,
+          "name": "depth8",
+          "origin": "build",
+          "recovered": false
+        }
+      ]
+    }
+  },
+  "rounds": 15,
+  "seed": 203,
+  "shape": [
+    1,
+    64,
+    1,
+    8
+  ]
+}

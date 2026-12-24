@@ -104,3 +104,19 @@ class ProfileTests(unittest.TestCase):
         events = json.loads((self.root / "trace.json").read_text())["traceEvents"]
         self.assertEqual([(r["ts"], r["dur"]) for r in events], [(21, 5.4), (20, 2)])
         self.assertEqual(len((self.root / "steps.csv").read_text().splitlines()), 2)
+
+    def test_partial_layer_results_are_retained_but_not_qualified(self):
+        import asyncio
+        from examples.adaptive.layers import collect
+
+        async def fail_at_second_depth(setup, rows):
+            setup.append(dict(name="layer0"))
+            rows.append(dict(depth=1))
+            raise ValueError("depth 2 failed")
+
+        result = asyncio.run(collect("ane", fail_at_second_depth))
+        self.assertEqual(result["rows"], [{"depth": 1}])
+        self.assertEqual(result["setup"], [{"name": "layer0"}])
+        self.assertFalse(result["qualified"])
+        self.assertIn("depth 2 failed", result["error"])
+        self.assertNotIn("fit", result)

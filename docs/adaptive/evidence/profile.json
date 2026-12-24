@@ -1,0 +1,299 @@
+{
+  "cache": "fresh",
+  "created_at": "2026-12-24T12:16:34.188414+00:00",
+  "fingerprint": "1e7d603e1fcb1da787b512a8bb977b6dfc3945c0280b7cbd364915243695f638",
+  "identity": {
+    "ane": {
+      "coreml_available": true,
+      "cores": 16
+    },
+    "arch": "arm64",
+    "build": "26A434",
+    "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+    "cpu": {
+      "hw.optional.arm.FEAT_BF16": 1,
+      "hw.optional.arm.FEAT_DotProd": 1,
+      "hw.optional.arm.FEAT_FP16": 1,
+      "hw.optional.arm.FEAT_I8MM": 1,
+      "hw.optional.neon": 1,
+      "hw.physicalcpu": 10,
+      "logical": 10,
+      "machdep.cpu.brand_string": "Apple M4"
+    },
+    "driver": "unknown",
+    "frameworks": {
+      "Accelerate": "Accelerate 1.11",
+      "CoreAI": "1",
+      "CoreML": "3600.25.2",
+      "Metal": "382.5.3"
+    },
+    "kernel": "Darwin Kernel Version 27.0.0: Tue Aug 11 21:02:57 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T8132",
+    "metal": {
+      "architecture": "applegpu_g16g",
+      "available": 1,
+      "max_buffer_bytes": 9534832640,
+      "max_threads_x": 1024,
+      "metal3": true,
+      "name": "Apple M4",
+      "recommended_working_set_bytes": 12713115648,
+      "unified_memory": true
+    },
+    "os": "27.0.1",
+    "packages": {
+      "coreai-core": "1.0.0",
+      "mlx": "missing",
+      "mlx-lm": "missing",
+      "numpy": "2.5.5",
+      "psutil": "7.2.2",
+      "torch": "missing",
+      "transformers": "missing"
+    },
+    "physical_bytes": 17179869184,
+    "probes": {
+      "apple.m": "ff057e42bdf2b51098afaabb01a15c3259f591548354eaa40d206d6a9d0719c8",
+      "coreai_probe.py": "3120d48a1adfaf71bf2ee3834c0d1665c4f65450ee6a894430835b72176f5a6e",
+      "hardware.py": "56fd90915c0619cfb8f0a753009d325b4b62653c87962addf9e2a6839602e893"
+    },
+    "python": "3.12.12",
+    "schema": 1,
+    "sdk": "27.3",
+    "swift": "Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)",
+    "system": "Darwin",
+    "thread_limit": "default"
+  },
+  "live": {
+    "available_bytes_estimate": 6294568960,
+    "load_average": [
+      2.15380859375,
+      2.80712890625,
+      3.08984375
+    ],
+    "power_w": "unknown",
+    "pressure": "unknown",
+    "sampled_at": "2026-12-24T12:16:31.419209+00:00",
+    "system_free_percent": 72,
+    "temperature_c": "unknown",
+    "thermal_state": "nominal"
+  },
+  "measurements": {
+    "coreai": {
+      "actual": "unknown",
+      "build_ns": 5100709,
+      "dtype": "float32",
+      "exact": true,
+      "ns": [
+        11526000,
+        718625,
+        661458,
+        613541,
+        694084,
+        561834,
+        501625,
+        623625,
+        547375,
+        518916
+      ],
+      "op": "add",
+      "open_ns": 46360791,
+      "output": [
+        0.0,
+        2.0,
+        4.0,
+        6.0
+      ],
+      "planned": "unknown",
+      "requested": "ane",
+      "resolve_ns": 9618667,
+      "save_ns": 1405250,
+      "shape": [
+        4
+      ],
+      "warm_median_ns": 613541
+    },
+    "cpu": {
+      "actual": "unknown",
+      "dtype": "float32",
+      "effective_gflop_s": 524.288,
+      "exact": true,
+      "flops": 524288,
+      "ns": [
+        402000,
+        1000,
+        1000,
+        2000,
+        1000,
+        2000,
+        1000,
+        1000,
+        1000,
+        1000
+      ],
+      "op": "gemm",
+      "planned": "Accelerate BLAS",
+      "requested": "cpu",
+      "shape": [
+        64,
+        64,
+        64
+      ],
+      "warm_median_ns": 1000
+    },
+    "host_copy": {
+      "actual": "cpu",
+      "exact": true,
+      "ns": [
+        177083,
+        169375,
+        169083,
+        168041,
+        167667,
+        165958,
+        165541,
+        165834,
+        165458,
+        166416
+      ],
+      "op": "copy",
+      "payload_bytes": 8388608,
+      "payload_gb_s": 50.4074608210749,
+      "planned": "host",
+      "requested": "cpu",
+      "warm_median_ns": 166416
+    },
+    "metal16": {
+      "accumulator": "float32",
+      "actual": "gpu",
+      "compile_ns": 126108000,
+      "dtype": "float16",
+      "effective_gflop_s": 1.37248167539267,
+      "encode_and_commit_ns": [
+        142000,
+        15000,
+        10000,
+        6000,
+        5000,
+        5000,
+        6000,
+        5000,
+        6000,
+        5000
+      ],
+      "exact": true,
+      "flops": 524288,
+      "gpu_interval_ns": [
+        6000.04568696022,
+        5166.6866056621075,
+        5333.335138857365,
+        5250.039976090193,
+        5249.981768429279,
+        6083.340849727392,
+        6083.340849727392,
+        6000.04568696022,
+        6083.340849727392,
+        5333.335138857365
+      ],
+      "ns": [
+        1769000,
+        394000,
+        382000,
+        371000,
+        365000,
+        406000,
+        397000,
+        353000,
+        413000,
+        339000
+      ],
+      "op": "gemm",
+      "output": "float32",
+      "planned": "Apple M4",
+      "requested": "gpu",
+      "shape": [
+        64,
+        64,
+        64
+      ],
+      "wait_ns": [
+        1627000,
+        379000,
+        372000,
+        365000,
+        360000,
+        401000,
+        391000,
+        348000,
+        407000,
+        334000
+      ],
+      "warm_median_ns": 382000
+    },
+    "metal32": {
+      "accumulator": "float32",
+      "actual": "gpu",
+      "compile_ns": 40814000,
+      "dtype": "float32",
+      "effective_gflop_s": 1.1676792873051225,
+      "encode_and_commit_ns": [
+        156000,
+        14000,
+        11000,
+        8000,
+        6000,
+        5000,
+        5000,
+        5000,
+        6000,
+        4000
+      ],
+      "exact": true,
+      "flops": 524288,
+      "gpu_interval_ns": [
+        8125.032763928175,
+        7458.322215825319,
+        7416.70373827219,
+        7458.322215825319,
+        7458.322215825319,
+        9291.630703955889,
+        7416.70373827219,
+        5958.310794085264,
+        5875.015631318092,
+        5875.015631318092
+      ],
+      "ns": [
+        1876000,
+        534000,
+        463000,
+        420000,
+        449000,
+        698000,
+        552000,
+        165000,
+        161000,
+        160000
+      ],
+      "op": "gemm",
+      "output": "float32",
+      "planned": "Apple M4",
+      "requested": "gpu",
+      "shape": [
+        64,
+        64,
+        64
+      ],
+      "wait_ns": [
+        1720000,
+        520000,
+        452000,
+        412000,
+        443000,
+        693000,
+        547000,
+        160000,
+        155000,
+        156000
+      ],
+      "warm_median_ns": 449000
+    }
+  },
+  "rounds": 9
+}

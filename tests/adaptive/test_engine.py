@@ -106,6 +106,35 @@ class DenseTests(unittest.TestCase):
         with self.assertRaises(MemoryError):
             dj.Engine(self.path, memory_budget=1).load()
 
+    def test_running_session_picks_up_late_real_graph(self):
+        from deep_jit.adaptive.attention import specialize
+        engine = self.engine(jit=True)
+        session = engine.session()
+        g = session.kv.geometry
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def delayed(geometry, count):
+            if count == 2:
+                if not gate.wait(10):
+                    raise TimeoutError("test release missing")
+            return specialize(geometry, count)
+
+        engine.pool.compiler = delayed
+        engine.pool.request(g, 1).result(timeout=10)
+        ids = torch.arange(5).reshape(1, -1)
+        self.compare(session, ids[:, :2], 2)
+        ptr = session.kv.pages[0][0].data_ptr()
+        self.compare(session, ids[:, :3], 1)
+        self.assertIn((g, 2), engine.pool.jobs)
+        # The 3-slot graph cannot run token four. The next graph is still compiling.
+        self.compare(session, ids[:, :4], 1)
+        gate.set()
+        engine.pool.request(g, 2).result(timeout=10)
+        self.compare(session, ids, 1)
+        self.assertEqual([r["graph_capacity"] for r in session.trace], [None, 3, None, 6])
+        self.assertEqual(session.kv.pages[0][0].data_ptr(), ptr)
+
     def test_late_compile_dedup_and_eviction(self):
         from deep_jit.adaptive.attention import GraphPool
         event = threading.Event()

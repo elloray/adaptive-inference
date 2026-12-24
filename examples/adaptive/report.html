@@ -73,8 +73,8 @@ pre{overflow:auto;max-height:420px;font-size:.8rem}
 <section id="historical"></section>
 <small>固定单步会重复写同一位置。完整请求包含预填与连续 16 步。不同组的结果不可相乘。</small>
 </article>
-<article id="probes" hidden><h2>同步微基准</h2><p>仅适用于表中算子和数据类型。每组首轮单列，设备归属未知时保留原始状态。</p><section id="probeRows"></section><p id="probeError"></p></article>
-<article id="stack" hidden><h2>多层 Core AI 实测</h2><p>相同参数与输入，整图对比分次调用。记录中位数，物理归属未确认。</p><section id="layerRows"></section><p id="failures"></p></article>
+<article id="probes" hidden><h2>同步微基准</h2><p>仅适用于表中算子和数据类型。每组首轮单列，设备归属未知时保留原始状态。微秒级计时粒度限制了小矩阵的精度。</p><section id="probeRows"></section><p id="probeError"></p></article>
+<article id="stack" hidden><h2>多层 Core AI 实测</h2><p>相同参数与输入，整图对比分次调用。记录中位数，物理归属未确认。单层两列使用同一句柄，用于检查计时波动。</p><section id="layerRows"></section><p id="failures"></p></article>
 <article id="session" hidden><h2>本次请求</h2><p id="description"></p><nav><a href="steps.csv" download>导出请求 CSV</a><a href="trace.json" download>导出主机时间线</a></nav><section id="steps"></section></article>
 <details><summary>硬件画像与原始记录</summary><pre id="raw"></pre></details>
 </main>
@@ -146,13 +146,13 @@ if(data.profile){
   if(r.error||r.unavailable){el("probeError").textContent+=key+" "+(r.error||r.unavailable)+" ";continue}
   rows.push([key,r.op,r.dtype??"bytes",r.requested,r.actual,fmt(r.ns[0]/1000),fmt(r.warm_median_ns/1000)]);
  }
- table("probeRows",["探针","算子","类型","请求","实际","首次 μs","稳态中位 μs"],rows);
+ table("probeRows",["探针","算子","类型","请求","实际","首次 μs","预热后中位 μs"],rows);
 }
 if(data.layers){
  el("stack").hidden=false;
  const rows=[],median=arr=>{const a=[...arr].sort((a,b)=>a-b);return(a[Math.floor((a.length-1)/2)]+a[Math.floor(a.length/2)])/2};
  for(const [name,r] of Object.entries(data.layers.results)){
-  if(r.error)el("failures").textContent+=name+" "+r.error+" ";
+  if(r.error)el("failures").textContent+=name+" · 已排除 · "+r.error.trim().split("\n").at(-1)+" ";
   for(const x of r.rows??[])rows.push([name,x.depth,fmt(median(x.separate_ns)/1e6),fmt(median(x.fused_ns)/1e6),x.max_relative_l2.toExponential(3)]);
  }
  table("layerRows",["偏好","层数","分次 ms","整图 ms","最大相对 L2"],rows);
