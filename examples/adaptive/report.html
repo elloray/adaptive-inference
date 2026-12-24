@@ -66,6 +66,13 @@ pre{overflow:auto;max-height:420px;font-size:.8rem}
 </nav>
 <section id="check"></section>
 </article>
+<article id="history" hidden>
+<h2>M5 Max 历史快照</h2>
+<p id="origin"></p>
+<nav><label>历史实验与统计口径<select id="case"></select></label></nav>
+<section id="historical"></section>
+<small>固定单步会重复写同一位置。完整请求包含预填与连续 16 步。不同组的结果不可相乘。</small>
+</article>
 <article id="probes" hidden><h2>同步微基准</h2><p>仅适用于表中算子和数据类型。每组首轮单列，设备归属未知时保留原始状态。</p><section id="probeRows"></section><p id="probeError"></p></article>
 <article id="stack" hidden><h2>多层 Core AI 实测</h2><p>相同参数与输入，整图对比分次调用。记录中位数，物理归属未确认。</p><section id="layerRows"></section><p id="failures"></p></article>
 <article id="session" hidden><h2>本次请求</h2><p id="description"></p><nav><a href="steps.csv" download>导出请求 CSV</a><a href="trace.json" download>导出主机时间线</a></nav><section id="steps"></section></article>
@@ -95,15 +102,16 @@ for(const [path,r] of Object.entries(audit.evaluation_medians)){
  if(!groups.has(key))groups.set(key,[]);
  groups.get(key).push({...r,name:unit+" / "+name});
 }
-const labels={"backend":"主后端","decoder-retry":"独立重试","ablation":"消融"};
+const labels={"backend":"主后端","isolated":"独立目录长序列","decoder-retry":"独立重试","ablation":"消融"};
 for(const k of [...groups.keys()].sort((a,b)=>a.includes("backend/")===b.includes("backend/")?a.localeCompare(b):a.includes("backend/")?-1:1)){
  const [series,task]=k.split("/"),len=task.split("-").pop();
  el("group").add(new Option(labels[series]+" · "+(task.includes("decoder")?"预填 "+len+" + 解码 16 步":"编码 "+len),k));
 }
 function compare(){
  const metric=el("metric").value,rows=[...groups.get(el("group").value)].sort((a,b)=>a[metric]-b[metric]);
- table("compare",["偏好 / 计算图",metric==="ms"?"耗时":"芯片能耗","耗时 ms","能耗 mJ"],
-  rows.map(r=>[r.name,r[metric]*100/rows.at(-1)[metric],fmt(r.ms),r.chip_mj.toFixed(2)]),true);
+ const loads=rows.every(r=>r.load_ms!=null);
+ table("compare",["偏好 / 计算图",metric==="ms"?"耗时":"芯片能耗","耗时 ms","能耗 mJ",...(loads?["加载 ms"]:[])],
+  rows.map(r=>[r.name,r[metric]*100/rows.at(-1)[metric],fmt(r.ms),r.chip_mj.toFixed(2),...(loads?[r.load_ms.toFixed(1)]:[])]),true);
 }
 el("scope").textContent="合成双层 Qwen2，CPU FP32。逐点对照全历史重算，KV 页宽 "+boundaries.page_tokens+"。通用路径处理多 token 输入。";
 for(const n of boundaries.boundaries)el("length").add(new Option(n+" 附近",n));
@@ -111,6 +119,25 @@ function checks(){
  const n=Number(el("length").value),m=el("tensor").value;
  table("check",["有效长度","新输入","KV 容量","图容量","最大绝对误差","相对 L2","Top-5 ID"],
   boundaries.checks.filter(r=>!n||Math.abs(r.used-n)<=1).map(r=>[r.used,r.incoming,r.kv_capacity,r.graph??"通用",r[m].max_abs.toExponential(3),r[m].relative_l2.toExponential(3),r.top5.join(" · ")]));
+}
+if(data.m5){
+ const h=data.m5;
+ el("history").hidden=false;
+ el("origin").textContent=h.manifest.host+" · "+h.manifest.memory_bytes/2**30+" GiB · macOS "+h.metadata.system+" · 仅作历史对照，未用于 M4 校准。";
+ const sets=[
+  ["P0 · 4096 编码","p0","4096/"],["P1 · 4096 编码策略","p1","4096/"],
+  ["P2 · 2048 固定单步","p2","2048/decode/"],["P2 · 256 固定单步","p2","256/decode/"],
+  ["ANE KV · 32 完整请求","ane-kv","32/sequence/"],
+  ["分页 · 32 固定单步","pages","matmul/32/decode/"],
+  ["分页 · 32 完整请求","pages","matmul/32/sequence/"]];
+ sets.forEach(([title],index)=>el("case").add(new Option(title,index)));
+ function renderHistory(){
+  const [,suite,prefix]=sets[Number(el("case").value)];
+  const rows=Object.entries(h.suites[suite].medians).filter(([k])=>k.startsWith(prefix));
+  table("historical",["历史候选","耗时 ms","能耗 mJ"],rows.map(([key,r])=>[key.slice(prefix.length),fmt(r.mean_ms),r.chip_mj.toFixed(2)]));
+ }
+ el("case").onchange=renderHistory;
+ renderHistory();
 }
 if(data.profile){
  el("probes").hidden=false;

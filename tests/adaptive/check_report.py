@@ -22,6 +22,9 @@ with sync_playwright() as pw:
                 assert page.evaluate("document.body.scrollWidth <= window.innerWidth")
                 for bad in ("NaN", "undefined"):
                     assert bad not in page.locator("main").inner_text()
+        for option in page.locator("#case option").all():
+            page.select_option("#case", option.get_attribute("value"))
+            assert page.locator("#historical tbody tr").count()
         assert not errors, errors
         page.close()
         print("passed", width)

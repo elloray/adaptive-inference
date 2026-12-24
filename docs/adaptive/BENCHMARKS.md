@@ -8,7 +8,9 @@ Run from the repository root. Choose an existing Python environment for each gro
 python3 -B -m examples.adaptive.audit "$VERIFIED" > audit.json
 ```
 
-`VERIFIED` points to the main backend's original reload-energy/verified directory with JSON, JSONL, plans and summary.csv. This also reads the optimization snapshots from the local Git object database at `4022f2c`. Both inputs must be available. The [saved replay](evidence/audit.json) contains source digests and selected medians. Data from separate workloads are never combined into a speedup.
+`VERIFIED` points to the main backend's original reload-energy/verified directory with JSON, JSONL, plans and summary.csv. This also reads the optimization snapshots from the local Git object database at `c5ce05b`. Both inputs must be available. The [saved replay](evidence/audit.json) contains source digests and selected medians. Data from separate workloads are never combined into a speedup.
+
+For the separate M5 Max snapshot run `python3 -B -m examples.adaptive.audit_m5 "$M5_ZIP" > m5-history.json` with Python 3.11+. The [recorded output](evidence/m5-history.json) fingerprints the exact archive. The replay verifies every file before parsing the tables and power data in memory. It does not import historical scripts or unpack assets. The untracked snapshot describes a different machine, OS and harness.
 
 ## Device and multi-layer probes
 

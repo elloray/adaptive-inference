@@ -35,6 +35,8 @@ def export_request(request, out):
 def report(evidence, out, *, request=None, layers=None, profile=None):
     out.mkdir(parents=True, exist_ok=True)
     data = {n: read(evidence / (n + ".json")) for n in ("inventory", "audit", "boundaries")}
+    if (evidence / "m5-history.json").exists():
+        data["m5"] = read(evidence / "m5-history.json")
     for key, path in (("request", request), ("layers", layers), ("profile", profile)):
         if path:
             data[key] = read(path)
@@ -42,9 +44,9 @@ def report(evidence, out, *, request=None, layers=None, profile=None):
         export_request(data["request"], out)
     with (out / "evaluation.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["series", "workload", "phase", "preference", "variant", "ms", "chip_mj"])
+        writer.writerow(["series", "workload", "phase", "preference", "variant", "ms", "chip_mj", "load_ms"])
         for key, row in data["audit"]["evaluation_medians"].items():
-            writer.writerow([*key.split("/"), row["ms"], row["chip_mj"]])
+            writer.writerow([*key.split("/"), row["ms"], row["chip_mj"], row.get("load_ms")])
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
     html = (BASE / "report.html").read_text().replace("__DATA__", payload)
     (out / "index.html").write_text(html)

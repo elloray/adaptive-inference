@@ -1,7 +1,8 @@
 {
-  "optimization_commit": "4022f2c87f40f3c2fe0c5f9d48e16d828d42a1ff",
+  "optimization_commit": "c5ce05b4a608a918e687ce49fcae506c89f248f7",
   "sha256": {
     "m4-20261224/windows.csv": "1b605f9b577261dcd46dcca0c35cf5fc9d3c8208ad4797964ec432484da3db3d",
+    "m4-long-20261224/windows.csv": "56bc207da168127503945d0d035588f12bcfadc5789bb731c313c2692e1ff041",
     "m4-long-20261224/initial.csv": "97ab44f2426a9975364f76ccf63c90ded62d6a9caaf0a3f11d495f857dacd1f0",
     "calibrate-decoder-2048.json": "048d2e41808eadbbb7e4f5e2a838a6880a1d25d03f183815504ff152f10abdb7",
     "evaluate-decoder-2048.json": "575e4b052b234515d94ed695f8cafc251833270729f5eba75903eb5d3d014eaf",
@@ -9,6 +10,7 @@
     "evaluate-encoder-1024.json": "410a6e99217c1249b301ac198dfe0a4e6dcef5f2e2abe48b07b89f27685b2cf9"
   },
   "optimization_windows": 198,
+  "isolated_windows": 300,
   "raw_power_groups": 65,
   "replayed_plans": 3,
   "long_context_initial": {
@@ -22,159 +24,367 @@
     }
   },
   "verified_groups": 65,
-  "total_windows": 393,
+  "total_windows": 693,
   "evaluation_medians": {
     "ablation/evaluate-decoder-33/request16/ane/full": {
       "ms": 12.104717873286523,
-      "chip_mj": 90.35152627051748
+      "chip_mj": 90.35152627051748,
+      "load_ms": 16.063749964814633
     },
     "ablation/evaluate-decoder-33/request16/ane/gated": {
       "ms": 21.301844492282203,
-      "chip_mj": 156.0693461543761
+      "chip_mj": 156.0693461543761,
+      "load_ms": 52.28566599544138
     },
     "ablation/evaluate-decoder-33/request16/gpu/full": {
       "ms": 16.712111433541093,
-      "chip_mj": 230.7515758052287
+      "chip_mj": 230.7515758052287,
+      "load_ms": 45.72666599415243
     },
     "ablation/evaluate-encoder-513/encode/ane/dynamic": {
       "ms": 4.816001362856836,
-      "chip_mj": 32.74140172514296
+      "chip_mj": 32.74140172514296,
+      "load_ms": 80.71612496860325
     },
     "ablation/evaluate-encoder-513/encode/ane/fused": {
       "ms": 2.9149288805560896,
-      "chip_mj": 24.094541485308437
+      "chip_mj": 24.094541485308437,
+      "load_ms": 16.154999961145222
     },
     "ablation/evaluate-encoder-513/encode/ane/heads": {
       "ms": 2.9386634598745967,
-      "chip_mj": 23.31248444911182
+      "chip_mj": 23.31248444911182,
+      "load_ms": 17.63945899438113
     },
     "ablation/evaluate-encoder-513/encode/ane/hq128": {
       "ms": 2.847433375617937,
-      "chip_mj": 25.45744034731848
+      "chip_mj": 25.45744034731848,
+      "load_ms": 15.808291034772992
     },
     "ablation/evaluate-encoder-513/encode/ane/hq256": {
       "ms": 2.8662095082367376,
-      "chip_mj": 23.47513742415638
+      "chip_mj": 23.47513742415638,
+      "load_ms": 30.41366604156792
     },
     "ablation/evaluate-encoder-513/encode/ane/hq512": {
       "ms": 2.890000389646631,
-      "chip_mj": 23.996703867514046
+      "chip_mj": 23.996703867514046,
+      "load_ms": 15.672334004193544
     },
     "ablation/evaluate-encoder-513/encode/ane/multi": {
       "ms": 3.6870730471836737,
-      "chip_mj": 29.143794101781584
+      "chip_mj": 29.143794101781584,
+      "load_ms": 16.114207974169403
     },
     "ablation/evaluate-encoder-513/encode/ane/original": {
       "ms": 3.7386131319478504,
-      "chip_mj": 27.54634834536716
+      "chip_mj": 27.54634834536716,
+      "load_ms": 16.447458998300135
     },
     "ablation/evaluate-encoder-513/encode/ane/q128": {
       "ms": 3.40124160478202,
-      "chip_mj": 25.727538947258658
+      "chip_mj": 25.727538947258658,
+      "load_ms": 15.971708984579891
     },
     "ablation/evaluate-encoder-513/encode/ane/q256": {
       "ms": 3.6441631569995296,
-      "chip_mj": 24.138257115536103
+      "chip_mj": 24.138257115536103,
+      "load_ms": 16.28645899472758
     },
     "ablation/evaluate-encoder-513/encode/ane/q512": {
       "ms": 3.688632041939687,
-      "chip_mj": 26.823236480417755
+      "chip_mj": 26.823236480417755,
+      "load_ms": 16.046624979935586
     },
     "ablation/evaluate-encoder-513/encode/default/original": {
       "ms": 6.637051025218954,
-      "chip_mj": 69.35931279388542
+      "chip_mj": 69.35931279388542,
+      "load_ms": 98.50545797962695
     },
     "ablation/evaluate-encoder-513/encode/gpu/original": {
       "ms": 8.015228009782732,
-      "chip_mj": 63.762340100119594
+      "chip_mj": 63.762340100119594,
+      "load_ms": 48.99029200896621
     },
     "backend/evaluate-decoder-2048/request16/ane/explicit": {
       "ms": 61.41617932625002,
-      "chip_mj": 432.35659049993114
+      "chip_mj": 432.35659049993114,
+      "load_ms": null
     },
     "backend/evaluate-decoder-2048/request16/ane/full": {
       "ms": 484.80515821138397,
-      "chip_mj": 3848.4825335633996
+      "chip_mj": 3848.4825335633996,
+      "load_ms": null
     },
     "backend/evaluate-decoder-2048/request16/ane/gated": {
       "ms": 100.13205838913564,
-      "chip_mj": 493.72637845761557
+      "chip_mj": 493.72637845761557,
+      "load_ms": null
     },
     "backend/evaluate-decoder-2048/request16/gpu/explicit": {
       "ms": 55.180958300715666,
-      "chip_mj": 767.4003903510196
+      "chip_mj": 767.4003903510196,
+      "load_ms": null
     },
     "backend/evaluate-decoder-2048/request16/gpu/full": {
       "ms": 505.0179690151708,
-      "chip_mj": 5695.33108680877
+      "chip_mj": 5695.33108680877,
+      "load_ms": null
     },
     "backend/evaluate-decoder-2048/request16/gpu/gated": {
       "ms": 57.01211333022608,
-      "chip_mj": 794.1377576703361
+      "chip_mj": 794.1377576703361,
+      "load_ms": null
     },
     "backend/evaluate-decoder-2048/request16/gpu/slice": {
       "ms": 57.2855511430784,
-      "chip_mj": 724.5316339512686
+      "chip_mj": 724.5316339512686,
+      "load_ms": null
     },
     "backend/evaluate-encoder-1024/encode/ane/dynamic": {
       "ms": 8.337974103536302,
-      "chip_mj": 76.00379618841764
+      "chip_mj": 76.00379618841764,
+      "load_ms": null
     },
     "backend/evaluate-encoder-1024/encode/ane/fused": {
       "ms": 5.315777036177355,
-      "chip_mj": 41.23975895521288
+      "chip_mj": 41.23975895521288,
+      "load_ms": null
     },
     "backend/evaluate-encoder-1024/encode/ane/heads": {
       "ms": 4.974487208600662,
-      "chip_mj": 38.74888428030202
+      "chip_mj": 38.74888428030202,
+      "load_ms": null
     },
     "backend/evaluate-encoder-1024/encode/ane/original": {
       "ms": 8.014180307276547,
-      "chip_mj": 66.51640333321907
+      "chip_mj": 66.51640333321907,
+      "load_ms": null
     },
     "backend/evaluate-encoder-1024/encode/gpu/dynamic": {
       "ms": 8.38920480335934,
-      "chip_mj": 72.68075201496876
+      "chip_mj": 72.68075201496876,
+      "load_ms": null
     },
     "backend/evaluate-encoder-1024/encode/gpu/fused": {
       "ms": 10.222246339699083,
-      "chip_mj": 153.24857492064658
+      "chip_mj": 153.24857492064658,
+      "load_ms": null
     },
     "backend/evaluate-encoder-1024/encode/gpu/heads": {
       "ms": 9.796585520252403,
-      "chip_mj": 149.56336585233885
+      "chip_mj": 149.56336585233885,
+      "load_ms": null
     },
     "backend/evaluate-encoder-1024/encode/gpu/original": {
       "ms": 10.181317488523437,
-      "chip_mj": 151.4512745272858
+      "chip_mj": 151.4512745272858,
+      "load_ms": null
     },
     "decoder-retry/evaluate-decoder-33/request16/ane/explicit": {
       "ms": 13.360432212163383,
-      "chip_mj": 95.0201503596639
+      "chip_mj": 95.0201503596639,
+      "load_ms": 16.05804095743224
     },
     "decoder-retry/evaluate-decoder-33/request16/ane/fixed": {
       "ms": 13.304204229012576,
-      "chip_mj": 91.22362582528945
+      "chip_mj": 91.22362582528945,
+      "load_ms": 16.07379101915285
     },
     "decoder-retry/evaluate-decoder-33/request16/ane/full": {
       "ms": 12.34037703813048,
-      "chip_mj": 88.754566169394
+      "chip_mj": 88.754566169394,
+      "load_ms": 15.631791960913688
     },
     "decoder-retry/evaluate-decoder-33/request16/ane/gated": {
       "ms": 21.24368510772719,
-      "chip_mj": 129.86302812213793
+      "chip_mj": 129.86302812213793,
+      "load_ms": 52.0215830183588
     },
     "decoder-retry/evaluate-decoder-33/request16/ane/split_channels": {
       "ms": 13.806957015687408,
-      "chip_mj": 95.99012365592502
+      "chip_mj": 95.99012365592502,
+      "load_ms": 16.222542035393417
     },
     "decoder-retry/evaluate-decoder-33/request16/ane/split_heads": {
       "ms": 13.734461492476091,
-      "chip_mj": 100.46132290302204
+      "chip_mj": 100.46132290302204,
+      "load_ms": 16.317166038788855
     },
     "decoder-retry/evaluate-decoder-33/request16/gpu/full": {
       "ms": 16.41509976270456,
-      "chip_mj": 210.67638992560194
+      "chip_mj": 210.67638992560194,
+      "load_ms": 44.893582991790026
+    },
+    "isolated/evaluate-decoder-2048/request16/ane/explicit": {
+      "ms": 61.84767541708425,
+      "chip_mj": 398.54024562439025,
+      "load_ms": 268.6040839762427
+    },
+    "isolated/evaluate-decoder-2048/request16/ane/fixed": {
+      "ms": 59.94696085690521,
+      "chip_mj": 420.41452839270784,
+      "load_ms": 257.98412499716505
+    },
+    "isolated/evaluate-decoder-2048/request16/ane/full": {
+      "ms": 485.11097480077296,
+      "chip_mj": 3632.9340688448606,
+      "load_ms": 323.90875002602115
+    },
+    "isolated/evaluate-decoder-2048/request16/ane/gated": {
+      "ms": 98.68390085951735,
+      "chip_mj": 490.05522308738176,
+      "load_ms": 261.38729200465605
+    },
+    "isolated/evaluate-decoder-2048/request16/ane/split_channels": {
+      "ms": 58.781129740444676,
+      "chip_mj": 385.99824005276906,
+      "load_ms": 237.97670798376203
+    },
+    "isolated/evaluate-decoder-2048/request16/ane/split_heads": {
+      "ms": 58.43235005491546,
+      "chip_mj": 400.4996460021816,
+      "load_ms": 245.7081249449402
+    },
+    "isolated/evaluate-decoder-2048/request16/gpu/explicit": {
+      "ms": 54.8038952653548,
+      "chip_mj": 734.1004756192701,
+      "load_ms": 217.05774997826666
+    },
+    "isolated/evaluate-decoder-2048/request16/gpu/full": {
+      "ms": 397.0032428236057,
+      "chip_mj": 7104.962262541423,
+      "load_ms": 260.8278749976307
+    },
+    "isolated/evaluate-decoder-4096/request16/ane/explicit": {
+      "ms": 142.7952055237256,
+      "chip_mj": 1072.3630444626046,
+      "load_ms": 2893.671458004974
+    },
+    "isolated/evaluate-decoder-4096/request16/ane/fixed": {
+      "ms": 139.43513605433205,
+      "chip_mj": 1044.115205716857,
+      "load_ms": 407.5176250189543
+    },
+    "isolated/evaluate-decoder-4096/request16/ane/full": {
+      "ms": 1696.2738125002943,
+      "chip_mj": 14430.466350592647,
+      "load_ms": 707.9451250028796
+    },
+    "isolated/evaluate-decoder-4096/request16/ane/gated": {
+      "ms": 211.56242480501533,
+      "chip_mj": 1291.624430992653,
+      "load_ms": 2999.145874986425
+    },
+    "isolated/evaluate-decoder-4096/request16/ane/split_channels": {
+      "ms": 142.84611113447076,
+      "chip_mj": 1112.9723408157506,
+      "load_ms": 2969.344584038481
+    },
+    "isolated/evaluate-decoder-4096/request16/ane/split_heads": {
+      "ms": 135.1729972055182,
+      "chip_mj": 1004.3641441887802,
+      "load_ms": 2997.2313749603927
+    },
+    "isolated/evaluate-decoder-4096/request16/gpu/explicit": {
+      "ms": 119.15018870015902,
+      "chip_mj": 1914.4530288527994,
+      "load_ms": 422.1999580040574
+    },
+    "isolated/evaluate-decoder-4096/request16/gpu/full": {
+      "ms": 1234.8867709806655,
+      "chip_mj": 23293.346311757738,
+      "load_ms": 596.4901249972172
+    },
+    "isolated/evaluate-encoder-2048/encode/ane/heads": {
+      "ms": 11.657886877845497,
+      "chip_mj": 89.72815584398728,
+      "load_ms": 196.68670900864527
+    },
+    "isolated/evaluate-encoder-2048/encode/ane/hq128": {
+      "ms": 11.28964113879928,
+      "chip_mj": 86.9489023854681,
+      "load_ms": 770.1957910321653
+    },
+    "isolated/evaluate-encoder-2048/encode/ane/hq256": {
+      "ms": 11.243397467756601,
+      "chip_mj": 98.927352533808,
+      "load_ms": 452.89558300282806
+    },
+    "isolated/evaluate-encoder-2048/encode/ane/hq512": {
+      "ms": 10.878161653754828,
+      "chip_mj": 87.48483366008082,
+      "load_ms": 312.044458987657
+    },
+    "isolated/evaluate-encoder-2048/encode/ane/original": {
+      "ms": 31.182380751348457,
+      "chip_mj": 197.7661667060401,
+      "load_ms": 152.13550004409626
+    },
+    "isolated/evaluate-encoder-2048/encode/ane/q128": {
+      "ms": 23.39925341779193,
+      "chip_mj": 156.3502290156762,
+      "load_ms": 215.47258301870897
+    },
+    "isolated/evaluate-encoder-2048/encode/ane/q256": {
+      "ms": 22.826591769196305,
+      "chip_mj": 174.39122352957958,
+      "load_ms": 187.54466698737815
+    },
+    "isolated/evaluate-encoder-2048/encode/ane/q512": {
+      "ms": 22.634818770640184,
+      "chip_mj": 175.4254942129716,
+      "load_ms": 166.22991702752188
+    },
+    "isolated/evaluate-encoder-2048/encode/gpu/original": {
+      "ms": 28.76755777397193,
+      "chip_mj": 291.77964818800916,
+      "load_ms": 143.19974998943508
+    },
+    "isolated/evaluate-encoder-4096/encode/ane/heads": {
+      "ms": 29.527573557810257,
+      "chip_mj": 371.11901701563187,
+      "load_ms": 253.25329101178795
+    },
+    "isolated/evaluate-encoder-4096/encode/ane/hq128": {
+      "ms": 30.712166047923155,
+      "chip_mj": 358.8880479204656,
+      "load_ms": 1475.1363749965094
+    },
+    "isolated/evaluate-encoder-4096/encode/ane/hq256": {
+      "ms": 30.110396150284128,
+      "chip_mj": 339.2018095749281,
+      "load_ms": 830.6216250057332
+    },
+    "isolated/evaluate-encoder-4096/encode/ane/hq512": {
+      "ms": 30.466692618298993,
+      "chip_mj": 336.7259166951137,
+      "load_ms": 461.8372080149129
+    },
+    "isolated/evaluate-encoder-4096/encode/ane/original": {
+      "ms": 79.01932850095014,
+      "chip_mj": 980.4968334582106,
+      "load_ms": 185.38949999492615
+    },
+    "isolated/evaluate-encoder-4096/encode/ane/q128": {
+      "ms": 75.38663433148974,
+      "chip_mj": 866.6550480829135,
+      "load_ms": 347.9599580168724
+    },
+    "isolated/evaluate-encoder-4096/encode/ane/q256": {
+      "ms": 75.19810348188642,
+      "chip_mj": 885.2872338428327,
+      "load_ms": 262.639541993849
+    },
+    "isolated/evaluate-encoder-4096/encode/ane/q512": {
+      "ms": 76.56445059304436,
+      "chip_mj": 892.2839988036476,
+      "load_ms": 205.51070797955617
+    },
+    "isolated/evaluate-encoder-4096/encode/gpu/original": {
+      "ms": 81.85753168538213,
+      "chip_mj": 1386.984183768563,
+      "load_ms": 203.62191600725055
     }
   }
 }
