@@ -95,3 +95,12 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(data["median_ttft_ns"], 1000)
         self.assertAlmostEqual(data["decode_tokens_per_s"], 1e9/30)
         self.assertIsNone(summarize([dict(step_ns=[1], elapsed_ns=1)], 1)["decode_tokens_per_s"])
+
+    def test_request_trace_preserves_clock_and_filters_earlier_jobs(self):
+        from examples.adaptive.report import export_request
+        record = {"last_request": {"steps": [dict(start_ns=21000, duration_ns=5400, visible=1)]},
+                  "compile_events": [dict(start_ns=1, duration_ns=15), dict(start_ns=20000, duration_ns=2000)]}
+        export_request(record, self.root)
+        events = json.loads((self.root / "trace.json").read_text())["traceEvents"]
+        self.assertEqual([(r["ts"], r["dur"]) for r in events], [(21, 5.4), (20, 2)])
+        self.assertEqual(len((self.root / "steps.csv").read_text().splitlines()), 2)

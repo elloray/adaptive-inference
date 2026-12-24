@@ -236,7 +236,7 @@ class Session:
         duration = now() - start
         capacity = plan[0]*self.kv.geometry.page if plan else None
         previous = self.trace[-1]["graph_capacity"] if self.trace else None
-        self.trace.append(dict(incoming=width, past=used, visible=self.kv.used, kv_capacity=self.kv.capacity,
+        self.trace.append(dict(start_ns=start, incoming=width, past=used, visible=self.kv.used, kv_capacity=self.kv.capacity,
                                graph_capacity=capacity, switched=bool(self.trace and previous != capacity),
                                reserve_ns=allocated-start, select_ns=selected-allocated, duration_ns=duration))
         if width == 1 and used:

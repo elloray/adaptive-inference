@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepJIT · 推理实验记录</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#1c3339;background:#f6f7f5;font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1180px;margin:auto;padding:32px 4vw 56px}
+header{border-top:5px solid #08786d;padding-top:18px}
+h1{font-size:2rem;line-height:1.3;margin:0 0 8px;letter-spacing:-.02em}
+h2{font-size:1.2rem;margin:0 0 7px}
+article{border-top:1px solid #c9d4d1;margin-top:30px;padding-top:24px}
+p{margin:4px 0;color:#486067;max-width:76ch}
+header p{max-width:none}small,label,summary{font-size:.875rem;color:#486067}
+nav{display:flex;flex-wrap:wrap;gap:14px;margin:18px 0}
+label{display:grid;gap:5px}
+select,a{border:1px solid #bdccc8;border-radius:6px;padding:8px 12px;background:white;color:#124c48;font:inherit;cursor:pointer}
+a{align-self:end;text-decoration:none;font-size:.875rem}
+a:hover,select:hover{border-color:#08786d}
+a:active,select:active{background:#e2f4ee}
+:focus-visible{outline:3px solid #08786d;outline-offset:3px}
+::selection{background:#c9ebe1}
+section{overflow-x:auto;background:white;border:1px solid #dae2df;border-radius:10px;scrollbar-color:#829e98 #eef3f1}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:.875rem}
+td,th{padding:10px 14px;border-bottom:1px solid #e6eae9;text-align:right}
+th{font-weight:550;color:#486067}
+td:first-child,th:first-child{text-align:left}
+tbody tr:last-child td{border-bottom:0}
+thead tr{background:#eef3f1}
+tbody tr:hover{background:#f2f7f5}
+tr.best{color:#035348;background:#e2f4ee;font-weight:600}
+.bar{width:42%;min-width:120px}
+i{display:block;height:9px;background:#128477;border-radius:1px}
+details{margin-top:22px}
+summary{cursor:pointer}
+pre{overflow:auto;max-height:420px;font-size:.8rem}
+#caption{display:block;margin-top:10px}
+@media(max-width:600px){
+ main{padding-top:16px}
+ h1{font-size:1.5rem}
+ td,th{padding:9px 7px;font-size:.8rem}
+ .bar,.barHelp{display:none}
+ nav{gap:10px}
+ label:first-child{width:100%}
+}
+</style>
+<main>
+<header><h1>DeepJIT 推理实验记录</h1><p id="context"></p></header>
+<article>
+<h2>单层性能对照</h2>
+<p id="source"></p>
+<nav>
+<label>历史评估组<select id="group"></select></label>
+<label>按指标排序<select id="metric"><option value="ms">耗时 · ms</option><option value="chip_mj">芯片能耗 · mJ</option></select></label>
+<a href="evaluation.csv" download>导出评估 CSV</a>
+</nav>
+<section id="compare"></section>
+<small id="caption">三轮中位数。<span class="barHelp">条形越短越好。</span>芯片能耗包含系统活动。设备偏好不代表每个算子的实际执行位置。</small>
+</article>
+<article>
+<h2>切图与 KV 连续性</h2>
+<p id="scope"></p>
+<nav>
+<label>上下文边界<select id="length"><option value="0">全部检查点</option></select></label>
+<label>验证对象<select id="tensor"><option value="logits">Logits</option><option value="kv">KV 缓存</option><option value="attention">注意力投影</option><option value="hidden">末层输出</option></select></label>
+</nav>
+<section id="check"></section>
+</article>
+<article id="probes" hidden><h2>同步微基准</h2><p>仅适用于表中算子和数据类型。每组首轮单列，设备归属未知时保留原始状态。</p><section id="probeRows"></section><p id="probeError"></p></article>
+<article id="stack" hidden><h2>多层 Core AI 实测</h2><p>相同参数与输入，整图对比分次调用。记录中位数，物理归属未确认。</p><section id="layerRows"></section><p id="failures"></p></article>
+<article id="session" hidden><h2>本次请求</h2><p id="description"></p><nav><a href="steps.csv" download>导出请求 CSV</a><a href="trace.json" download>导出主机时间线</a></nav><section id="steps"></section></article>
+<details><summary>硬件画像与原始记录</summary><pre id="raw"></pre></details>
+</main>
+<script>
+const data=__DATA__, el=id=>document.getElementById(id);
+const {audit,inventory,boundaries}=data, id=inventory.identity;
+const fmt=x=>x.toFixed(3);
+function table(target,head,rows,bars=false){
+ const t=document.createElement("table"),tr=t.createTHead().insertRow(),body=t.createTBody();
+ head.forEach((v,j)=>{const h=document.createElement("th");h.textContent=v;h.scope="col";if(bars&&j===1) h.className="bar";tr.append(h)});
+ rows.forEach((row,i)=>{
+  const line=body.insertRow();if(bars&&i===0)line.className="best";
+  row.forEach((v,j)=>{const cell=line.insertCell();
+   if(bars&&j===1){const bar=document.createElement("i");bar.style.width=v+"%";cell.className="bar";cell.append(bar)}
+   else cell.textContent=v;
+  });
+ });
+ el(target).replaceChildren(t);
+}
+el("context").textContent=id.metal.name+"  /  "+id.physical_bytes/2**30+" GiB  /  macOS "+id.os+"  /  SDK "+id.sdk+"  /  "+inventory.created_at.slice(0,10);
+el("source").textContent="复核了 "+audit.total_windows+" 个历史计时窗口。下表只列独立评估数据，各组单独比较。";
+const groups=new Map();
+for(const [path,r] of Object.entries(audit.evaluation_medians)){
+ const [series,task,phase,unit,name]=path.split("/"),key=series+"/"+task;
+ if(!groups.has(key))groups.set(key,[]);
+ groups.get(key).push({...r,name:unit+" / "+name});
+}
+const labels={"backend":"主后端","decoder-retry":"独立重试","ablation":"消融"};
+for(const k of [...groups.keys()].sort((a,b)=>a.includes("backend/")===b.includes("backend/")?a.localeCompare(b):a.includes("backend/")?-1:1)){
+ const [series,task]=k.split("/"),len=task.split("-").pop();
+ el("group").add(new Option(labels[series]+" · "+(task.includes("decoder")?"预填 "+len+" + 解码 16 步":"编码 "+len),k));
+}
+function compare(){
+ const metric=el("metric").value,rows=[...groups.get(el("group").value)].sort((a,b)=>a[metric]-b[metric]);
+ table("compare",["偏好 / 计算图",metric==="ms"?"耗时":"芯片能耗","耗时 ms","能耗 mJ"],
+  rows.map(r=>[r.name,r[metric]*100/rows.at(-1)[metric],fmt(r.ms),r.chip_mj.toFixed(2)]),true);
+}
+el("scope").textContent="合成双层 Qwen2，CPU FP32。逐点对照全历史重算，KV 页宽 "+boundaries.page_tokens+"。通用路径处理多 token 输入。";
+for(const n of boundaries.boundaries)el("length").add(new Option(n+" 附近",n));
+function checks(){
+ const n=Number(el("length").value),m=el("tensor").value;
+ table("check",["有效长度","新输入","KV 容量","图容量","最大绝对误差","相对 L2","Top-5 ID"],
+  boundaries.checks.filter(r=>!n||Math.abs(r.used-n)<=1).map(r=>[r.used,r.incoming,r.kv_capacity,r.graph??"通用",r[m].max_abs.toExponential(3),r[m].relative_l2.toExponential(3),r.top5.join(" · ")]));
+}
+if(data.profile){
+ el("probes").hidden=false;
+ const rows=[];
+ for(const [key,r] of Object.entries(data.profile.measurements)){
+  if(r.error||r.unavailable){el("probeError").textContent+=key+" "+(r.error||r.unavailable)+" ";continue}
+  rows.push([key,r.op,r.dtype??"bytes",r.requested,r.actual,fmt(r.ns[0]/1000),fmt(r.warm_median_ns/1000)]);
+ }
+ table("probeRows",["探针","算子","类型","请求","实际","首次 μs","稳态中位 μs"],rows);
+}
+if(data.layers){
+ el("stack").hidden=false;
+ const rows=[],median=arr=>{const a=[...arr].sort((a,b)=>a-b);return(a[Math.floor((a.length-1)/2)]+a[Math.floor(a.length/2)])/2};
+ for(const [name,r] of Object.entries(data.layers.results)){
+  if(r.error)el("failures").textContent+=name+" "+r.error+" ";
+  for(const x of r.rows??[])rows.push([name,x.depth,fmt(median(x.separate_ns)/1e6),fmt(median(x.fused_ns)/1e6),x.max_relative_l2.toExponential(3)]);
+ }
+ table("layerRows",["偏好","层数","分次 ms","整图 ms","最大相对 L2"],rows);
+}
+if(data.request){
+ el("session").hidden=false;
+ const r=data.request.last_request;
+ el("description").textContent="计划设备 "+data.request.device+" · 首个 token "+fmt(r.ttft_ns/1e6)+" ms · 主机计时";
+ table("steps",["有效长度","新输入","KV 容量","图容量","路由 μs","单步 ms"],r.steps.map(s=>[s.visible,s.incoming,s.kv_capacity,s.graph_capacity??"通用",fmt(s.select_ns/1e3),fmt(s.duration_ns/1e6)]));
+}
+el("raw").textContent=JSON.stringify(data,null,2);
+for(const control of ["group","metric"])el(control).onchange=compare;
+for(const control of ["length","tensor"])el(control).onchange=checks;
+compare();checks();
+</script>
+</html>
