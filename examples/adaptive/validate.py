@@ -6,7 +6,7 @@ import tempfile
 import torch
 import transformers
 
-from deep_jit import Engine
+from deep_jit.adaptive.engine import Engine
 from deep_jit.adaptive.hardware import publish
 
 

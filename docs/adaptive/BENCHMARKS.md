@@ -51,9 +51,9 @@ python -B -m deep_jit.adaptive benchmark "$LOCAL_HF_QWEN2" '解释一下量子�
 `LOCAL_HF_QWEN2` must be a complete local dense Qwen2ForCausalLM directory with tokenizer.json and unquantized Safetensors. No remote code. Prompt strings are passed literally through the checkpoint tokenizer. Add the model's required chat template before calling for a chat benchmark. Loading a model and profiling the host are independent.
 
 ```python
-import deep_jit as dj
+from deep_jit.adaptive.engine import Engine
 
-with dj.Engine(model=local_path, devices=["cpu"]) as engine:
+with Engine(model=local_path, devices=["cpu"]) as engine:
     engine.warmup("测试")
     for fragment in engine.generate("解释一下量子力学", max_new_tokens=16):
         print(fragment, end="", flush=True)

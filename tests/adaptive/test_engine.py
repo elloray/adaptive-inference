@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 
-import deep_jit as dj
+from deep_jit.adaptive.engine import Engine
 from deep_jit.adaptive.models import inspect_model, inventory
 
 HAS_TORCH = importlib.util.find_spec("torch") and importlib.util.find_spec("transformers")
@@ -29,9 +29,9 @@ class ModelTests(unittest.TestCase):
 
     def test_no_implicit_device_or_download(self):
         with self.assertRaises(ValueError):
-            dj.Engine(devices=["ane"])
+            Engine(devices=["ane"])
         with self.assertRaises(ValueError):
-            dj.Engine("missing/repo").load()
+            Engine("missing/repo").load()
 
 
 @unittest.skipUnless(HAS_TORCH, "optional torch + transformers required")
@@ -47,7 +47,7 @@ class DenseTests(unittest.TestCase):
         checkpoint(cls.path)
 
     def engine(self, **kwargs):
-        engine = dj.Engine(self.path, page_tokens=kwargs.pop("page", 3), memory_budget=2**20, **kwargs)
+        engine = Engine(self.path, page_tokens=kwargs.pop("page", 3), memory_budget=2**20, **kwargs)
         self.addCleanup(engine.close)
         return engine
 
@@ -104,7 +104,7 @@ class DenseTests(unittest.TestCase):
         self.assertEqual(session.kv.used, 3)
         self.assertFalse(session.failed)
         with self.assertRaises(MemoryError):
-            dj.Engine(self.path, memory_budget=1).load()
+            Engine(self.path, memory_budget=1).load()
 
     def test_running_session_picks_up_late_real_graph(self):
         from deep_jit.adaptive.attention import specialize
