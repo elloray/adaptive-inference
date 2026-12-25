@@ -1,5 +1,5 @@
 import pytest
-from deepjit_apple.attention import AttentionPlan
+from adaptive_apple.attention import AttentionPlan
 
 
 @pytest.mark.parametrize("size", [128, 256, 512])

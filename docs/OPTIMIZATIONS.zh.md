@@ -1,15 +1,16 @@
 # Core AI 图后端的五组消融
 
-原优化分支从 `f8cd3b9` 分出。通用的布局、分块、缓存、设备选择与请求复用位于 `deepjit_apple`。样例层的权重、头数、序列长度、缓存控制与验证在 `deepjit_apple/benchmarks`。新候选需要显式启用。没有替换模型、重训或引入量化。
+原优化分支从 `f8cd3b9` 分出。通用的布局、分块、缓存、设备选择与请求复用位于 `adaptive_apple`。样例层的权重、头数、序列长度、缓存控制与验证在 `adaptive_apple/benchmarks`。新候选需要显式启用。没有替换模型、重训或引入量化。
+
+下文的旧数据保留当时的代码来源。当前命令使用本仓库的资产缓存、Swift 运行时和独立校准目录，旧数据不会参与新计划。
 
 ## 复现
 
-在 Apple silicon 和支持 Core AI 的 macOS 上准备 [README](README.md) 中的工具链。使用一个有足够空间的新目录，已有 Python 环境可设置 `DEEPJIT_COREAI_VENV`。将 macmon 放在 PATH 中可收集能耗。以下命令使用同一个 `/tmp/ane-optimization-benchmark.lock`，一次只运行一组。保留原始输出，比较不同实现时使用单独的输出目录。
+在 Apple silicon 和支持 Core AI 的 macOS 上准备 [README](README.md) 中的工具链。使用一个有足够空间的新目录，已有 Python 环境可设置 `ADAPTIVE_COREAI_VENV`。将 macmon 放在 PATH 中可收集能耗。以下命令使用同一个 `/tmp/ane-optimization-benchmark.lock`，一次只运行一组。保留原始输出，比较不同实现时使用单独的输出目录。
 
 ```sh
-export DEEPJIT_ROOT=/absolute/path/to/DeepJIT
 export D=/absolute/path/to/isolated/build-area
-export DEEPJIT_COREAI_VENV=/absolute/path/to/prepared/venv
+export ADAPTIVE_COREAI_VENV=/absolute/path/to/prepared/venv
 export VECLIB_MAXIMUM_THREADS=1
 ./run.sh --check-only
 ./run.sh --ablate --encoder 513 --decoder 33
@@ -19,14 +20,14 @@ export VECLIB_MAXIMUM_THREADS=1
 
 ```sh
 R="$D/results"
-python -m deepjit_apple.benchmarks.probes "$R/probes.json"
-python -m deepjit_apple.benchmarks.boundaries --out "$R"
-python -m deepjit_apple.benchmarks.boundaries --out "$R" --backings
-python -m deepjit_apple.benchmarks.audit "$R"
-python -m deepjit_apple.benchmarks.benchmark all --ablate --encoder 513 --decoder 33 --out "$R/ablation"
-python -m deepjit_apple.benchmarks.report "$R/ablation"
-python -m deepjit_apple.benchmarks.route encoder 513 --ablate --out "$R/ablation"
-python -m deepjit_apple.benchmarks.route decoder 33 --steps 16 --ablate --out "$R/ablation"
+python -m adaptive_apple.benchmarks.probes "$R/probes.json"
+python -m adaptive_apple.benchmarks.boundaries --out "$R"
+python -m adaptive_apple.benchmarks.boundaries --out "$R" --backings
+python -m adaptive_apple.benchmarks.audit "$R"
+python -m adaptive_apple.benchmarks.benchmark all --ablate --encoder 513 --decoder 33 --out "$R/ablation"
+python -m adaptive_apple.benchmarks.report "$R/ablation"
+python -m adaptive_apple.benchmarks.route encoder 513 --ablate --out "$R/ablation"
+python -m adaptive_apple.benchmarks.route decoder 33 --steps 16 --ablate --out "$R/ablation"
 ```
 
 ## 验证设计
@@ -125,7 +126,7 @@ python -m deepjit_apple.benchmarks.route decoder 33 --steps 16 --ablate --out "$
 
 ### 用户入口回放和采用建议
 
-使用 `deepjit_apple.benchmarks.route` 以独立的第三个种子 1234 回放。[三次实际选择和回退原因](measurements/m4-20261224/routes.json) 记录了加载后的结果。首轮离线报告经过仓库的无头浏览器筛选和切换测试。
+使用 `adaptive_apple.benchmarks.route` 以独立的第三个种子 1234 回放。[三次实际选择和回退原因](measurements/m4-20261224/routes.json) 记录了加载后的结果。首轮离线报告经过仓库的无头浏览器筛选和切换测试。
 
 - 编码选中 ane/hq128，DeepJIT 磁盘命中，输出相对 L2 为 0.0014093。保留按形状和目标选择的方式。能耗优先时需要重新验证接近的候选。
 - 两份解码计划按时延都首选 ane/full。回放时 SDK 均在加载 ANE 偏好函数时返回 Foundation._GenericObjCError 0，重跑计划的四个显式备选也未能加载。两次 auto 都在创建会话前回退到合格的 gpu/full，DeepJIT 磁盘命中，输出相对 L2 为 0.00036694。没有跨设备迁移已经生成的状态。强制偏好的限制另由故障注入测试覆盖。

@@ -8,7 +8,7 @@ np = pytest.importorskip("numpy")
 
 
 def example():
-    from deepjit_apple.coreai import Graph
+    from adaptive_apple.coreai import Graph
 
     return Graph("add", None, {"rev": 1}, {"x": {"shape": [1, -1]}},
                  {"main": {}}, {"w": np.arange(6).reshape(2, 3).T},
@@ -55,7 +55,7 @@ def test_bad_shapes(cfg):
 @pytest.mark.parametrize("failure", ["unavailable", "wrong shape"])
 def test_entry_isolation(failure):
     pytest.importorskip("coreai")
-    from deepjit_apple.coreai._sdk import Executable
+    from adaptive_apple.coreai._sdk import Executable
 
     def load(name):
         if name == "main_b" and failure == "unavailable":

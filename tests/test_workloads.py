@@ -7,10 +7,10 @@ import warnings
 
 import pytest
 
-from deepjit_apple.benchmarks.benchmark import home_env
-from deepjit_apple.benchmarks.power import exclusive
+from adaptive_apple.benchmarks.benchmark import home_env
+from adaptive_apple.benchmarks.power import exclusive
 
-pytestmark = pytest.mark.skipif(os.getenv("DEEPJIT_COREAI_TEST_DEVICE") != "1",
+pytestmark = pytest.mark.skipif(os.getenv("ADAPTIVE_COREAI_TEST_DEVICE") != "1",
                                 reason="opt-in Core AI device tests")
 
 
@@ -31,8 +31,8 @@ def test_transformer(tmp_path, kind, device):
     # specialization in a second process. Ordinary checks must never recover.
     env = home_env(tmp_path / "home")
     env["COREAI_JIT_CACHE_DIR"] = str(tmp_path / "jit")
-    targeted = device == "ane" and os.getenv("DEEPJIT_COREAI_TEST_INVALIDATE") == "1"
-    command = [sys.executable, "-m", "deepjit_apple.benchmarks.validate", "32", kind, device, "907"]
+    targeted = device == "ane" and os.getenv("ADAPTIVE_COREAI_TEST_INVALIDATE") == "1"
+    command = [sys.executable, "-m", "adaptive_apple.benchmarks.validate", "32", kind, device, "907"]
     if targeted:
         command.append("--invalidate-ane-cache")
     for origin in ("build", "disk"):

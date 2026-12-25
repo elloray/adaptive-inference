@@ -1,13 +1,13 @@
 import pytest
 
-from deepjit_apple.attention import AttentionPlan
-from deepjit_apple.benchmarks.benchmark import candidates
+from adaptive_apple.attention import AttentionPlan
+from adaptive_apple.benchmarks.benchmark import candidates
 
 
 def test_long_pool_and_expansion():
-    pytest.importorskip("deepjit_apple.coreai")
+    pytest.importorskip("adaptive_apple.coreai")
     pytest.importorskip("coreai")
-    from deepjit_apple.benchmarks.graphs import CHUNKED, options
+    from adaptive_apple.benchmarks.graphs import CHUNKED, options
     pool = candidates("encoder", True, True)
     assert len(set(pool)) == len(pool) == 9
     for name, (size, separate) in CHUNKED.items():
@@ -25,13 +25,13 @@ def test_long_pool_and_expansion():
 @pytest.mark.parametrize("long_context", [False, True])
 def test_offline_benchmark_report_and_veto(tmp_path, monkeypatch, long_context):
     """Run the CLI controller with synthetic rows and no model, device or monitor."""
-    pytest.importorskip("deepjit_apple.coreai")
+    pytest.importorskip("adaptive_apple.coreai")
     pytest.importorskip("coreai")
     import asyncio
     import json
     import sys
     from contextlib import nullcontext
-    from deepjit_apple.benchmarks import benchmark, graphs, report, route
+    from adaptive_apple.benchmarks import benchmark, graphs, report, route
     from types import SimpleNamespace
 
     monkeypatch.setattr(benchmark, "environment", lambda: dict(hardware="test", memory=0,

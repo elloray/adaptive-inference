@@ -1,18 +1,22 @@
 # Implementation evidence
 
 The original experiments used the DeepJIT fork, starting from upstream
-`ca6c35fdbf9d925980261c4b4361373931d92d1d`. Apple Clang initially stopped
-at the Linux DWFL include. The separate backend now uses a small Darwin
-guard in `include/deep_jit/utils/exception.hpp`. Its integration tests cover
-the shared Runtime and the native trace. This project depends on the public
-Core AI API. References to the original bridge and smoke test
-below point to a pinned fork revision for historical context.
+`ca6c35fdbf9d925980261c4b4361373931d92d1d`. The current runtime has no source, link, package or
+environment dependency on that fork. Its historical smoke tests remain linked
+for provenance. The native tensor and model bridge was adapted under the
+[MIT license](../LICENSE) from the fork's revision
+`5d0906cf56c50756d29f33ae971644b3578dc32a`. The current C++ recipe cache,
+publication API and Python host live here and build without that checkout.
+Historical numbers below refer to their original versions.
 
 ## Native backend and optional Python package
 
-The [Python binding](../deepjit_apple/coreai/README.md) adapts a graph
-author to DeepJIT's C++ builder callback. The native backend seals the
-graph on a cache miss. The Swift bridge validates and specializes it at
+The [Python binding](../adaptive_apple/coreai/README.md) supplies a registered
+author to a C++ transaction in [cache.hpp](../adaptive_apple/coreai/csrc/cache.hpp).
+SHA-256 covers the four length-prefixed recipe fields. A per-key advisory lock
+protects election and publication by same-volume directory rename. A separate
+marker protects specializations. The host owns the bounded per-runtime model
+pool and optional background builders. The Swift bridge validates and specializes it at
 load time. A standalone C++ consumer can open the same export without
 the binding. The [client tests](../tests/test_coreai_proj/test_clients.py)
 check the linked and loaded libraries, start consumers with an empty PATH
@@ -31,19 +35,19 @@ The links below describe the design inputs. [Local observations](RESULTS.zh.md) 
 
 | Primary source | Decision and implementation | Check |
 | --- | --- | --- |
-| [WWDC26 324](https://developer.apple.com/videos/play/wwdc2026/324/) and [326](https://developer.apple.com/videos/play/wwdc2026/326/) | Keep serialized programs independent of device specialization. [Bridge](https://github.com/elloray/DeepJIT/blob/68a046400bc9a9c3252b89dd66598b9cad71263c/apple/deep_jit/coreai/_bridge.py) holds each model and its functions. Request-owned SDK state lives in [Session](../deepjit_apple/benchmarks/session.py). AOT is out of scope. | The same disk entry loads under different preferences. [Lifecycle](../deepjit_apple/benchmarks/lifecycle.py) separates build, load and first launch. |
-| [Authoring](https://apple.github.io/coreai-torch/main/coreai-core/tutorials/construct-a-graph.html), [running](https://apple.github.io/coreai-torch/main/coreai-core/tutorials/run-an-aimodel.html) and [Python API](https://apple.github.io/coreai-torch/main/coreai-core/api/coreai.html) | The installed 1.0.0 facade already exports graph and math ops. Use `ai.Module.create()`, `@ai.graph`, `Annotated[ai.Value, ai.TensorType(...)]` and `ai.AIProgram.save_asset`. `AIModelAsset` is in authoring. Use the async one-shot `rt.AIModel.load(path, options)`, synchronous `load_function(name)`, then `await fn(inputs, state=state)`. | [smoke.py](https://github.com/elloray/DeepJIT/blob/68a046400bc9a9c3252b89dd66598b9cad71263c/apple/examples/coreai/smoke.py) wrote a directory and returned [0, 2, 4, 6] in a different process. [basic.py](../deepjit_apple/benchmarks/basic.py) returned [1, 2, 3, 4] through C++. |
-| [Apple ANE article](https://machinelearning.apple.com/research/neural-engine-transformers) and [attention reference at 590eb359](https://github.com/apple-aiml-research/ml-ane-transformers/blob/590eb35913622cdef217ebc5329047aab389ac98/ane_transformers/reference/multihead_attention.py) | [graphs.py](../deepjit_apple/benchmarks/graphs.py) uses 4D channel-first FP16 1×1 projections, one K transpose, key-axis softmax, optional per-head splits and QKV fusion. | [reference.py](../deepjit_apple/benchmarks/reference.py) independently evaluates token-major FP32 QKᵀ with last-axis stable softmax. No legacy conversion dependencies. |
+| [WWDC26 324](https://developer.apple.com/videos/play/wwdc2026/324/) and [326](https://developer.apple.com/videos/play/wwdc2026/326/) | Keep serialized programs independent of device specialization. [Bridge](../adaptive_apple/coreai/csrc/Bridge.swift) holds each model and its functions. Request-owned SDK state lives in [Session](../adaptive_apple/benchmarks/session.py). AOT is out of scope. | The same disk entry loads under different preferences. [Lifecycle](../adaptive_apple/benchmarks/lifecycle.py) separates build, load and first launch. |
+| [Authoring](https://apple.github.io/coreai-torch/main/coreai-core/tutorials/construct-a-graph.html), [running](https://apple.github.io/coreai-torch/main/coreai-core/tutorials/run-an-aimodel.html) and [Python API](https://apple.github.io/coreai-torch/main/coreai-core/api/coreai.html) | The installed 1.0.0 facade already exports graph and math ops. Use `ai.Module.create()`, `@ai.graph`, `Annotated[ai.Value, ai.TensorType(...)]` and `ai.AIProgram.save_asset`. `AIModelAsset` is in authoring. Use the async one-shot `rt.AIModel.load(path, options)`, synchronous `load_function(name)`, then `await fn(inputs, state=state)`. | [smoke.py](https://github.com/elloray/DeepJIT/blob/68a046400bc9a9c3252b89dd66598b9cad71263c/apple/examples/coreai/smoke.py) wrote a directory and returned [0, 2, 4, 6] in a different process. [basic.py](../adaptive_apple/benchmarks/basic.py) returned [1, 2, 3, 4] through C++. |
+| [Apple ANE article](https://machinelearning.apple.com/research/neural-engine-transformers) and [attention reference at 590eb359](https://github.com/apple-aiml-research/ml-ane-transformers/blob/590eb35913622cdef217ebc5329047aab389ac98/ane_transformers/reference/multihead_attention.py) | [graphs.py](../adaptive_apple/benchmarks/graphs.py) uses 4D channel-first FP16 1×1 projections, one K transpose, key-axis softmax, optional per-head splits and QKV fusion. | [reference.py](../adaptive_apple/benchmarks/reference.py) independently evaluates token-major FP32 QKᵀ with last-axis stable softmax. No legacy conversion dependencies. |
 | [WWDC26 325](https://developer.apple.com/videos/play/wwdc2026/325/) | Compare rewrites against the same graph semantics. Keep static graphs for each length and one dynamic control with a negative dimension. | Inspect per-length cache origins, errors and system telemetry. Explicit preferences are requests to the system scheduler. |
-| [coreai-models catalog at 14b40fd9](https://github.com/apple/coreai-models/blob/14b40fd98a998f275e00d8f9027e36d6adf9c08d/models/README.md) and [VLM export](https://github.com/apple/coreai-models/blob/14b40fd98a998f275e00d8f9027e36d6adf9c08d/python/src/coreai_models/vlm/export.py) | The catalog describes prefill, decode, KV and fixed states. The export path supplies named KV buffers through its converter. Direct authoring 1.0.0 exposed no equivalent public mutation annotation. Isolate that annotation in [state_compat.py](../deepjit_apple/benchmarks/state_compat.py). Preserve other argument attributes. | The loader compares actual state names for each entry with the graph schema. The isolated test checks every step, a second session and replacement prompts. |
+| [coreai-models catalog at 14b40fd9](https://github.com/apple/coreai-models/blob/14b40fd98a998f275e00d8f9027e36d6adf9c08d/models/README.md) and [VLM export](https://github.com/apple/coreai-models/blob/14b40fd98a998f275e00d8f9027e36d6adf9c08d/python/src/coreai_models/vlm/export.py) | The catalog describes prefill, decode, KV and fixed states. The export path supplies named KV buffers through its converter. Direct authoring 1.0.0 exposed no equivalent public mutation annotation. Isolate that annotation in [state_compat.py](../adaptive_apple/benchmarks/state_compat.py). Preserve other argument attributes. | The loader compares actual state names for each entry with the graph schema. The isolated test checks every step, a second session and replacement prompts. |
 | [coreai-torch at 0ab1e0bc](https://github.com/apple/coreai-torch/tree/0ab1e0bc8270f845d2006e41aa5707ad8c58e889) | TorchConverter can lower exported programs through decompositions or registered lowerings. The necessary operations are available directly from the installed facade. | Build and test in a venv without PyTorch. The private import is confined to the version-gated example. |
-| [macmon at ee660bb4](https://github.com/vladkens/macmon/blob/ee660bb486d97f2b7a7a304a827223ebbc4a0227/readme.md) | Confirmed 0.12.3 pipe interval is milliseconds. [power.py](../deepjit_apple/benchmarks/power.py) reads timezone-aware ISO timestamps and chip, CPU, GPU and ANE power in watts. | [report.py](../deepjit_apple/benchmarks/report.py) recomputes trimmed integrals from raw samples before writing results. The portable tests cover missing and short windows. |
+| [macmon at ee660bb4](https://github.com/vladkens/macmon/blob/ee660bb486d97f2b7a7a304a827223ebbc4a0227/readme.md) | Confirmed 0.12.3 pipe interval is milliseconds. [power.py](../adaptive_apple/benchmarks/power.py) reads timezone-aware ISO timestamps and chip, CPU, GPU and ANE power in watts. | [report.py](../adaptive_apple/benchmarks/report.py) recomputes trimmed integrals from raw samples before writing results. The portable tests cover missing and short windows. |
 
 ## State correctness
 
 The cached graphs share one serialized model with two functions. Prefill is causal. Each decode step masks unused positions including the slot about to be written, then appends the current K and V exactly once for attention. A separate update is visible to the next call. The state has capacity rounded up to 32 slots after reserving 16 tokens. The gated update and the GPU-only slice update share this read path. Explicit KV keeps the output NDArray for the next call. It does not convert it to NumPy.
 
-During bring-up on this host the first version ignored the state argument during prefill. The native compiler terminated in `ReadHandleOpPattern::matchAndRewrite` (SIGSEGV). Preserving the unused tail from the input state instead of manufacturing a zero constant made the same native variants load and pass stepwise comparisons. Fresh prompts allocate fresh buffers. This is a local workaround, with no inference about the root cause inside Apple's compiler. The previously reported ANE dynamic slice failure was not intentionally reproduced. Candidate enumeration excludes that combination before loading. [layouts.py](../deepjit_apple/benchmarks/layouts.py) separately probes two split K/V representations and reduction-based single-query attention. Those experiments are outside automatic selection.
+During bring-up on this host the first version ignored the state argument during prefill. The native compiler terminated in `ReadHandleOpPattern::matchAndRewrite` (SIGSEGV). Preserving the unused tail from the input state instead of manufacturing a zero constant made the same native variants load and pass stepwise comparisons. Fresh prompts allocate fresh buffers. This is a local workaround, with no inference about the root cause inside Apple's compiler. The previously reported ANE dynamic slice failure was not intentionally reproduced. Candidate enumeration excludes that combination before loading. [layouts.py](../adaptive_apple/benchmarks/layouts.py) separately probes two split K/V representations and reduction-based single-query attention. Those experiments are outside automatic selection.
 
 ## Review checklist
 
@@ -54,15 +58,15 @@ During bring-up on this host the first version ignored the state argument during
 
 ## Specialization recovery and energy routing
 
-[The Apple runtime](../deepjit_apple/runtime.py) owns both opt-in policies.
+[The Apple runtime](../adaptive_apple/runtime.py) owns both opt-in policies.
 It uses the public compile, load, graph snapshot and verification APIs of
-[this package's binding](../deepjit_apple/coreai/__init__.py).
-DeepJIT owns the C++ memory cache and launches. This package never replaces an
-SDK method or edits a DeepJIT module. See the [usage guide](README.md#ane-specialization-recovery).
+[this package's binding](../adaptive_apple/coreai/__init__.py).
+The session pins its native model and uses the same published graph
+on a recovery retry. See the [usage guide](README.md#ane-specialization-recovery).
 
 The macOS 27 SDK exposes [AIModelCache](https://developer.apple.com/documentation/coreai/aimodelcache)
 and [specialization management](https://developer.apple.com/documentation/coreai/managing-model-specialization-and-caching).
-Python coreai-core 1.0.0 lacks per-entry eviction. Our [Swift helper](../deepjit_apple/ane_cache.swift)
+Python coreai-core 1.0.0 lacks per-entry eviction. Our [Swift helper](../adaptive_apple/ane_cache.swift)
 loads into the Python process to share its app identity. It takes the source
 URL and neural engine preference and never opens a private system cache path.
 
@@ -73,7 +77,7 @@ URL and neural engine preference and never opens a private system cache path.
 2. A failed compile has no public path, so resolve the original frozen graph
    with compile_without_load and a builder that refuses to regenerate it.
    An explicit load already identifies its directory.
-3. In a worker, lock the committed marker used by DeepJIT. Verify the manifest,
+3. In a worker, lock the committed marker used by the native loader. Verify the manifest,
    toolchain and asset again. Reopen the model with the same preference and
    check every declared function. An open failure, a different error or a
    partially usable family stops the repair. If all functions reopen, skip
@@ -101,10 +105,10 @@ After [building with the optional Swift helper](README.md#ane-specialization-rec
 
 ```sh
 R="$D/build/reload-energy/verified"
-python -m deepjit_apple.benchmarks.benchmark all --out "$R" --encoder 1024 --decoder 2048 \
+python -m adaptive_apple.benchmarks.benchmark all --out "$R" --encoder 1024 --decoder 2048 \
   --calibration-seed 1911 --evaluation-seed 3721 --evaluate-all --invalidate-ane-cache
-python -m deepjit_apple.benchmarks.report "$R"
-python -m deepjit_apple.benchmarks.route decoder 2048 --goal energy --steps 16 --out "$R" --invalidate-ane-cache
+python -m adaptive_apple.benchmarks.report "$R"
+python -m adaptive_apple.benchmarks.route decoder 2048 --goal energy --steps 16 --out "$R" --invalidate-ane-cache
 ```
 
 The two seeds and their adjacent session seeds must be disjoint. The extra evaluation flag measures all qualified peers on independent full requests even when a plan did not select them. Per-window JSON records the graph cache origin and whether specialization recovery was needed.

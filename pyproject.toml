@@ -3,9 +3,9 @@ requires = ["uv_build>=0.9,<0.13"]
 build-backend = "uv_build"
 
 [project]
-name = "deepjit-apple"
+name = "adaptive-apple"
 version = "0.1.0"
-description = "Python graph authoring, Core AI bindings and Apple silicon benchmarks for DeepJIT"
+description = "Standalone Core AI programs, graph optimization and benchmarks for Apple silicon"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -14,6 +14,7 @@ dependencies = ["numpy>=1.26"]
 
 [project.optional-dependencies]
 device = ["coreai-core==1.0.0", "pybind11==3.1.0", "ml_dtypes>=0.6"]
+qwen2 = ["safetensors==0.7.0"]
 test = ["pytest>=8"]
 browser = ["playwright"]
 

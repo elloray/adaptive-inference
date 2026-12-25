@@ -1,4 +1,4 @@
-"""Opt-in integration with a stock DeepJIT build, actual SDK loads and real repairs."""
+"""Opt-in integration with the standalone native bridge, actual SDK loads and real repairs."""
 import asyncio
 import os
 from pathlib import Path
@@ -6,9 +6,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from deepjit_apple.benchmarks.power import exclusive
+from adaptive_apple.benchmarks.power import exclusive
 
-pytestmark = pytest.mark.skipif(os.getenv("DEEPJIT_COREAI_TEST_DEVICE") != "1",
+pytestmark = pytest.mark.skipif(os.getenv("ADAPTIVE_COREAI_TEST_DEVICE") != "1",
                                 reason="opt-in Core AI device tests")
 
 
@@ -23,10 +23,10 @@ def cache(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_native_lookup_retry_preserves_executor(tmp_path, monkeypatch, explicit):
-    import _deepjit_apple_coreai as native
-    from deepjit_apple import coreai, recovery
-    from deepjit_apple.benchmarks.basic import graph
-    from deepjit_apple.runtime import Runtime
+    import _adaptive_apple_coreai as native
+    from adaptive_apple import coreai, recovery
+    from adaptive_apple.benchmarks.basic import graph
+    from adaptive_apple.runtime import Runtime
 
     marker = "Foundation._GenericObjCError 0"
     assert not recovery.lookup_failure(RuntimeError(f"no usable entries: {marker}"))
@@ -66,8 +66,8 @@ def test_native_lookup_retry_preserves_executor(tmp_path, monkeypatch, explicit)
 
 
 def test_diagnostic_never_rebuilds(tmp_path, monkeypatch):
-    from deepjit_apple.benchmarks import graphs
-    from deepjit_apple.benchmarks.recovery_check import check_one
+    from adaptive_apple.benchmarks import graphs
+    from adaptive_apple.benchmarks.recovery_check import check_one
 
     monkeypatch.setattr(graphs, "build", lambda *_: pytest.fail("unexpected graph build"))
     with pytest.raises(RuntimeError, match="previously committed"):
@@ -78,12 +78,12 @@ def test_diagnostic_never_rebuilds(tmp_path, monkeypatch):
 @pytest.mark.parametrize("explicit", [False, True])
 def test_repair_then_launch(tmp_path, monkeypatch, explicit):
     from coreai import runtime as rt
-    from deepjit_apple.coreai import verify_asset
-    from deepjit_apple import ane_cache, recovery
-    from deepjit_apple.benchmarks.basic import graph
-    from deepjit_apple.runtime import Runtime
+    from adaptive_apple.coreai import verify_asset
+    from adaptive_apple import ane_cache, recovery
+    from adaptive_apple.benchmarks.basic import graph
+    from adaptive_apple.runtime import Runtime
 
-    targeted = os.getenv("DEEPJIT_COREAI_TEST_INVALIDATE") == "1"
+    targeted = os.getenv("ADAPTIVE_COREAI_TEST_INVALIDATE") == "1"
     method = "invalidate" if targeted else "prime"
     options = dict(invalidate_ane_cache=True) if targeted else dict(recovery_dir=tmp_path)
     actions, lookups = [], []
@@ -144,10 +144,10 @@ def test_repair_then_launch(tmp_path, monkeypatch, explicit):
 
 def test_transient_failure_does_not_evict(tmp_path, monkeypatch):
     from coreai import runtime as rt
-    from deepjit_apple import recovery
-    from deepjit_apple.benchmarks.basic import graph
-    from deepjit_apple.routing import Router
-    from deepjit_apple.runtime import Runtime
+    from adaptive_apple import recovery
+    from adaptive_apple.benchmarks.basic import graph
+    from adaptive_apple.routing import Router
+    from adaptive_apple.runtime import Runtime
 
     calls = []
     original = rt.AIModel.load_function
@@ -176,8 +176,8 @@ def test_transient_failure_does_not_evict(tmp_path, monkeypatch):
 
 
 def test_configuration_is_explicit(tmp_path, monkeypatch):
-    from deepjit_apple import ane_cache
-    from deepjit_apple.runtime import Runtime
+    from adaptive_apple import ane_cache
+    from adaptive_apple.runtime import Runtime
 
     monkeypatch.delenv(ane_cache.LIBRARY_ENV, raising=False)
     with pytest.raises(ValueError, match="either"):
@@ -192,9 +192,9 @@ def test_configuration_is_explicit(tmp_path, monkeypatch):
 
 def test_only_function_lookup_can_recover(tmp_path, monkeypatch):
     from coreai import runtime as rt
-    from deepjit_apple import recovery
-    from deepjit_apple.benchmarks.basic import graph
-    from deepjit_apple.runtime import Runtime
+    from adaptive_apple import recovery
+    from adaptive_apple.benchmarks.basic import graph
+    from adaptive_apple.runtime import Runtime
 
     monkeypatch.setattr(recovery, "repair", lambda *a, **k: pytest.fail("unexpected recovery"))
     message = "Foundation._GenericObjCError 0"
@@ -230,9 +230,9 @@ def test_only_function_lookup_can_recover(tmp_path, monkeypatch):
 
 def test_bounded_failure_and_no_cross_request_state(tmp_path, monkeypatch):
     from coreai import runtime as rt
-    from deepjit_apple import recovery
-    from deepjit_apple.benchmarks.basic import graph
-    from deepjit_apple.runtime import Runtime
+    from adaptive_apple import recovery
+    from adaptive_apple.benchmarks.basic import graph
+    from adaptive_apple.runtime import Runtime
 
     attempts = []
 

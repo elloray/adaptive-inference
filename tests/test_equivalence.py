@@ -4,9 +4,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from deepjit_apple.attention import AttentionPlan
-from deepjit_apple.layout import windows_nhwc
-from deepjit_apple.reuse import replace_slot
+from adaptive_apple.attention import AttentionPlan
+from adaptive_apple.layout import windows_nhwc
+from adaptive_apple.reuse import replace_slot
 
 
 @pytest.fixture

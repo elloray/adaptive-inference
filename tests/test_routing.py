@@ -2,8 +2,8 @@ import json
 from datetime import datetime, timezone
 
 import pytest
-from deepjit_apple.routing import Router, scores
-from deepjit_apple.benchmarks.power import integrate, read_log
+from adaptive_apple.routing import Router, scores
+from adaptive_apple.benchmarks.power import integrate, read_log
 
 
 def rows_for(name, latency, energy, phase="encode"):
@@ -96,7 +96,7 @@ def test_incomplete_measurements(tmp_path):
 
 def test_stable_and_qualified_fallback(tmp_path, monkeypatch):
     import asyncio
-    from deepjit_apple import routing
+    from adaptive_apple import routing
 
     names = ["gpu/base", "ane/a", "ane/b", "cpu/base", "default/base"]
     r = Router(tmp_path, {}, names)
@@ -128,7 +128,7 @@ def test_stable_and_qualified_fallback(tmp_path, monkeypatch):
 
 def test_veto_does_not_change_device_or_replay(tmp_path, monkeypatch):
     import asyncio
-    from deepjit_apple import routing
+    from adaptive_apple import routing
 
     names = ["ane/main", "ane/extra", "cpu/base"]
     r = Router(tmp_path, {}, names)
@@ -175,7 +175,7 @@ def test_paired_request_energy(tmp_path):
 
 
 def test_archived_energy_policy_is_only_used_for_replay(tmp_path):
-    from deepjit_apple.benchmarks.report import _OriginalRouter, audit_plans
+    from adaptive_apple.benchmarks.report import _OriginalRouter, audit_plans
 
     data = (energy_rows("gpu/base", 400, [3000, 3100, 3200])
             + energy_rows("ane/quick", 60, [396, 489, 532])
@@ -211,7 +211,7 @@ def test_energy_guard_keeps_supported_winner(tmp_path, quick, slow):
 def test_benchmark_reserves_space_on_output_cache_and_temp_volumes(monkeypatch, tmp_path):
     from pathlib import Path
     from types import SimpleNamespace
-    from deepjit_apple.benchmarks import benchmark
+    from adaptive_apple.benchmarks import benchmark
 
     work = tmp_path.resolve()
     cache = work / "cache"
@@ -233,7 +233,7 @@ def test_benchmark_reserves_space_on_output_cache_and_temp_volumes(monkeypatch, 
 
 @pytest.mark.parametrize("suite,expected", [(1, "ane/slow"), (2, "ane/first")])
 def test_distinct_v2_plans_only_replayed_offline(tmp_path, suite, expected):
-    from deepjit_apple.benchmarks.report import _OrderedRouter, _PairedRouter, audit_plans
+    from adaptive_apple.benchmarks.report import _OrderedRouter, _PairedRouter, audit_plans
 
     data = (energy_rows("gpu/base", 400, [3000]*3)
             + energy_rows("ane/first", 150, [401]*3)
@@ -249,7 +249,7 @@ def test_distinct_v2_plans_only_replayed_offline(tmp_path, suite, expected):
 
 
 def test_separate_cli_runs_use_recorded_seed_and_shape(tmp_path):
-    from deepjit_apple.benchmarks.benchmark import check_evaluation_seed
+    from adaptive_apple.benchmarks.benchmark import check_evaluation_seed
 
     ctx = dict(task="encoder", length=4096, invalidate_ane_cache=True)
     with pytest.raises(RuntimeError, match="no matching"):
@@ -268,7 +268,7 @@ def test_separate_cli_runs_use_recorded_seed_and_shape(tmp_path):
 
 def test_router_separates_opt_in_recovery_and_accepts_path(tmp_path, monkeypatch):
     import asyncio
-    from deepjit_apple import routing
+    from adaptive_apple import routing
 
     options = []
 

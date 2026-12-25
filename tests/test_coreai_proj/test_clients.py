@@ -1,4 +1,4 @@
-"""Applications linked to the native library alone, using only the two source checkouts."""
+"""Applications linked to the native library alone, without Python on the loader path."""
 import asyncio
 from dataclasses import replace
 from importlib.metadata import version
@@ -9,27 +9,25 @@ import subprocess
 
 import pytest
 
-api = pytest.importorskip("_deepjit_apple_coreai")
+api = pytest.importorskip("_adaptive_apple_coreai")
 pytest.importorskip("coreai")
 
-from deepjit_apple.benchmarks.basic import graph
-from deepjit_apple.coreai import Runtime
+from adaptive_apple.benchmarks.basic import graph
+from adaptive_apple.coreai import Runtime
 
 
 @pytest.fixture(scope="module")
 def clients(tmp_path_factory):
-    if not os.getenv("DEEPJIT_ROOT"):
-        pytest.skip("set DEEPJIT_ROOT to test native clients")
-    root = Path(os.environ["DEEPJIT_ROOT"])
+    root = Path(__file__).resolve().parents[2]
     build = Path(api.__file__).parent
     out = tmp_path_factory.mktemp("clients")
     for name in ("standalone", "cache"):
         subprocess.run([
-            os.environ.get("CXX", "clang++"), "-std=c++20", "-DDJ_DISABLE_GIL=1", "-mmacosx-version-min=27.0",
-            "-I", root / "include", "-I", build, root / f"tests/test_coreai_proj/{name}.cpp",
-            "-L", build, "-ldeep_jit_coreai", "-Wl,-rpath," + str(build), "-o", out / name,
+            os.environ.get("CXX", "clang++"), "-std=c++20", "-mmacosx-version-min=27.0",
+            "-I", root / "adaptive_apple/coreai/csrc", "-I", build, root / f"tests/test_coreai_proj/{name}.cpp",
+            "-L", build, "-ladaptive_coreai", "-Wl,-rpath," + str(build), "-o", out / name,
         ], check=True, timeout=90)
-    for image in (out / "standalone", out / "cache", build / "libdeep_jit_coreai.dylib"):
+    for image in (out / "standalone", out / "cache", build / "libadaptive_coreai.dylib"):
         deps = subprocess.check_output(["otool", "-L", image], text=True).splitlines()[1:]
         assert all("python" not in Path(line.split(" (")[0]).name.lower() for line in deps)
     return out
@@ -52,7 +50,7 @@ def run_client(exe, env, *args, error=None):
     else:
         assert child.returncode == 0, child.stderr[-1600:]
     if env.get("DYLD_PRINT_LIBRARIES"):
-        assert "libdeep_jit_coreai.dylib" in child.stderr
+        assert "libadaptive_coreai.dylib" in child.stderr
         for line in child.stderr.splitlines():
             if line.startswith("dyld"):
                 assert not Path(line).name.lower().startswith(("python", "libpython"))

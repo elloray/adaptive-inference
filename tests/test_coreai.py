@@ -9,12 +9,12 @@ import sys
 
 import pytest
 
-pytest.importorskip("_deepjit_apple_coreai")
+pytest.importorskip("_adaptive_apple_coreai")
 pytest.importorskip("coreai")
 np = pytest.importorskip("numpy")
 
-from deepjit_apple.coreai import Runtime, compiler_info, verify_asset
-from deepjit_apple.benchmarks.basic import graph
+from adaptive_apple.coreai import Runtime, compiler_info, verify_asset
+from adaptive_apple.benchmarks.basic import graph
 
 
 @pytest.fixture(autouse=True)
@@ -25,90 +25,39 @@ def cache(tmp_path, monkeypatch):
 
 
 def test_config_exception():
-    # Exercise the shared C++ Config assertion through the public Python API.
-    with pytest.raises(RuntimeError) as error:
+    with pytest.raises(ValueError, match="prefix must not be empty"):
         Runtime(prefix="")
-    message = str(error.value)
-    assert "Assertion error (" in message and "deep_jit/runtime/config.hpp:" in message
-    assert "environment variable prefix must not be empty" in message
-    assert "\nC++ trace (most recent call first):\n  #0 " in message
-    assert "PyEval_" not in message
 
 
-@pytest.fixture(scope="module")
-def native_ext(tmp_path_factory):
-    if not os.getenv("DEEPJIT_ROOT"):
-        pytest.skip("set DEEPJIT_ROOT to test C++ embedding")
-    import pybind11
-    import sysconfig
+def test_native_metadata():
+    async def run():
+        j, g = Runtime(), graph()
+        for i, value in enumerate([None, "label", "123", "null", {"id": 1}, [True, 2]]):
+            flags = {"case": i}
+            path, _ = await j.compile_without_load(g, options=flags, extra_meta=value)
+            k, _ = await j.compile(g, options=flags, extra_meta="ignored")
+            assert Path(k.path) == path
+            meta = json.loads((path / "meta.json").read_text())
+            assert ("extra" in meta) == (value is not None)
+            assert meta.get("extra") == value
 
-    root = Path(__file__).resolve().parents[1]
-    directory = tmp_path_factory.mktemp("native")
-    import _deepjit_apple_coreai
-    build = Path(_deepjit_apple_coreai.__file__).parent
-    extension = directory / ("coreai_native_test" + sysconfig.get_config_var("EXT_SUFFIX"))
-    subprocess.run([
-        os.environ.get("CXX", "clang++"), "-std=c++20", "-bundle", "-Wl,-undefined,dynamic_lookup",
-        "-fvisibility=hidden", "-I", Path(os.environ["DEEPJIT_ROOT"]) / "include", "-I", sysconfig.get_path("include"),
-        "-I", pybind11.get_include(), "-I", root / "deepjit_apple/coreai/csrc", "-I", build,
-        "-L", build, "-ldeep_jit_coreai", "-Wl,-rpath," + str(build),
-        root / "tests/test_coreai_proj/native.cpp", "-o", extension,
-    ], check=True, timeout=90)
-    return directory
+    asyncio.run(run())
 
 
-def test_native_metadata(native_ext, monkeypatch):
-    root = Path(__file__).resolve().parents[1]
-    monkeypatch.syspath_prepend(str(native_ext))
-    monkeypatch.setenv("COREAI_JIT_DEVICE", "gpu")
-    import coreai_native_test
-
-    g = graph()
-    source, weights = g.snapshot()
-    paths = coreai_native_test.build(str(root), source, lambda s, f: g.builder(s, weights, f))
-    expected = [None, "label", "123", "null", {"id": 1}, [True, 2]]
-    for path, value in zip(paths, expected, strict=True):
-        meta = json.loads((Path(path) / "meta.json").read_text())
-        assert ("extra" in meta) == (value is not None)
-        assert meta.get("extra") == value
-
-
-@pytest.mark.parametrize("dry,reset", [(False, False), (True, False), (True, True)])
-def test_cpp_lifetime(native_ext, tmp_path, monkeypatch, dry, reset):
-    # Test the exit code as well as the result. A global LazyInit outlives CPython.
+@pytest.mark.parametrize("close", [True, False])
+def test_precompiler_lifetime(tmp_path, close):
     code = """
-import asyncio, json, os, sys
-from pathlib import Path
-import numpy as np
-import _deepjit_apple_coreai
-import coreai_native_test as host
-from deepjit_apple.benchmarks.basic import graph
-
-g = graph()
-source, weights = g.snapshot()
-def build(spec, flags):
-    return g.builder(spec, weights, flags)
-
+import asyncio, sys
+from adaptive_apple.benchmarks.basic import Runtime, graph
 async def run():
-    host.start(str(Path.cwd()))
-    assert host.get_jit() is not None
-    x = np.arange(4, dtype=np.float32)
-    if os.environ["COREAI_JIT_DRY_RUN"] == "0":
-        path = Path(host.keyed(source, build))
-        assert json.loads((path / "meta.json").read_text())["compiler_options"] == {}
-    pending = host.run(source, build, {"x": x}, sys.argv[1] == "reset")
-    if os.environ["COREAI_JIT_DRY_RUN"] == "1":
-        assert pending is None
-    else:
-        result = await pending if hasattr(pending, "__await__") else pending
-        np.testing.assert_array_equal(result["y"].numpy(), x + 1)
-
+    runtime = Runtime()
+    assert await runtime.compile(graph()) == (None, "queued")
+    if sys.argv[1] == "close":
+        runtime.close()
 asyncio.run(run())
 """
-    monkeypatch.setenv("PYTHONPATH", str(native_ext), prepend=os.pathsep)
-    env = dict(os.environ, COREAI_JIT_DRY_RUN=str(int(dry)), COREAI_JIT_COMPILE_THREADS="1")
-    subprocess.run([sys.executable, "-c", code, "reset" if reset else "static"],
-                   env=env, check=True, timeout=30)
+    subprocess.run([sys.executable, "-c", code, "close" if close else "exit"],
+                   env=dict(os.environ, COREAI_JIT_DRY_RUN="1"), check=True, timeout=30)
     assert len(list(tmp_path.rglob(".committed"))) == 1
 
 
@@ -242,7 +191,7 @@ import asyncio, sys
 from dataclasses import replace
 import ml_dtypes as ml
 import numpy as np
-from deepjit_apple.benchmarks.basic import graph, Runtime
+from adaptive_apple.benchmarks.basic import graph, Runtime
 
 async def run():
     original = graph()
@@ -365,11 +314,11 @@ def test_verified_cache_fallback(tmp_path, monkeypatch):
         # The global switch is latched on first use in each process.
         code = """
 import asyncio
-from deepjit_apple.benchmarks.basic import Runtime, graph
+from adaptive_apple.benchmarks.basic import Runtime, graph
 asyncio.run(Runtime().compile_without_load(graph()))
 """
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                           env={**os.environ, "DJ_DISABLE_CACHE_FALLBACK": "1"}, timeout=30)
+                           env={**os.environ, "COREAI_JIT_DISABLE_CACHE_FALLBACK": "1"}, timeout=30)
         assert p.returncode != 0 and "ValueError: corrupt Core AI manifest" in p.stderr
 
     asyncio.run(run())
@@ -385,7 +334,7 @@ def test_lock_deadline_and_fallback(tmp_path):
     code = """
 import asyncio, sys
 from pathlib import Path
-from deepjit_apple.benchmarks.basic import Runtime, graph
+from adaptive_apple.benchmarks.basic import Runtime, graph
 
 async def run():
     j, g = Runtime(), graph()
@@ -414,7 +363,7 @@ asyncio.run(run())
         fcntl.flock(marker, fcntl.LOCK_EX)
         for mode in ("fallback", "disabled", "single"):
             roots = (tmp_path,) if mode == "single" else (tmp_path, backup)
-            env = dict(os.environ, DJ_FS_TIMEOUT_MS="150", DJ_DISABLE_CACHE_FALLBACK="1" if mode == "disabled" else "0",
+            env = dict(os.environ, COREAI_JIT_TIMEOUT_MS="150", COREAI_JIT_DISABLE_CACHE_FALLBACK="1" if mode == "disabled" else "0",
                        COREAI_JIT_CACHE_DIR=os.pathsep.join(map(str, roots)))
             subprocess.run([sys.executable, "-c", code, path, mode, backup], env=env, check=True, timeout=30)
     assert Path(asyncio.run(Runtime().load(path)).path) == path
@@ -423,7 +372,7 @@ asyncio.run(run())
 def test_zero_timeout_waits_for_marker(tmp_path):
     import fcntl
     import threading
-    from deepjit_apple.coreai._sdk import _lock_marker
+    from adaptive_apple.coreai._sdk import _lock_marker
 
     path = tmp_path / "marker"
     acquired = threading.Event()
@@ -498,7 +447,7 @@ def test_restart_and_process_race(tmp_path):
     code = """
 import asyncio
 import os
-from deepjit_apple.benchmarks.basic import Runtime, graph
+from adaptive_apple.benchmarks.basic import Runtime, graph
 async def run():
     g = graph()
     if os.getenv("NO_BUILD"):
@@ -520,7 +469,7 @@ def test_dry_run(tmp_path):
     code = """
 import asyncio, os
 from pathlib import Path
-from deepjit_apple.benchmarks.basic import Runtime, graph
+from adaptive_apple.benchmarks.basic import Runtime, graph
 async def run():
     jit = Runtime()
     kernel, source = await jit.compile(graph(), extra_meta="123")
@@ -565,7 +514,7 @@ def test_options_and_metadata(monkeypatch):
 def test_bind_uses_launch_entry(monkeypatch, use_prefix):
     from test_coreai_proj.basic import dynamic_graph
 
-    monkeypatch.setenv("DJ_JIT_ENTRY", "main_large" if use_prefix else "main_small")
+    monkeypatch.setenv("ADAPTIVE_JIT_ENTRY", "main_large" if use_prefix else "main_small")
     if use_prefix:
         monkeypatch.setenv("COREAI_JIT_ENTRY", "main_small")
     else:
@@ -643,7 +592,7 @@ def test_native_no_sdk_calls(monkeypatch, tmp_path):
     code = """
 import asyncio, sys
 import numpy as np
-from deepjit_apple.coreai import Runtime
+from adaptive_apple.coreai import Runtime
 sys.modules["coreai"] = None
 async def run():
     j = Runtime(device="gpu")
@@ -744,3 +693,30 @@ def test_sdk_cancelled_waiter(monkeypatch, waiters):
         assert calls == [0, 1]
 
     asyncio.run(asyncio.wait_for(run(), 15))
+
+
+def test_bounded_pool_keeps_session_handle_alive(monkeypatch):
+    monkeypatch.setenv("COREAI_JIT_MAX_MODELS", "1")
+    j = Runtime(device="gpu")
+
+    async def run():
+        a, origin = await j.compile(graph())
+        assert origin == "build"
+        await j.compile(graph(bias=2))
+        b, origin = await j.compile(graph())
+        assert origin == "disk" and a is not b
+        out = await j.launch(a, {"x": np.arange(4, dtype=np.float32)})
+        np.testing.assert_array_equal(out["y"].numpy(), [1, 2, 3, 4])
+        with pytest.raises(ValueError, match="incompatible"):
+            await Runtime(device="ane").launch(a, {"x": np.arange(4, dtype=np.float32)})
+
+    asyncio.run(run())
+
+
+def test_precompiler_surfaces_failure(monkeypatch):
+    monkeypatch.setenv("COREAI_JIT_DRY_RUN", "1")
+    runtime = Runtime()
+    assert asyncio.run(runtime.compile(replace(graph(), builder=lambda *_: None))) == (None, "queued")
+    with pytest.raises(TypeError, match="builder"):
+        runtime.close()
+    runtime.close()

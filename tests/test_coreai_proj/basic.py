@@ -6,7 +6,7 @@ from typing import Annotated
 from coreai import authoring as ai
 import numpy as np
 
-from deepjit_apple.coreai import Graph
+from adaptive_apple.coreai import Graph
 
 
 def dynamic_graph(shapes):

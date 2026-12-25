@@ -25,7 +25,7 @@
 
 ## 恢复策略
 
-当前请从 `deepjit_apple.runtime` 导入 `Runtime`。优化库对接未经修改的精简 DeepJIT，独立提供[恢复逻辑](../deepjit_apple/recovery.py)和 [Swift 辅助库](../deepjit_apple/ane_cache.swift)。下文的历史测量保留原始版本与结果。
+当前请从 `adaptive_apple.runtime` 导入 `Runtime`。优化库通过本项目的 Core AI 运行时提供[恢复逻辑](../adaptive_apple/recovery.py)和 [Swift 辅助库](../adaptive_apple/ane_cache.swift)。下文的历史测量保留原始版本与结果。
 
 默认关闭恢复。显式选择 `device="ane"` 时，`recovery_dir=private_directory` 会选用临时子进程，需要存在且可写的私有目录。另一种方式是用 `--invalidate-ane-cache` 运行入口，或按[手动配置说明](README.md#ane-specialization-recovery)构建辅助库并传入 `invalidate_ane_cache=True`。两个选项互斥。
 
@@ -127,7 +127,7 @@ q 表示仅分块查询，hq 表示按头拆分再分块查询。每块读取完
 
 ## 复现步骤
 
-使用 [README](README.md) 的独立构建环境，预先设置扩展和 Python 模块所在的 PYTHONPATH、`USE_OS_COREAI=1`、独立可写的 `D`、`TMPDIR` 和 `COREAI_JIT_CACHE_DIR`。如需能量读数，将 macmon 放到 PATH。以下两次运行选择不同结果目录。第一组保留每个任务自己的 SDK 目录，第二组每个进程使用一次性 SDK 目录。后者需要每次重新承担初始化成本。两者都共享同一份 DeepJIT 资产。初次结果来自 c710bd5 的长序列矩阵，隔离入口增加于 66d789f。计划包含源码签名，修改后需要在新目录重做校准。
+使用 [README](README.md) 的独立构建环境，预先设置扩展和 Python 模块所在的 PYTHONPATH、`USE_OS_COREAI=1`、独立可写的 `D`、`TMPDIR` 和 `COREAI_JIT_CACHE_DIR`。如需能量读数，将 macmon 放到 PATH。以下两次运行选择不同结果目录。第一组保留每个任务自己的 SDK 目录，第二组每个进程使用一次性 SDK 目录。后者需要每次重新承担初始化成本。两者都共享当前运行时生成的同一份图资产。初次结果来自 c710bd5 的长序列矩阵，隔离入口增加于 66d789f。计划包含源码签名，修改后需要在新目录重做校准。
 
 ```sh
 export VECLIB_MAXIMUM_THREADS=1
@@ -142,22 +142,22 @@ for task in encoder decoder; do
             out="$R/$mode/$task-$n"
             flag=""
             if [ "$mode" = fresh ]; then flag=--fresh-workers; fi
-            python -m deepjit_apple.benchmarks.benchmark all --long-context $flag --"$task" "$n" --"$other" --timeout 240 --out "$out"
-            python -m deepjit_apple.benchmarks.report "$out"
-            python -m deepjit_apple.benchmarks.route "$task" "$n" --long-context $flag --out "$out"
+            python -m adaptive_apple.benchmarks.benchmark all --long-context $flag --"$task" "$n" --"$other" --timeout 240 --out "$out"
+            python -m adaptive_apple.benchmarks.report "$out"
+            python -m adaptive_apple.benchmarks.route "$task" "$n" --long-context $flag --out "$out"
         done
     done
 done
 ```
 
-针对曾经失败的私有实验资产，以下 `ASSET` 是含 `.committed` 与 `meta.json` 的 DeepJIT 条目目录，`USED_HOME` 为原来的私有运行目录。不能保证重现特定缓存状态。先完成普通目录的试验，避免在测试基线前预先恢复目标模型。加载对照的每个输出目录须为新目录。
+复查当前版本的私有实验资产时，以下 `ASSET` 是含 `.committed` 与 `meta.json` 的已校验条目目录，`USED_HOME` 为原来的私有运行目录。不能保证重现特定缓存状态。先完成普通目录的试验，避免在测试基线前预先恢复目标模型。加载对照的每个输出目录须为新目录。
 
 ```sh
-python -m deepjit_apple.benchmarks.load_probe "$ASSET" --used-home "$USED_HOME" --out "$R/reopen"
-python -m deepjit_apple.benchmarks.load_probe "$ASSET" --controls "$ANOTHER_ASSET" "$UNRELATED_ASSET" --used-home "$USED_HOME" --out "$R/controls"
+python -m adaptive_apple.benchmarks.load_probe "$ASSET" --used-home "$USED_HOME" --out "$R/reopen"
+python -m adaptive_apple.benchmarks.load_probe "$ASSET" --controls "$ANOTHER_ASSET" "$UNRELATED_ASSET" --used-home "$USED_HOME" --out "$R/controls"
 export HOME="$D/decoder-2048-home"
 export CFFIXED_USER_HOME="$HOME" XDG_CACHE_HOME="$HOME/.cache"
-python -m deepjit_apple.benchmarks.recovery_check "$R/recover-decoder.json" 2048 explicit split_heads fixed
+python -m adaptive_apple.benchmarks.recovery_check "$R/recover-decoder.json" 2048 explicit split_heads fixed
 ```
 
 `recovery_check` 需要已经存在的相同图与选项的缓存目录。若旧目录仍正常工作，会记录初始成功，不能将这次成功算成一次故障恢复。

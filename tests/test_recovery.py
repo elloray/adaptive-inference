@@ -10,14 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from deepjit_apple import ane_cache, recovery
+from adaptive_apple import ane_cache, recovery
 
 
 ERROR = "Foundation._GenericObjCError 0"
 
 
 def test_diagnostic_rejects_ane_slice_before_open(tmp_path):
-    from deepjit_apple.benchmarks.recovery_check import check_one
+    from adaptive_apple.benchmarks.recovery_check import check_one
 
     with pytest.raises(ValueError, match="slice_update"):
         asyncio.run(check_one("slice", 32, tmp_path, False))
@@ -41,7 +41,7 @@ def test_helper_requires_explicit_path(monkeypatch, tmp_path):
 
     def load(file):
         assert file == str(path)
-        return SimpleNamespace(deepjit_apple_delete_ane_specialization=delete)
+        return SimpleNamespace(adaptive_apple_delete_ane_specialization=delete)
 
     monkeypatch.setattr(ane_cache.ctypes, "CDLL", load)
     source = tmp_path / "路径 with spaces" / "model.aimodel"
@@ -60,7 +60,7 @@ def test_child_isolation_and_cleanup(tmp_path, monkeypatch, timeout):
         home = Path(env["HOME"])
         assert env["CFFIXED_USER_HOME"] == env["TMPDIR"] == str(home)
         assert home.parent == tmp_path and (home / "Library/Caches").is_dir()
-        assert command == [sys.executable, "-m", "deepjit_apple.recovery", str(tmp_path)]
+        assert command == [sys.executable, "-m", "adaptive_apple.recovery", str(tmp_path)]
         assert kwargs["timeout"] == 60
         seen.append(home)
         if timeout:
@@ -85,7 +85,7 @@ def asset(monkeypatch, tmp_path):
         assert path == root.resolve()
         return {"entries": {"prefill": {}, "decode": {}}}
 
-    monkeypatch.setitem(sys.modules, "deepjit_apple.coreai", SimpleNamespace(verify_asset=verify))
+    monkeypatch.setitem(sys.modules, "adaptive_apple.coreai", SimpleNamespace(verify_asset=verify))
     return root
 
 
@@ -110,7 +110,7 @@ def test_failed_checks_never_invalidate(asset, monkeypatch, stage):
     if stage == "manifest":
         def corrupt(path):
             raise ValueError("damaged manifest")
-        monkeypatch.setattr(sys.modules["deepjit_apple.coreai"], "verify_asset", corrupt)
+        monkeypatch.setattr(sys.modules["adaptive_apple.coreai"], "verify_asset", corrupt)
         monkeypatch.setattr(recovery, "_open", lambda *_: pytest.fail("unverified asset"))
     else:
         monkeypatch.setattr(recovery, "_open", opened)

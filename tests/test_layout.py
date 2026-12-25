@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from deepjit_apple.layout import Layout
+from adaptive_apple.layout import Layout
 
 
 @pytest.mark.parametrize("length", [1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129])

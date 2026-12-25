@@ -12,14 +12,14 @@ def test_backend_import_without_site_packages():
     script = """
 import sys
 sys.path.insert(0, sys.argv[1])
-from deepjit_apple.coreai import Graph, Runtime
-assert not set(sys.modules) & {'coreai', '_deepjit_apple_coreai', 'numpy', 'torch'}
+from adaptive_apple.coreai import Graph, Runtime
+assert not set(sys.modules) & {'coreai', '_adaptive_apple_coreai', 'numpy', 'torch'}
 """
     subprocess.run([sys.executable, "-B", "-I", "-S", "-c", script, str(root)], check=True)
 
 
 def test_constraint_identity():
-    from deepjit_apple.coreai import Graph
+    from adaptive_apple.coreai import Graph
 
     pytest.importorskip("numpy")
     g = Graph("id", None, {"rev": 1}, {}, {"main": {}}, {})
@@ -29,7 +29,7 @@ def test_constraint_identity():
 def test_detached_descriptor_export(monkeypatch):
     from types import SimpleNamespace
     import sys
-    from deepjit_apple.coreai.layout import bind
+    from adaptive_apple.coreai.layout import bind
 
     np = pytest.importorskip("numpy")
 

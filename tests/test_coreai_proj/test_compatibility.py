@@ -9,14 +9,14 @@ from typing import Annotated
 
 import pytest
 
-pytest.importorskip("_deepjit_apple_coreai")
+pytest.importorskip("_adaptive_apple_coreai")
 pytest.importorskip("coreai")
 from coreai import authoring as ai
 import numpy as np
 
-from deepjit_apple.benchmarks.basic import graph
-from deepjit_apple.coreai import Runtime
-from deepjit_apple.layout import Layout
+from adaptive_apple.benchmarks.basic import graph
+from adaptive_apple.coreai import Runtime
+from adaptive_apple.layout import Layout
 
 
 def twice(spec, weights, flags):
@@ -77,8 +77,8 @@ def test_package_compiler_identity(tmp_path):
 import asyncio
 import os
 import numpy as np
-from deepjit_apple.benchmarks.basic import graph
-from deepjit_apple.coreai import compiler_info, verify_asset, Runtime
+from adaptive_apple.benchmarks.basic import graph
+from adaptive_apple.coreai import compiler_info, verify_asset, Runtime
 
 async def run():
     runtime = Runtime()

@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 
-from deepjit_apple.benchmarks import benchmark
+from adaptive_apple.benchmarks import benchmark
 
 
 def test_disposable_workers(tmp_path, monkeypatch):

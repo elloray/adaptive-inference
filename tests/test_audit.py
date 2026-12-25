@@ -1,6 +1,6 @@
 import pytest
-from deepjit_apple.benchmarks.audit import verify
-from deepjit_apple.benchmarks.power import integrate
+from adaptive_apple.benchmarks.audit import verify
+from adaptive_apple.benchmarks.power import integrate
 
 
 def test_audit_boundary_windows():

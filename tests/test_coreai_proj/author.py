@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""An external graph author for DeepJIT's native cache client, invoked only on a miss."""
+"""An external graph author for Adaptive's native cache client, invoked only on a miss."""
 import json
 from pathlib import Path
 import sys

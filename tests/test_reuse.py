@@ -1,6 +1,6 @@
 import asyncio
 import pytest
-from deepjit_apple.reuse import RequestScope
+from adaptive_apple.reuse import RequestScope
 
 
 def test_independent_dependencies():
