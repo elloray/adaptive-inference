@@ -61,8 +61,19 @@ def audit(root):
     result = summarize(data, read_log(root / "macmon.jsonl"))
     if result != json.loads((root / "summary.json").read_text()):
         raise ValueError("ASR summary differs from raw evidence")
+    by_round = {(r["clip"], r["stage"], r["encoder"], r["round"]): r for r in data["windows"]}
+    for group in result["groups"]:
+        name, phase = group["clip"], group["stage"]
+        rows = [by_round[name, phase, group["encoder"], i] for i in range(3)]
+        group["round_counts"] = [r["count"] for r in rows]
+        if group["encoder"] != "cpu":
+            for metric in ("ms", "mj"):
+                if metric in group:
+                    group[metric+"_change_pct"] = [
+                        100 * (r[metric] / by_round[name, phase, "cpu", i][metric] - 1)
+                        for i, r in enumerate(rows)]
     return dict(result, details=clips, measured=data["measured"], system=data["system"],
-                environment=data.get("environment", {}),
+                environment=data.get("environment", {}), minimum=data.get("minimum_transcriptions", 1),
                 compression=data["metadata"]["compression"], meter=data["meter"],
                 load=data["before"]["load_average"], initialized=data["verify_load_seconds"])
 

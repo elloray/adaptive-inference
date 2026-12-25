@@ -47,6 +47,27 @@ def test_meter_gaps_keep_the_same_series_running(tmp_path, monkeypatch, mode, ex
     assert bool(result["mj"]) == (mode in ("enough", "delayed"))
 
 
+def test_minimum_calls_is_independent_of_elapsed_time(monkeypatch):
+    from types import SimpleNamespace
+    from experiments import qwen_measure
+
+    ticks = 0
+    clock = SimpleNamespace(perf_counter=lambda: ticks, perf_counter_ns=lambda: ticks*1_000_000_000,
+                            time=lambda: ticks+100)
+    monkeypatch.setattr(qwen_measure, "time", clock)
+
+    def call():
+        nonlocal ticks
+        ticks += 1
+        return ticks
+
+    with pytest.raises(ValueError):
+        qwen_measure.sample_window(call, 2, minimum_calls=0)
+    row, trace = qwen_measure.sample_window(call, 2, minimum_calls=20)
+    assert row["warm"] == 12 and row["elapsed"] == 20
+    assert trace == list(range(13, 33))
+
+
 def fixture(root):
     checks = {"cpu/paged": {"qualified": True}}
     data = dict(complete=True, rounds=3, seconds=2, seeds=[1, 2], lengths=[8],

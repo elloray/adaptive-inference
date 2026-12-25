@@ -21,6 +21,18 @@ def verify_asr(page, report):
         assert page.locator("#chart .line").count() == 3
         for n, encoder in enumerate(("cpu", "gpu", "ane")):
             row, = [r for r in report["groups"] if (r["clip"], r["stage"], r["encoder"]) == (clip, stage, encoder)]
+            if "round_counts" in row:
+                counts = page.locator("#rates tbody tr").nth(n).locator("td").nth(3).inner_text()
+                assert counts == " / ".join(map(str, row["round_counts"]))
+                if min(row["round_counts"]) < 20:
+                    assert "P95" in page.locator("#countWarning").inner_text()
+                if "ms_change_pct" in row:
+                    assert page.locator("#paired tbody tr").count() == 2
+                    for j, field in enumerate(("ms_change_pct", "mj_change_pct"), 1):
+                        if field in row:
+                            cell = page.locator("#paired tbody tr").nth(n-1).locator("td").nth(j)
+                            changes = [float(x.strip()[:-1]) for x in cell.inner_text().split("/")]
+                            assert all(abs(a-b) <= .0501 for a,b in zip(row[field], changes, strict=True))
             value = page.locator("#chart em").nth(n).inner_text().split()[0]
             assert abs(float(value) - row[unit]) <= (.000051 if unit == "rtf" else .0051)
         assert page.evaluate("document.body.scrollWidth <= window.innerWidth")

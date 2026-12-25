@@ -84,7 +84,7 @@ def statistics_for(timings, seconds):
                 p95=sorted(timings)[math.ceil(.95*len(timings))-1]/1e6)
 
 
-def measure(engine, pcm, device, stage, expected, meter=None):
+def measure(engine, pcm, device, stage, expected, meter=None, *, minimum_transcriptions=1):
     def call():
         begin = time.perf_counter_ns()
         encoding = engine.encode(pcm, device)
@@ -95,17 +95,22 @@ def measure(engine, pcm, device, stage, expected, meter=None):
                 (stage == "transcribe" and fingerprint(ids) != expected["id_digest"])):
             raise ValueError("ASR output changed in a measured window")
         return elapsed
-    row, trace = sample_window(call, 3.6, meter)
+    needed = minimum_transcriptions if stage == "transcribe" else 1
+    row, trace = sample_window(call, 3.6, meter, minimum_calls=needed)
     return dict(row, **statistics_for(trace, len(pcm)/16000), durations_ns=trace)
 
 
 def summarize(data, samples):
     grouped = {}
+    minimum = data.get("minimum_transcriptions", 1)
+    if type(minimum) is not int or minimum < 1:
+        raise ValueError("invalid transcription count")
     for row in data["windows"]:
         case = data["cases"][row["clip"]]
         calculated = statistics_for(row["durations_ns"], case["seconds"])
         calculated.update(integrate(dict(row, ms=calculated["ms"]), samples))
         if (any(row[k] != v for k, v in calculated.items()) or row["elapsed"] < 3.6 or
+                (row["stage"] == "transcribe" and row["count"] < minimum) or
                 row["warm"] < 12 or row["warm_seconds"] < .45 or
                 abs(row["end"]-row["start"]-row["elapsed"]) > .05 or
                 (data["meter"] and not row["mj"])):
@@ -141,7 +146,9 @@ def summarize(data, samples):
                 seconds=sum(c["seconds"] for c in data["cases"].values()))
 
 
-def compare(model, digest, manifest, clips_dir, chosen, directory):
+def compare(model, digest, manifest, clips_dir, chosen, directory, *, minimum_transcriptions=1):
+    if type(minimum_transcriptions) is not int or minimum_transcriptions < 1:
+        raise ValueError("minimum transcriptions must be positive")
     directory.mkdir(exist_ok=False, parents=True)
     raw = directory / "macmon.jsonl"
     record = directory / "asr.json"
@@ -161,6 +168,7 @@ def compare(model, digest, manifest, clips_dir, chosen, directory):
             data = dict(started=datetime.now(timezone.utc).isoformat(), model=digest, metadata=engine.meta,
                         system=platform.mac_ver()[0], before=resources(), meter=bool(shutil.which("macmon")),
                         environment=provenance, idle_subtracted=False, measured=chosen,
+                        minimum_transcriptions=minimum_transcriptions,
                         decoder="ane", cases={}, windows=[],
                         verify_load_seconds=time.perf_counter()-start)
             print("Loaded all encoders and a shared decoder", flush=True)
@@ -178,7 +186,8 @@ def compare(model, digest, manifest, clips_dir, chosen, directory):
                             for device in order:
                                 print("Measure", i, name, stage, device, flush=True)
                                 result = data["cases"][name]["results"][device]
-                                row = measure(engine, clips[name][0], device, stage, result, meter)
+                                row = measure(engine, clips[name][0], device, stage, result, meter,
+                                              minimum_transcriptions=minimum_transcriptions)
                                 data["windows"].append(dict(row, clip=name, round=i, stage=stage, encoder=device))
                     publish(record, data)
             data["after"] = resources()
@@ -197,5 +206,8 @@ if __name__ == "__main__":
     parser.add_argument("--clips", type=Path, required=True)
     parser.add_argument("--measure", nargs="+", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--minimum-transcriptions", type=int, default=1,
+                        help="also require this many full requests in every transcription window")
     args = parser.parse_args()
-    compare(args.model, args.digest, args.manifest, args.clips, args.measure, args.out)
+    compare(args.model, args.digest, args.manifest, args.clips, args.measure, args.out,
+            minimum_transcriptions=args.minimum_transcriptions)

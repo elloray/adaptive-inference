@@ -71,7 +71,7 @@ Set `CLIPS`, `MANIFEST` and the names of the files to time.
 ```sh
 python -m experiments.qwen_asr_bench "$ASR" --digest "$PIN" \
     --clips "$CLIPS" --manifest "$MANIFEST" --measure "$SHORT" "$LONG" \
-    --out "$D/speech"
+    --minimum-transcriptions 20 --out "$D/speech"
 python -m experiments.qwen_asr_report "$D/speech"
 ```
 
@@ -81,6 +81,12 @@ raw directory retains digests and edit counts in `asr.json`, individual
 durations, `macmon.jsonl` and per-series `summary.json` and `summary.csv`.
 Recomputing edit distances from scratch requires the original references,
 audio and model. The report contains no transcript or reference text.
+Use `--minimum-transcriptions 20` to require at least 20 completed requests
+in every measured full-transcription window. The default time-only protocol
+can complete only a few requests on long clips. With fewer than 20 samples
+the nearest-rank P95 equals the maximum. Always check the displayed counts.
+The report pairs each GPU and ANE observation with the same clip, phase and
+round under CPU encoding, so energy reversals remain visible.
 
 * The encoder is Core AI CPU-only, GPU-preferred or ANE-preferred. All
   transcripts use the same ANE-preferred decoder. On the tested M4 the

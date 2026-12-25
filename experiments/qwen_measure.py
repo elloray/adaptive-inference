@@ -28,8 +28,10 @@ def summary(samples, phase):
                 tokens_s=(16 if phase == "request16" else 1) * 1000 / ms)
 
 
-def sample_window(call, seconds, meter=None):
+def sample_window(call, seconds, meter=None, *, minimum_calls=1):
     """Run a warmed, serial interval and keep every completed observation."""
+    if type(minimum_calls) is not int or minimum_calls < 1:
+        raise ValueError("a window requires at least one completed call")
     start = time.perf_counter()
     warm = 0
     while time.perf_counter() - start < .45 or warm < 12:
@@ -43,19 +45,22 @@ def sample_window(call, seconds, meter=None):
     wall = time.time()
     start = time.perf_counter_ns()
     target = seconds
+    deadline = None
     while True:
-        while (time.perf_counter_ns() - start) < target * 1e9:
+        while (time.perf_counter_ns() - start) < target * 1e9 or len(samples) < minimum_calls:
             samples.append(call())
         elapsed = (time.perf_counter_ns() - start)/1e9
         end = time.time()
+        if deadline is None:
+            deadline = elapsed + 12
         # macmon can stall for several seconds. Keep the same work running
         # until enough samples exist. Never retry based on speed or watts.
         # The final audit reads the full log and rejects unresolved gaps.
-        if (meter is None or elapsed >= seconds + 12 or
+        if (meter is None or elapsed >= deadline or
                 len(usable(read_log(meter, offset=offset), wall, end)) >= MIN_SAMPLES):
             break
         extended += 1
-        target = min(elapsed + 1, seconds + 12)
+        target = min(elapsed + 1, deadline)
     return dict(start=wall, end=end, elapsed=elapsed,
                 meter_extensions=extended,
                 warm=warm, warm_seconds=warmed, load_avg=load), samples

@@ -24,6 +24,15 @@ flag is absent. Routing and report replay do not load Core AI or PyTorch.
 Use Apple silicon, macOS 27, a Swift toolchain with the Core AI SDK,
 Apple Clang and Python 3.12.
 Only this checkout is required.
+Install `adaptive-inference[device]` in a clean environment. The interim
+standalone Apple wheel and the combined wheel both provide `adaptive_apple`.
+Installing both into the same environment can replace files from one with
+files from the other. The combined package contains all the Apple code.
+
+The [Qwen2 regression](QWEN2.md) and [Qwen3-ASR frontend](QWEN3_ASR.md)
+are independent workloads. The ASR decoder uses device-specific interleaved
+state. Keep it native for the lifetime of the utterance. Exporting interleaved
+state with `.numpy()` is intentionally rejected.
 
 ```sh
 export D="$PWD/build"
