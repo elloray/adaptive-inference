@@ -1,5 +1,7 @@
 # 自适应推理实验记录
 
+最新的 [M4 实测与已知限制](VALIDATION.zh.md) 包括 83 段公开录音、双层 Qwen2 的逐步误差，以及按同一轮次配对的能耗对照。
+
 以下为历史记录，保留当时的实现与限制。当前的三路径推理和独立校准见 [Qwen2 复现指南](QWEN2.md)，真实语音转写见 [Qwen3-ASR-1.7B 指南](QWEN3_ASR.md)。
 
 原始实验 2026-12-24 · `codex/adaptive-heterogeneous-deepseek` · fork 基线 `3ad4340`。参见[架构](ARCHITECTURE.md)、[路线](ROADMAP.md)、[能力矩阵](HARDWARE.md)、[复现](BENCHMARKS.md)和[实验结论](FINDINGS.md)。
