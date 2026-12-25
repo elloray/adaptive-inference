@@ -14,6 +14,39 @@ from experiments.qwen_measure import PHASES, summary
 from experiments.qwen_report import aggregate, evidence
 
 
+@pytest.mark.parametrize("mode, extensions", [("off", 0), ("enough", 0), ("delayed", 1), ("stopped", 12)])
+def test_meter_gaps_keep_the_same_series_running(tmp_path, monkeypatch, mode, extensions):
+    """Use a virtual clock for the duration policy, without creating measured evidence."""
+    from types import SimpleNamespace
+    from experiments import qwen_measure
+
+    raw = tmp_path / "test.jsonl"
+    raw.write_bytes(b"old partial line\n")
+    ticks = 0
+    clock = SimpleNamespace(perf_counter=lambda: ticks/4, perf_counter_ns=lambda: ticks*250_000_000,
+                            time=lambda: ticks/4+100)
+    monkeypatch.setattr(qwen_measure, "time", clock)
+
+    def call():
+        nonlocal ticks
+        ticks += 1
+        # 12 warmups, then eight calls in a two-second formal interval.
+        if ticks == {"enough": 20, "delayed": 24}.get(mode):
+            with raw.open("a") as out:
+                for j in range(10):
+                    stamp = datetime.fromtimestamp(clock.time()-1.1 + j*.1, timezone.utc)
+                    print(json.dumps(dict(timestamp=stamp.isoformat(), chip_power=3, cpu_power=1,
+                                          gpu_power=1, ane_power=0)), file=out)
+        return ticks
+
+    row, trace = qwen_measure.sample_window(call, 2, None if mode == "off" else raw)
+    assert row["warm"] == 12 and row["meter_extensions"] == extensions
+    assert row["elapsed"] == 2 + extensions and row["end"]-row["start"] == row["elapsed"]
+    assert trace == list(range(13, 21+extensions*4))
+    result = integrate(dict(row, ms=250), read_log(raw))
+    assert bool(result["mj"]) == (mode in ("enough", "delayed"))
+
+
 def fixture(root):
     checks = {"cpu/paged": {"qualified": True}}
     data = dict(complete=True, rounds=3, seconds=2, seeds=[1, 2], lengths=[8],

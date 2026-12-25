@@ -10,6 +10,7 @@ import statistics
 import time
 
 from adaptive_inference import Engine
+from adaptive_apple.benchmarks.power import MIN_SAMPLES, read_log, usable
 from .qwen_check import prompt
 
 PHASES = ("prefill", "decode", "request16")
@@ -27,7 +28,8 @@ def summary(samples, phase):
                 tokens_s=(16 if phase == "request16" else 1) * 1000 / ms)
 
 
-def window(call, phase, seconds):
+def sample_window(call, seconds, meter=None):
+    """Run a warmed, serial interval and keep every completed observation."""
     start = time.perf_counter()
     warm = 0
     while time.perf_counter() - start < .45 or warm < 12:
@@ -36,17 +38,35 @@ def window(call, phase, seconds):
     warmed = time.perf_counter() - start
     load = os.getloadavg()
     samples = []
+    offset = meter.stat().st_size if meter is not None else 0
+    extended = 0
     wall = time.time()
     start = time.perf_counter_ns()
-    while (time.perf_counter_ns() - start) < seconds * 1e9:
-        samples.append(call())
-    elapsed = (time.perf_counter_ns() - start)/1e9
-    end = time.time()
-    return dict(phase=phase, start=wall, end=end, elapsed=elapsed,
-                warm=warm, warm_seconds=warmed, load_avg=load, **summary(samples, phase)), samples
+    target = seconds
+    while True:
+        while (time.perf_counter_ns() - start) < target * 1e9:
+            samples.append(call())
+        elapsed = (time.perf_counter_ns() - start)/1e9
+        end = time.time()
+        # macmon can stall for several seconds. Keep the same work running
+        # until enough samples exist. Never retry based on speed or watts.
+        # The final audit reads the full log and rejects unresolved gaps.
+        if (meter is None or elapsed >= seconds + 12 or
+                len(usable(read_log(meter, offset=offset), wall, end)) >= MIN_SAMPLES):
+            break
+        extended += 1
+        target = min(elapsed + 1, seconds + 12)
+    return dict(start=wall, end=end, elapsed=elapsed,
+                meter_extensions=extended,
+                warm=warm, warm_seconds=warmed, load_avg=load), samples
 
 
-def measure(engine, case, seconds, order):
+def window(call, phase, seconds, meter=None):
+    row, samples = sample_window(call, seconds, meter)
+    return dict(row, phase=phase, **summary(samples, phase)), samples
+
+
+def measure(engine, case, seconds, order, meter=None):
     text = prompt(case["length"], case["seed"])
     expected = case["expected"]
 
@@ -91,12 +111,12 @@ def measure(engine, case, seconds, order):
                         raise AssertionError("wrong token at fixed decode position")
                     return [end-start]
 
-                row, timings[phase] = window(decode, phase, seconds)
+                row, timings[phase] = window(decode, phase, seconds, meter)
                 allocated = session.allocated_bytes
                 cache = session.trace[-1].get("cache")
         else:
             count = 1 if phase == "prefill" else 16
-            row, timings[phase] = window(lambda: generate(count), phase, seconds)
+            row, timings[phase] = window(lambda: generate(count), phase, seconds, meter)
             allocated = engine.last["kv_allocated_bytes"]
             cache = engine.last["steps"][0].get("cache")
         rows.append(dict(row, kv_bytes=allocated, cache=cache, first_request_cache=first_cache,
@@ -105,7 +125,7 @@ def measure(engine, case, seconds, order):
     return rows, timings
 
 
-def worker(model, checks, out, seed, index, seconds):
+def worker(model, checks, out, seed, index, seconds, meter=None):
     validation = json.loads(checks.read_text())
     if not validation["qualified"] or seconds < 2:
         raise ValueError("unqualified engine or short measurement")
@@ -115,7 +135,7 @@ def worker(model, checks, out, seed, index, seconds):
         for case in validation["cases"]:
             if case["seed"] != seed:
                 continue
-            rows, timings = measure(engine, case, seconds, index % len(PHASES))
+            rows, timings = measure(engine, case, seconds, index % len(PHASES), meter)
             name = out.stem + f"-{case['length']}.json.gz"
             with gzip.open(out.with_name(name), "wt") as stream:
                 json.dump(timings, stream, allow_nan=False, separators=(",", ":"))
@@ -136,5 +156,6 @@ if __name__ == "__main__":
     parser.add_argument("seed", type=int)
     parser.add_argument("index", type=int)
     parser.add_argument("seconds", type=float)
+    parser.add_argument("--meter", type=Path)
     args = parser.parse_args()
-    worker(args.model, args.checks, args.output, args.seed, args.index, args.seconds)
+    worker(args.model, args.checks, args.output, args.seed, args.index, args.seconds, args.meter)

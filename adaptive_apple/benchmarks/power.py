@@ -18,7 +18,7 @@ def monitor(path):
         if shutil.which("macmon"):
             process = subprocess.Popen(["macmon", "pipe", "-i", "100"], stdout=stream)
         try:
-            yield
+            yield Path(path) if process else None
         finally:
             if process:
                 time.sleep(.2)
@@ -33,9 +33,10 @@ def monitor(path):
 CHANNELS = ("chip", "cpu", "gpu", "ane")
 
 
-def read_log(path):
+def read_log(path, *, offset=0):
     samples = []
-    with Path(path).open() as stream:
+    with Path(path).open("rb") as stream:
+        stream.seek(offset)
         for line in stream:
             try:
                 raw = json.loads(line)
@@ -49,10 +50,17 @@ def read_log(path):
     return samples
 
 
+def usable(samples, start, end):
+    return [v for t, v in samples if start + .3 <= t <= end - .1]
+
+
+MIN_SAMPLES = 10
+
+
 def integrate(row, samples):
-    values = [v for t, v in samples if row["start"] + .3 <= t <= row["end"] - .1]
+    values = usable(samples, row["start"], row["end"])
     result = {ch + "_w": None for ch in CHANNELS}
-    if len(values) >= 10:
+    if len(values) >= MIN_SAMPLES:
         for channel, series in zip(CHANNELS, zip(*values)):
             result[channel + "_w"] = statistics.fmean(series)
     result["samples"] = len(values)

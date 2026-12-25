@@ -79,7 +79,7 @@ def replay(model, source, out, seed):
         del oracle
         # A single timing series covers all goals that reload the same engine.
         rows, traces = [], []
-        with monitor(out / "replay.jsonl"):
+        with monitor(out / "replay.jsonl") as meter:
             for i in range(selected["rounds"]):
                 keys = list(jobs)
                 offset = i % len(keys)
@@ -99,7 +99,7 @@ def replay(model, source, out, seed):
                                 raise AssertionError("incorrect output during replay")
                             return [elapsed, *engine.last["token_ready_ns"]]
 
-                        row, timings = window(run, phase, selected["seconds"])
+                        row, timings = window(run, phase, selected["seconds"], meter)
                         rows.append(dict(row, name=name, candidate=candidate, round=i))
                         traces.append(timings)
         power = read_log(out / "replay.jsonl")

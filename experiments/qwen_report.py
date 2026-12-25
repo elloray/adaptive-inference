@@ -1,6 +1,5 @@
 """Recompute per-window metrics and the offline Qwen2 comparison from evidence."""
 import argparse
-import csv
 import gzip
 import json
 import math
@@ -11,6 +10,7 @@ from tempfile import TemporaryDirectory
 from adaptive_inference.hardware import publish
 from adaptive_inference.planning import CANDIDATES, create_plans, router_for
 from adaptive_apple.benchmarks.power import integrate, read_log
+from .offline import write_report
 from .qwen_check import DEVICES, LENGTHS, LIMIT
 from .qwen_measure import PHASES, summary
 
@@ -195,13 +195,7 @@ def audit(root, require_power=True, *, plans=None):
 def render(root, require_power=True):
     payload = audit(root, require_power)
     publish(root / "summary.json", payload)
-    with (root/"summary.csv").open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=sorted({k for r in payload["summary"] for k in r}))
-        writer.writeheader()
-        writer.writerows(payload["summary"])
-    template = Path(__file__).with_name("qwen_report.html").read_text()
-    content = json.dumps(payload, allow_nan=False, ensure_ascii=False).replace("<", "\\u003c")
-    (root/"index.html").write_text(template.replace("__DATA__", content))
+    write_report(root, "qwen_report.html", payload, payload["summary"])
     print(f"Audited {payload['windows']} windows, minimum {payload['samples']} valid power samples.")
 
 

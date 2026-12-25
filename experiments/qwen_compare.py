@@ -28,7 +28,8 @@ def environment():
                 packages={p: version(p) for p in ("torch", "transformers", "tokenizers", "safetensors",
                                                   "numpy", "pybind11", "coreai-core")},
                 supply=cmd("pmset", "-g", "batt"), macmon=cmd("macmon", "--version") if shutil.which("macmon") else None,
-                executor="native", idle_subtracted=False, threads=os.environ.get("OMP_NUM_THREADS", "default"),
+                executor="native", idle_subtracted=False, ane_fp16="scaled residual x32 and tanh SiLU",
+                threads=os.environ.get("OMP_NUM_THREADS", "default"),
                 before=resources(), started=datetime.now(timezone.utc).isoformat())
 
 
@@ -103,7 +104,8 @@ def compare(model, out, *, rounds=3, seconds=3.6, half=False):
         for stage, seed in zip(("calibrate", "evaluate"), SEEDS):
             raw = out / (stage + ".jsonl")
             batch = []
-            with monitor(raw):
+            with monitor(raw) as log:
+                metering = ["--meter", log] if log is not None else []
                 for i in range(rounds):
                     offset = i % len(active)
                     order = active[offset:] + active[:offset]
@@ -116,7 +118,8 @@ def compare(model, out, *, rounds=3, seconds=3.6, half=False):
                         print(name, flush=True)
                         record = out / (name + ".json")
                         result = execute("experiments.qwen_measure",
-                                         [model, checks[label], record, seed, i, seconds], env, 240)
+                                         [model, checks[label], record, seed, i, seconds, *metering],
+                                         env, max(240, (seconds+20)*len(PHASES)*len(LENGTHS)+40))
                         data["diagnostics"].append(dict(result, candidate=label, stage=stage, round=i))
                         if result.get("error"):
                             data["failures"].append(dict(result, candidate=label, stage=stage, round=i))
