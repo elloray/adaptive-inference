@@ -34,6 +34,36 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(p.profile()["cache"], "fresh")
         self.assertEqual(p.profile(refresh=True)["cache"], "fresh")
 
+    def test_only_metal_capabilities_reach_the_profile_and_cache(self):
+        metal = {"name": "test", "available": True, "private_tag": "sensitive-a"}
+        self.identity["metal"] = metal
+        cache = self.root / "profile-0.json"
+        # A previous profiler may have persisted the native inventory without filtering it.
+        old = dict(identity=self.identity, rounds=0, measurements={})
+        hw.publish(cache, dict(body=old, checksum=hw.digest(old)))
+        fresh = self.profiler.profile()
+        self.assertEqual(fresh["cache"], "fresh")
+        self.assertEqual(fresh["identity"]["metal"], {"name": "test", "available": True})
+        self.assertNotIn("sensitive-a", cache.read_text())
+        self.assertEqual(fresh["fingerprint"], hw.digest(fresh["identity"]))
+        self.assertEqual(metal["private_tag"], "sensitive-a")
+        metal["private_tag"] = "sensitive-b"
+        warm = self.profiler.profile()
+        self.assertEqual(warm["cache"], "disk")
+        self.assertEqual(warm["fingerprint"], fresh["fingerprint"])
+        self.assertNotIn("private_tag", json.dumps(warm))
+        metal["name"] = "other"
+        self.assertEqual(self.profiler.profile()["cache"], "fresh")
+
+    def test_published_inventories_use_capability_fingerprints(self):
+        evidence = Path(__file__).resolve().parents[1] / "docs" / "evidence"
+        for name in ("inventory", "inventory-warm", "profile"):
+            with self.subTest(name=name):
+                record = json.loads((evidence / (name + ".json")).read_text())
+                identity = record["identity"]
+                self.assertLessEqual(set(identity["metal"]), hw.METAL_CAPABILITIES)
+                self.assertEqual(record["fingerprint"], hw.digest(identity))
+
     def test_malformed_and_tampered(self):
         p = self.profiler
         p.profile()

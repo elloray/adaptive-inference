@@ -20,6 +20,12 @@ UNKNOWN = "unknown"
 LOCK = Path("/tmp/ane-optimization-benchmark.lock")
 SOURCE = Path(__file__).parent
 
+# Only portable capabilities may enter profiles, their fingerprints and the on-disk cache.
+METAL_CAPABILITIES = frozenset({
+    "available", "name", "architecture", "metal3", "unified_memory",
+    "max_threads_x", "max_buffer_bytes", "recommended_working_set_bytes",
+})
+
 
 @contextmanager
 def exclusive():
@@ -205,6 +211,9 @@ class HardwareProfiler:
                 exclusive() if benchmark else nullcontext()):
             root = Path(work)
             identity, live = self.registry.probe(root)
+            metal = identity.get("metal")
+            if isinstance(metal, dict):
+                identity = {**identity, "metal": {k: v for k, v in metal.items() if k in METAL_CAPABILITIES}}
             key = digest(identity)
             mode = rounds if benchmark else 0
             path = self.cache_dir / f"profile-{mode}.json"
