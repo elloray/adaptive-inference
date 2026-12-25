@@ -150,7 +150,7 @@ class GraphPool:
         self.limit = limit
         self.jobs = OrderedDict()
         self.lock = Lock()
-        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dj-compile")
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="adaptive-compile")
         self.events = []
         self.compile_ns = {}
 

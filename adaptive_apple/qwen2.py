@@ -85,6 +85,13 @@ def author(spec, weights, flags):
     n, capacity = flags["prompt"], flags["capacity"]
     dtype = np.dtype(flags["dtype"]).type
     h, k, d = g.heads, g.kv_heads, g.dim
+    scaled = flags.get("scaled_residual", False)
+    if scaled and dtype is not np.float16:
+        raise ValueError("the scaled residual experiment requires FP16")
+    # Keep small residuals and the RMS epsilon away from the subnormal
+    # range. RMSNorm(s*x, s*s*eps) == RMSNorm(x, eps) for positive s.
+    # Scale only the embedding and the projections added to the residual.
+    scale = 32 if scaled else 1
     cos, sin = rotary(g, n, dtype)
     causal = np.triu(np.full((1, n, n), -1e4, dtype), 1)
     kv_dims = g.kv_shape(capacity)
@@ -94,11 +101,21 @@ def author(spec, weights, flags):
 
     def norm(x, weight):
         var = ai.reduce_mean(ai.mul(x, x), [2])
-        r = ai.rsqrt(ai.broadcasting_add(var, dtype(g.epsilon)))
+        r = ai.rsqrt(ai.broadcasting_add(var, dtype(g.epsilon*scale**2)))
         return ai.broadcasting_mul(ai.broadcasting_mul(x, r), weights[weight][None, None])
 
+    def residual(value):
+        if not scaled:
+            return value
+        if np.max(np.abs(value)) > np.finfo(dtype).max / scale:
+            raise ValueError("residual scaling would overflow a weight")
+        return value * dtype(scale)
+
     def linear(x, key, bias=False):
-        y = ai.batch_matmul(x, np.ascontiguousarray(weights[key + ".weight"].T[None]))
+        weight = weights[key + ".weight"]
+        if key.endswith(("o_proj", "down_proj")):
+            weight = residual(weight)
+        y = ai.batch_matmul(x, np.ascontiguousarray(weight.T[None]))
         return ai.broadcasting_add(y, weights[key + ".bias"][None, None]) if bias else y
 
     def rotate(x, c, s):
@@ -113,7 +130,8 @@ def author(spec, weights, flags):
         return ai.concat(0, [t for t in parts for _ in range(h // k)])
 
     def step(ids, length, c, s, mask, past=None, slot=None):
-        x = ai.reshape(ai.gather_nd(weights["model.embed_tokens.weight"], ids), [1, length, g.width])
+        embedding = residual(weights["model.embed_tokens.weight"])
+        x = ai.reshape(ai.gather_nd(embedding, ids), [1, length, g.width])
         history = [] if past is None else ai.split(past, np.full(g.layers*2, k, np.uint32), 0)
         updates = []
         for i in range(g.layers):
@@ -143,7 +161,13 @@ def author(spec, weights, flags):
             context = ai.transpose(ai.batch_matmul(prob, val), np.uint32([1, 0, 2]))
             x = ai.add(x, linear(ai.reshape(context, [1, length, g.width]), prefix + "self_attn.o_proj"))
             a = norm(x, prefix + "post_attention_layernorm.weight")
-            gate = ai.silu(linear(a, prefix + "mlp.gate_proj"))
+            u = linear(a, prefix + "mlp.gate_proj")
+            if scaled:
+                # Equivalent SiLU form for the half-precision ANE candidate.
+                tanh = ai.tanh(ai.broadcasting_mul(u, dtype(0.5)))
+                gate = ai.broadcasting_mul(ai.mul(u, ai.broadcasting_add(tanh, dtype(1))), dtype(0.5))
+            else:
+                gate = ai.silu(u)
             x = ai.add(x, linear(ai.mul(gate, linear(a, prefix + "mlp.up_proj")), prefix + "mlp.down_proj"))
         last = ai.slice_(x, [0, length-1, 0], [1, length, g.width], [1, 1, 1]) if length > 1 else x
         return linear(norm(last, "model.norm.weight"), "lm_head"), ai.concat(0, updates)
@@ -210,6 +234,7 @@ class Qwen2:
         if dtype not in ("float32", "float16"):
             raise ValueError("expected float32 or float16")
         self.dtype = np.dtype(dtype)
+        self.scaled = preference == "ane" and dtype == "float16"
         weights, self.parameter_bytes = _read_weights(folder, config, g, self.dtype, budget)
         self.runtime = Runtime(device=preference)
         if self.runtime.executor != "native":
@@ -227,7 +252,7 @@ class Qwen2:
             raise ValueError("invalid Qwen2 prompt length or capacity")
         kernel, origin = self.runtime.compile_sync(
             self.graph, options=dict(model=asdict(self.dims), prompt=prompt,
-                                     capacity=capacity, dtype=self.dtype.name))
+                                     capacity=capacity, dtype=self.dtype.name, scaled_residual=self.scaled))
         if kernel is None:
             raise RuntimeError("dry run cannot execute Qwen2")
         self.runtime.require(kernel, "prefill", "decode")
