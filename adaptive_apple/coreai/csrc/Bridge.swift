@@ -174,6 +174,29 @@ public func describe(_ model: UnsafeMutableRawPointer) -> UnsafeMutablePointer<C
     strdup((borrow(model) as Model).descriptionJSON)
 }
 
+// A logical shape is insufficient for mutable state. Specialization can
+// require interleaved storage, including padding opaque to host tensors.
+@c(adaptive_coreai_state)
+public func makeState(_ handle: UnsafeMutableRawPointer, _ entry: UnsafePointer<CChar>,
+                      _ key: UnsafePointer<CChar>, _ result: UnsafeMutablePointer<UnsafeMutableRawPointer?>,
+                      _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32 {
+    checked(error) {
+        let model: Model = borrow(handle)
+        let name = String(cString: entry)
+        let state = String(cString: key)
+        guard let fn = model.functions[name] else { throw Failure.missing(name) }
+        guard case .ndArray(let d) = fn.descriptor.stateDescriptor(of: state),
+              d.shape.allSatisfy({ $0 > 0 }) else {
+            throw Failure.invalid("expected a static tensor state: \(state)")
+        }
+        var array = NDArray(descriptor: d)
+        _ = array.mutableRawView().withUnsafeMutableBytes { base, _, _ in
+            memset(base, 0, d.minimumByteCount)
+        }
+        result.pointee = try retain(Tensor(array))
+    }
+}
+
 private func bindings(_ names: UnsafePointer<UnsafePointer<CChar>?>?,
                       _ tensors: UnsafePointer<UnsafeMutableRawPointer?>?,
                       _ count: Int) throws -> [String: Tensor] {

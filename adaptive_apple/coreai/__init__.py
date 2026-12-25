@@ -242,6 +242,39 @@ class Runtime:
     async def load(self, directory):
         return await asyncio.to_thread(self._native.load, str(directory))
 
+    def load_prebuilt_sync(self, asset):
+        """Open an independently verified, trusted .aimodel in place on the native executor.
+
+        For Adaptive cache entries use load() so the runtime can verify the manifest.
+        No graph author or Adaptive cache entry is created for a prebuilt model.
+        """
+        host = self._native
+        if host.executor != "native":
+            raise ValueError("prebuilt models require the native executor")
+        path = Path(asset).resolve(strict=True)
+        if path.suffix != ".aimodel" or not (path.is_dir() or path.is_file()):
+            raise ValueError("expected an .aimodel asset")
+        if any((path.parent / name).exists() for name in (".committed", "meta.sha256", "meta.json")):
+            raise ValueError("use load() on the verified cache directory")
+        import _adaptive_apple_coreai as native
+        return native.open_prebuilt(str(path), host.device, host.timeout)
+
+    async def load_prebuilt(self, asset):
+        """Asynchronous version of load_prebuilt_sync()."""
+        return await asyncio.to_thread(self.load_prebuilt_sync, asset)
+
+    def describe(self, kernel):
+        """Return native input, output and mutable-state shapes by entry name."""
+        if self.executor != "native" or kernel.executor != "native" or kernel.device != self._native.device:
+            raise ValueError("expected a compatible native kernel")
+        return kernel._description
+
+    def make_state(self, kernel, entry):
+        """Allocate zeroed native state using the function's actual storage layout."""
+        self.require(kernel, entry)
+        names = self.describe(kernel)["states"][entry]
+        return {name: kernel.make_state(entry, name) for name in names}
+
     def require(self, kernel, *entries):
         """Check the whole operation before allocating mutable request state."""
         if kernel.executor == "native":

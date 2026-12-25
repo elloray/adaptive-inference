@@ -94,6 +94,10 @@ struct Kernel {
 
     std::string describe() const { return detail::take(adaptive_coreai_describe(handle())); }
 
+    Tensor make_state(const std::string& entry, const std::string& key) const {
+        return Tensor(detail::call(adaptive_coreai_state, handle(), detail::name(entry), detail::name(key)));
+    }
+
     // Synchronous completion. Inputs, outputs and mutable state own SDK arrays.
     void launch(const std::string& entry, const Tensors& inputs, const Tensors& state, Tensors* output) const {
         if (!output)

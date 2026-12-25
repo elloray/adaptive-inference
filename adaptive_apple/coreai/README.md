@@ -58,8 +58,11 @@ The Python builder receives a private specification, immutable weight views
 and effective graph options. It returns an authoring Module or AIProgram.
 The default `kernel.executor` is `native`. The async facade runs blocking calls
 on worker threads, releasing the GIL for model loading and inference. NumPy
-inputs are packed as needed. Use `runtime.tensor(array)` for native session
-state and `runtime.bind(kernel, inputs)` for reusable inputs. `.numpy()`
+inputs are packed as needed. Use `runtime.make_state(kernel, entry)` for
+zeroed mutable state and `runtime.bind(kernel, inputs)` for reusable inputs.
+The native state allocator respects the specialized descriptor, including
+interleaving and padding. A `runtime.tensor(array)` created from a host array
+can have the correct logical shape and the wrong storage layout. `.numpy()`
 materializes a copy. Descriptor requests report `bytes-fallback` when a packed
 native copy is used.
 
@@ -70,6 +73,18 @@ runtime on every call. The native executor never switches adapters on error.
 Use `USE_OS_COREAI=1` for explicit device preferences with coreai-core 1.0.0.
 For the optional ANE repair policy, use [the recovery wrapper](../../docs/README.md#ane-specialization-recovery).
 The base runtime propagates load errors directly.
+
+## Open an existing trusted program
+
+Use `await runtime.load_prebuilt(path)` or `runtime.load_prebuilt_sync(path)`
+only for independently verified `.aimodel` files or directories. The native
+executor opens the supplied asset in place. The caller must keep it intact
+and accessible. Adaptive neither authors a graph nor creates a graph cache
+entry for this operation. Use `load` on Adaptive exports to verify their
+manifest. After opening, call `runtime.require(kernel, *entries)` and
+`runtime.describe(kernel)` before binding inputs. Never share a mutable
+state dictionary between requests. The [speech frontend](../qwen3_asr.py)
+shows one model with multiple functions and a single state per utterance.
 
 ## Graph identity and cache semantics
 

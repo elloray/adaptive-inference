@@ -7,6 +7,10 @@ uses the bundled [adaptive_apple](docs/APPLE.md) modules for graph construction,
 caching and native execution. [Run the offline comparison](docs/QWEN2.md) with the
 existing two-layer checkpoint. No model download is needed.
 
+For real speech, [transcribe a WAV](docs/QWEN3_ASR.md) with an existing
+Qwen3-ASR-1.7B Core AI export. This path shares the native loader and keeps
+each utterance's interleaved decoder state separate.
+
 ## Try it locally
 
 From a source checkout with Python 3.11 or later, inventory and the archived
@@ -66,9 +70,22 @@ Without a compatible calibration plan, auto starts on CPU. `--device mps`
 and its alias `gpu` select PyTorch MPS. `coreai`, `coreai-gpu`, `coreai-ane`
 and `coreai-cpu` select Core AI with the requested preference. The OS may
 distribute work across compute units. `--jit` is the optional CPU FP32
-attention specialization. Quantized models, MoE and live cross-device
+attention specialization. For text generation, quantized models, MoE and live cross-device
 migration are out of scope. Tiny synthetic inputs cannot establish real-model
 quality or throughput.
+
+## Transcribe local speech
+
+After building the device extension, set `ASR` to a supported model package
+and `PIN` to its trusted inventory digest. The command writes the text to stdout.
+
+```sh
+python -m adaptive_inference transcribe "$ASR" "$WAV" --digest "$PIN" --encoder ane
+```
+
+The decoder always prefers ANE. The encoder supports CPU-only, GPU-preferred
+and ANE-preferred Core AI specializations. The [speech experiment](docs/QWEN3_ASR.md)
+reports word errors, differences in generated tokens and energy separately.
 
 ## Project scope and history
 
@@ -77,5 +94,8 @@ quality or throughput.
 * [Historical observations](docs/FINDINGS.md) and [status](docs/PROGRESS.md)
 
 This project was extracted by path from the DeepJIT fork at `2da3d13`.
+The graph runtime and Apple experiments now live in this repository.
+Building, testing and running them requires no external DeepJIT checkout,
+headers, Python modules, shared libraries or cache.
 The [MIT license](LICENSE) is preserved. Earlier commits have new IDs in
 this repository. Original IDs in historical records refer to the fork.

@@ -69,10 +69,14 @@ PYBIND11_MODULE(_adaptive_apple_coreai, m) {
         .def_property_readonly("_description", [](Kernel& k) {
             return py::module_::import("json").attr("loads")(k.describe());
         })
+        .def("make_state", &Kernel::make_state, py::call_guard<py::gil_scoped_release>())
         .def("launch", &launch);
 
     m.def("open_model", [](std::string path, std::string device, std::string compiler, int timeout) {
         return open_model(path, device, compiler.c_str(), timeout);
+    }, py::call_guard<py::gil_scoped_release>());
+    m.def("open_prebuilt", [](std::string path, std::string device, int timeout) {
+        return open_model(path, device, nullptr, timeout, true);
     }, py::call_guard<py::gil_scoped_release>());
     m.def("key", [](std::string source, std::string config, std::string compiler, std::string options) {
         return Recipe{source, config, compiler, options}.key();

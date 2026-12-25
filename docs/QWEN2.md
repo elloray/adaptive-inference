@@ -104,6 +104,15 @@ insufficient. The comparison serializes measurement under
 `/tmp/ane-optimization-benchmark.lock`. Run the parent commands to keep that
 lock in force through asynchronous completion. No prior calibration is needed.
 
+The ANE-preferred FP16 variant multiplies the embedding and both residual
+projections by 32 and scales the RMS epsilon by 32 squared. For positive
+`s`, `RMSNorm(s*x, s*s*eps)` equals `RMSNorm(x, eps)` in exact arithmetic.
+It also computes SiLU as `0.5*x*(1 + tanh(x/2))`. These changes keep small
+residuals and the normalization epsilon away from the FP16 subnormal range.
+The option changes the graph key. Scaled weights that would overflow fail at
+authoring time. Activations and rounding still need validation on each model.
+The FP32 baselines and GPU preference keep the unscaled graph.
+
 1. For each of two prompt lengths (8 and 32) and two prompt seeds (71 and
    907), interleave greedy and teacher-forced sessions for 16 positions.
    Compare logits and each layer's K and V with Hugging Face CPU FP32
@@ -119,6 +128,11 @@ lock in force through asynchronous completion. No prior calibration is needed.
    history, excluding prefill. Model loading is measured separately.
 3. Record macmon JSONL at 100 ms. Discard the first 300 ms and final 100 ms
    of each window. Require at least 10 valid samples to calculate energy.
+   If the meter stalls, keep the same series running in one-second increments
+   for up to 12 extra seconds. The stopping rule depends only on coverage.
+   Each record retains the full durations, wall interval and extension count.
+   Re-read the complete log before publishing any plan. A live meter with
+   insufficient data fails the audit.
    Multiply mean chip watts by mean request milliseconds in the same round.
    Compute EDP from that round's latency and mJ. Report medians and ranges
    across rounds. P95 uses nearest rank within each round. The measurements
@@ -144,3 +158,7 @@ windows and choices. Per-device JSON files contain every numerical check.
 The stage logs and compressed timing arrays are inputs to the report auditor.
 Keep these files and the plan directory. Generated model files and the
 `assets` directory are unnecessary for offline report replay.
+
+Use the [ASR guide](QWEN3_ASR.md) to evaluate recognition on real speech
+separately. A prebuilt quantized speech decoder does not expose Qwen2 logits,
+unquantized weights or an equivalent PyTorch MPS execution path.

@@ -8,6 +8,27 @@ import sys
 from playwright.sync_api import sync_playwright
 
 
+def verify_asr(page, report):
+    assert page.locator("#quality tbody tr").count() == 3
+    page.locator("summary").click()
+    assert page.locator("#list tbody tr").count() == report["clips"]
+    units = ["ms", "rtf"] + (["mj"] if report["meter"] else [])
+    for i, (clip, stage, unit) in enumerate(product(report["measured"], ("encoder", "transcribe"), units), 1):
+        page.select_option("#clip", clip)
+        page.select_option("#stage", stage)
+        page.select_option("#unit", unit)
+        assert page.locator("#rates tbody tr").count() == 3
+        assert page.locator("#chart .line").count() == 3
+        for n, encoder in enumerate(("cpu", "gpu", "ane")):
+            row, = [r for r in report["groups"] if (r["clip"], r["stage"], r["encoder"]) == (clip, stage, encoder)]
+            value = page.locator("#chart em").nth(n).inner_text().split()[0]
+            assert abs(float(value) - row[unit]) <= (.000051 if unit == "rtf" else .0051)
+        assert page.evaluate("document.body.scrollWidth <= window.innerWidth")
+        rendered = page.locator("main").inner_text()
+        assert all(bad not in rendered for bad in ("NaN", "undefined", "Infinity"))
+    return i
+
+
 def verify(path, browser, width):
     page = browser.new_page(offline=True, viewport=dict(width=width, height=920))
     errors = []
@@ -15,6 +36,12 @@ def verify(path, browser, width):
     page.on("request", lambda req: errors.append(req.url) if not req.url.startswith("file:") else None)
     page.goto(path.as_uri())
     report = json.loads(page.locator("#data").text_content())
+    if "clips" in report:
+        count = verify_asr(page, report)
+        assert not errors, errors
+        print(f"verified {count} ASR views offline at {width}px")
+        page.close()
+        return
     count = sum(c["qualified"] for c in report["checks"].values())
     assert page.locator("#check tbody tr").count() == len(report["checks"])
     assert page.locator("#check .bad").count() == len(report["checks"]) - count

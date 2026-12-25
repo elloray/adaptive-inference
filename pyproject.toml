@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "adaptive-inference"
 version = "0.1.0"
-description = "Local Qwen2 inference, native Core AI graphs and measured request routing"
+description = "Local Qwen2 and Qwen3-ASR inference, native Core AI graphs and measured request routing"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

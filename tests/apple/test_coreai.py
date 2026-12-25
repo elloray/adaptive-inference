@@ -29,6 +29,30 @@ def test_config_exception():
         Runtime(prefix="")
 
 
+def test_prebuilt_is_explicit_and_never_replaces_cache_verification(tmp_path, monkeypatch):
+    monkeypatch.setenv("COREAI_JIT_EXECUTOR", "native")
+    runtime = Runtime(device="gpu")
+    path, _ = asyncio.run(runtime.compile_without_load(graph()))
+    with pytest.raises(ValueError, match=r"use load"):
+        runtime.load_prebuilt_sync(path / "model.aimodel")
+    with pytest.raises(ValueError, match="aimodel"):
+        runtime.load_prebuilt_sync(path)
+    target = tmp_path / "external.aimodel"
+    shutil.copytree(path / "model.aimodel", target)
+    with pytest.raises((ValueError, RuntimeError)):
+        asyncio.run(runtime.load(target))
+    for kernel in (asyncio.run(runtime.load_prebuilt(target)), runtime.load_prebuilt_sync(target)):
+        schema = runtime.describe(kernel)
+        assert schema["inputs"]["main"]["x"]["shape"] == [4]
+        assert schema["states"]["main"] == {}
+        inp = np.arange(4, dtype=np.float32)
+        result = runtime.launch_sync(kernel, {"x": inp}, entry="main")
+        np.testing.assert_array_equal(result["y"].numpy(), inp + 1)
+    runtime.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        runtime.load_prebuilt_sync(target)
+
+
 def test_native_metadata():
     async def run():
         j, g = Runtime(), graph()
@@ -408,8 +432,13 @@ def test_native_session_state():
         if k.executor == "native":
             assert k._description["states"]["add"]["total"] == {"shape": [4], "dtype": "float32"}
             assert set(k._description["outputs"]["subtract"]) == {"y"}
-        tensor = j.tensor if k.executor == "native" else rt.NDArray
-        a, b = ({"total": tensor(np.zeros(4, np.float32))} for _ in range(2))
+            a, b = (j.make_state(k, "add") for _ in range(2))
+            assert a["total"] is not b["total"]
+            np.testing.assert_array_equal(a["total"].numpy(), np.zeros(4))
+            with pytest.raises(ValueError):
+                k.make_state("add", "missing")
+        else:
+            a, b = ({"total": rt.NDArray(np.zeros(4, np.float32))} for _ in range(2))
         for state, entry, x, expected in ((a, "add", 3, 3), (b, "add", 7, 7),
                                           (a, "subtract", 1, 2), (b, "add", 2, 9)):
             result = await j.launch(k, {"x": np.full(4, x, np.float32)}, entry=entry, state=state)
@@ -572,6 +601,10 @@ def test_multiple_native_states(monkeypatch):
         entries = {"pair": {key: ["float32", 4] for key in ("total", "balance")}}
         g = replace(graph(), id="two-states", builder=build, entries=entries, weights={})
         k, _ = await j.compile(g, options={"pair": True})
+        initial = j.make_state(k, "pair")
+        assert set(initial) == {"balance", "total"}
+        for value in initial.values():
+            np.testing.assert_array_equal(value.numpy(), np.zeros(4))
         x, a, b = (j.tensor(np.full(4, n, np.float32)) for n in (1, 0, 5))
         for bad in ({"total": a}, {"total": a, "balance": a}, {"total": x, "balance": b}):
             with pytest.raises(ValueError, match="state"):

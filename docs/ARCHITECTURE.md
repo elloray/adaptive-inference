@@ -13,6 +13,12 @@ describes the probe contract and [benchmarks](BENCHMARKS.md) covers reproduction
   K/V tensor for one caller. A single graph has prefill and decode functions.
   The graph cache and bounded model pool are independent of request state.
   The session reserves space for both KV buffers before any launch.
+* [Qwen3-ASR](QWEN3_ASR.md) checks an existing Core AI export against
+  an application-provided inventory digest. A separate speech frontend builds
+  log-Mel frames, combines audio embeddings with prompt embeddings and decodes
+  the fused token outputs. Each request gets fresh descriptor-backed native
+  state. The speech path shares the loader and benchmark protocol with Qwen2.
+  Their weights, cache layouts, reference checks and plans are incompatible.
 * [Request planning](../adaptive_inference/planning.py) uses the Apple router
   to choose a validated execution path once, before state allocation. A missing
   or incompatible plan selects CPU. A forced route cannot silently change to
