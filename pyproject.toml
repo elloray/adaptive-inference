@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "adaptive-inference"
 version = "0.1.0"
-description = "Experimental local Qwen2 inference, paged KV and hardware profiling"
+description = "Local Qwen2 inference, native Core AI graphs and measured request routing"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -14,6 +14,9 @@ license-files = ["LICENSE"]
 [project.optional-dependencies]
 model = ["torch==2.9.0", "transformers==5.12.1", "tokenizers==0.22.2", "safetensors==0.7.0", "psutil>=5.9"]
 probe = ["coreai-core==1.0.0", "numpy>=1.26", "psutil>=5.9"]
+device = ["coreai-core==1.0.0", "numpy>=1.26", "pybind11==3.1.0", "ml_dtypes>=0.6",
+          "tokenizers==0.22.2", "safetensors==0.7.0", "psutil>=5.9"]
+test = ["pytest>=8", "numpy>=1.26"]
 browser = ["playwright"]
 
 [project.scripts]
@@ -21,3 +24,4 @@ adaptive-inference = "adaptive_inference.__main__:main"
 
 [tool.uv.build-backend]
 module-root = ""
+module-name = ["adaptive_inference", "adaptive_apple"]

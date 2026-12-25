@@ -1,0 +1,26 @@
+{
+  "encoder": {
+    "candidate": "ane/hq128",
+    "reason": "plan: minimum median cost",
+    "calibrated": true,
+    "phase": "encode",
+    "cache": "disk",
+    "relative_l2": 0.0014092972269281745
+  },
+  "decoder": {
+    "candidate": "gpu/full",
+    "reason": "fallback after ane/full: 未能完成操作。（Foundation._GenericObjCError错误0。）",
+    "calibrated": true,
+    "phase": "request16",
+    "cache": "disk",
+    "relative_l2": 0.0003669368743430823
+  },
+  "retry": {
+    "candidate": "gpu/full",
+    "reason": "fallback after ane/full: 未能完成操作。（Foundation._GenericObjCError错误0。） | ane/fixed: 未能完成操作。（Foundation._GenericObjCError错误0。） | ane/split_heads: 未能完成操作。（Foundation._GenericObjCError错误0。） | ane/explicit: 未能完成操作。（Foundation._GenericObjCError错误0。） | ane/split_channels: 未能完成操作。（Foundation._GenericObjCError错误0。）",
+    "calibrated": true,
+    "phase": "request16",
+    "cache": "disk",
+    "relative_l2": 0.0003669368743430823
+  }
+}

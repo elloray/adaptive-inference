@@ -1,0 +1,160 @@
+{
+  "recovery": {
+    "encoder": [
+      {
+        "kind": "original",
+        "source": "disk",
+        "mode": "load",
+        "before": "load_function(main): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+        "open_ms": 1392.3327079974115,
+        "recovery": {
+          "entry": "main",
+          "original_error": "load_function(main): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+          "recovery_ms": 1384.865667030681
+        },
+        "max_error": 0.001423568930476904,
+        "checks": 1
+      },
+      {
+        "kind": "heads",
+        "source": "disk",
+        "mode": "compile",
+        "before": "load_function(main): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+        "compile_source": "disk",
+        "open_ms": 2562.711999984458,
+        "recovery": {
+          "entry": "main",
+          "original_error": "load_function(main): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+          "recovery_ms": 2554.9941660137847
+        },
+        "max_error": 0.0014228078071027994,
+        "checks": 1
+      },
+      {
+        "kind": "hq128",
+        "source": "disk",
+        "mode": "load",
+        "before": "load_function(main): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+        "open_ms": 7862.525083008222,
+        "recovery": {
+          "entry": "main",
+          "original_error": "load_function(main): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+          "recovery_ms": 7854.835791978985
+        },
+        "max_error": 0.0014228078071027994,
+        "checks": 1
+      }
+    ],
+    "decoder": [
+      {
+        "kind": "explicit",
+        "source": "disk",
+        "mode": "load",
+        "before": "load_function(decode): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+        "open_ms": 1773.0999999912456,
+        "recovery": {
+          "entry": "decode",
+          "original_error": "load_function(decode): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+          "recovery_ms": 1762.2845419682562
+        },
+        "max_error": 0.0016554128378629684,
+        "checks": 21
+      },
+      {
+        "kind": "split_heads",
+        "source": "disk",
+        "mode": "compile",
+        "before": "load_function(decode): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+        "compile_source": "disk",
+        "open_ms": 1847.5324169849046,
+        "recovery": {
+          "entry": "decode",
+          "original_error": "load_function(decode): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+          "recovery_ms": 1835.789125005249
+        },
+        "max_error": 0.0016554128378629684,
+        "checks": 21
+      },
+      {
+        "kind": "fixed",
+        "source": "disk",
+        "mode": "load",
+        "before": "load_function(decode): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+        "open_ms": 1690.6460829777643,
+        "recovery": {
+          "entry": "decode",
+          "original_error": "load_function(decode): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+          "recovery_ms": 1680.369374982547
+        },
+        "max_error": 0.0016554128378629684,
+        "checks": 21
+      }
+    ]
+  },
+  "routes": {
+    "long-encoder-2048": {
+      "candidate": "gpu/original",
+      "reason": "fallback after ane/heads: independent validation unavailable or failed | ane/hq256: independent validation unavailable or failed | ane/hq128: independent validation unavailable or failed | ane/q256: independent validation unavailable or failed | ane/q128: independent validation unavailable or failed | ane/q512: independent validation unavailable or failed",
+      "calibrated": true,
+      "phase": "encode",
+      "cache": "disk",
+      "relative_l2": 0.0003386047901585698
+    },
+    "fresh-encoder-2048": {
+      "candidate": "ane/heads",
+      "reason": "plan: stable order: ane/hq128 within 3% of ane/heads",
+      "calibrated": true,
+      "phase": "encode",
+      "cache": "disk",
+      "relative_l2": 0.0014228078071027994
+    },
+    "long-encoder-4096": {
+      "candidate": "gpu/original",
+      "reason": "fallback after ane/heads: independent validation unavailable or failed | ane/hq512: independent validation unavailable or failed | ane/hq256: independent validation unavailable or failed | ane/hq128: load_function(main): 未能完成操作。（Foundation._GenericObjCError错误0。）",
+      "calibrated": true,
+      "phase": "encode",
+      "cache": "disk",
+      "relative_l2": 0.0003379872359801084
+    },
+    "fresh-encoder-4096": {
+      "candidate": "ane/heads",
+      "reason": "plan: minimum median cost",
+      "calibrated": true,
+      "phase": "encode",
+      "cache": "disk",
+      "relative_l2": 0.0014481809921562672
+    },
+    "long-decoder-2048": {
+      "candidate": "gpu/explicit",
+      "reason": "plan: minimum median cost",
+      "calibrated": true,
+      "phase": "request16",
+      "cache": "disk",
+      "relative_l2": 0.0003450765216257423
+    },
+    "fresh-decoder-2048": {
+      "candidate": "gpu/explicit",
+      "reason": "plan: minimum median cost",
+      "calibrated": true,
+      "phase": "request16",
+      "cache": "disk",
+      "relative_l2": 0.0003450765216257423
+    },
+    "long-decoder-4096": {
+      "candidate": "gpu/explicit",
+      "reason": "plan: minimum median cost",
+      "calibrated": true,
+      "phase": "request16",
+      "cache": "disk",
+      "relative_l2": 0.0003479795122984797
+    },
+    "fresh-decoder-4096": {
+      "candidate": "gpu/explicit",
+      "reason": "plan: minimum median cost",
+      "calibrated": true,
+      "phase": "request16",
+      "cache": "disk",
+      "relative_l2": 0.0003479795122984797
+    }
+  }
+}

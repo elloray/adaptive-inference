@@ -3,8 +3,8 @@
 Adaptive runs local dense Qwen2 checkpoints on CPU, PyTorch MPS and Apple
 Core AI. The same [Engine](adaptive_inference/engine.py) owns tokenization,
 greedy generation, request state and memory limits. The optional Apple path
-uses the standalone `adaptive_apple` package for graph construction, caching
-and native execution. [Run the offline comparison](docs/QWEN2.md) with the
+uses the bundled [adaptive_apple](docs/APPLE.md) modules for graph construction,
+caching and native execution. [Run the offline comparison](docs/QWEN2.md) with the
 existing two-layer checkpoint. No model download is needed.
 
 ## Try it locally
@@ -33,10 +33,16 @@ python -m unittest discover -s tests -v
 python -m experiments.validate --output build/boundaries.json
 ```
 
-The CLI and `adaptive_inference` package are installed by the wheel.
+The wheel includes the CLI, `adaptive_inference`, `adaptive_apple` and the
+Swift/C++ sources. Build the optional native extension on the target Mac.
 Tests, experiments and archived evidence stay in the checkout. The optional
 `probe` extra enables separate Core AI profiling on supported Macs. Running
 the engine does not require that extra.
+
+For Core AI, follow the [three-path setup](docs/QWEN2.md) or run the
+[standalone graph checks](docs/README.md) with `./run.sh --check-only`.
+The engine, model programs, router, recovery helpers and benchmarks are all
+in this checkout. CPU-only use never imports the Apple SDK.
 
 ## Use local weights
 

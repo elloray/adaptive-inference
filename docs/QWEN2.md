@@ -12,7 +12,7 @@ power do not predict large-model throughput or answer quality.
 Use Apple silicon, macOS 27, a Swift and Clang toolchain with the Core AI SDK,
 Python 3.12 and uv. Make macmon 0.12.3 available on PATH for power collection.
 The CPU and MPS paths require the model extras. The Core AI path requires the
-standalone Apple package and the device extras. Combined validation uses both
+device extras from the same package. Combined validation uses both
 to run Hugging Face as a reference. Run the commands from the source checkout
 in a fresh shell. Select a volume with enough free space for the dependencies
 and the asset caches. The output directories must be new.
@@ -25,8 +25,7 @@ export TMPDIR="$D/tmp" UV_CACHE_DIR="$D/uv" CLANG_MODULE_CACHE_PATH="$D/modules"
 export SWIFT_MODULECACHE_PATH="$D/modules"
 uv venv --python 3.12 "$D/venv"
 . "$D/venv/bin/activate"
-# APPLE_SOURCE is the standalone package checkout.
-uv pip install '.[model]' "${APPLE_SOURCE}[device,test]" numpy==2.5.5
+uv pip install '.[model,device,test]' numpy==2.5.5
 export HOME="$D/home" CFFIXED_USER_HOME="$D/home" XDG_CACHE_HOME="$D/home/Library/Caches"
 export PYTHONPATH="$PWD:$D/native" COREAI_JIT_CACHE_DIR="$D/cache"
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false USE_OS_COREAI=1 COREAI_JIT_EXECUTOR=native
