@@ -1,10 +1,11 @@
 # Adaptive Inference
 
-An experimental, offline Python engine for local dense Qwen2 checkpoints.
-It owns model inspection, hardware inventory, CPU and PyTorch MPS execution,
-session-local paged KV storage and experimental CPU attention specialization.
-The engine uses no DeepJIT runtime. The optional [multi-layer experiment](experiments/layers.py)
-is the only client of DeepJIT. It uses its public Core AI graph API.
+Adaptive runs local dense Qwen2 checkpoints on CPU, PyTorch MPS and Apple
+Core AI. The same [Engine](adaptive_inference/engine.py) owns tokenization,
+greedy generation, request state and memory limits. The optional Apple path
+uses the standalone `adaptive_apple` package for graph construction, caching
+and native execution. [Run the offline comparison](docs/QWEN2.md) with the
+existing two-layer checkpoint. No model download is needed.
 
 ## Try it locally
 
@@ -55,9 +56,12 @@ with Engine(model=local_path, devices=["cpu"]) as engine:
         print(fragment, end="")
 ```
 
-The default is CPU. `--device gpu` requests PyTorch MPS. `--jit` requires CPU FP32.
-Whole-model ANE, quantized formats, MoE and cross-device scheduling remain
-outside the implemented engine. A synthetic fixture cannot establish real-model
+Without a compatible calibration plan, auto starts on CPU. `--device mps`
+and its alias `gpu` select PyTorch MPS. `coreai`, `coreai-gpu`, `coreai-ane`
+and `coreai-cpu` select Core AI with the requested preference. The OS may
+distribute work across compute units. `--jit` is the optional CPU FP32
+attention specialization. Quantized models, MoE and live cross-device
+migration are out of scope. Tiny synthetic inputs cannot establish real-model
 quality or throughput.
 
 ## Project scope and history
@@ -69,5 +73,3 @@ quality or throughput.
 This project was extracted by path from the DeepJIT fork at `2da3d13`.
 The [MIT license](LICENSE) is preserved. Earlier commits have new IDs in
 this repository. Original IDs in historical records refer to the fork.
-The companion `deepjit-apple` checkout owns single-layer Core AI benchmarks
-and their audit tooling. Neither project is needed to run the engine tests.

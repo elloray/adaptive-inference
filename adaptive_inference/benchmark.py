@@ -64,7 +64,7 @@ def benchmark(model, prompt, device, count, rounds, jit=False, budget="auto"):
         import transformers
 
         start = now()
-        ids = engine.tokenizer(prompt, return_tensors="pt")["input_ids"].to(engine.device)
+        ids = engine.encode(prompt).to(engine.device)
         if engine.device == "mps":
             torch.mps.synchronize()
         tokenize_ns = now()-start

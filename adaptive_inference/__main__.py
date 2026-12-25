@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from .hardware import HardwareProfiler, publish
 from .models import inventory
+from .engine import DEVICES
 
 
 def main():
@@ -15,11 +16,15 @@ def main():
     profile.add_argument("--rounds", type=int, default=9)
     inspect = commands.add_parser("inspect")
     inspect.add_argument("paths", nargs="+", type=Path)
-    for sub in (commands.add_parser("generate"), commands.add_parser("benchmark")):
+    generate = commands.add_parser("generate")
+    generate.add_argument("--plans", type=Path, help="directory with verified request calibration")
+    generate.add_argument("--goal", choices=["latency", "energy", "balanced"], default="latency")
+    for sub in (generate, commands.add_parser("benchmark")):
         sub.add_argument("model", type=Path)
         sub.add_argument("prompt")
-        sub.add_argument("--device", choices=["cpu", "gpu"], default="cpu",
-                         help="gpu selects PyTorch MPS")
+        sub.add_argument("--device", choices=(*DEVICES, "auto") if sub is generate else ["cpu", "gpu", "mps"],
+                         default="auto" if sub is generate else "cpu",
+                         help="gpu aliases mps. coreai-gpu and coreai-ane set system preferences")
         sub.add_argument("--jit", action="store_true", help="experimental CPU FP32 only")
         sub.add_argument("--max-new-tokens", type=int, default=16)
         sub.add_argument("--memory-budget", type=int)
@@ -39,8 +44,18 @@ def main():
                                args.rounds, args.jit, args.memory_budget if args.memory_budget is not None else "auto")
         else:
             from .engine import Engine
-            with Engine(args.model, devices=[args.device], jit=args.jit,
-                        memory_budget=args.memory_budget if args.memory_budget is not None else "auto") as engine:
+            budget = args.memory_budget if args.memory_budget is not None else "auto"
+            if args.plans:
+                if args.device != "auto" or args.jit:
+                    parser.error("--plans requires --device auto and no --jit")
+                selected = Engine.for_request(args.model, args.prompt, args.max_new_tokens,
+                                              plans=args.plans, goal=args.goal, memory_budget=budget)
+            else:
+                if args.goal != "latency":
+                    parser.error("supply --plans to use an optimization goal")
+                devices = "auto" if args.device == "auto" else [args.device]
+                selected = Engine(args.model, devices=devices, jit=args.jit, memory_budget=budget)
+            with selected as engine:
                 for chunk in engine.generate(args.prompt, args.max_new_tokens):
                     print(chunk, end="", flush=True)
                 print()

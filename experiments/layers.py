@@ -118,14 +118,15 @@ async def collect(preference, experiment):
 async def run(preference, rounds, seed):
     import numpy as np
     from adaptive_inference import coreai_probe
-    from deep_jit.coreai import Graph, Runtime
+    from adaptive_apple.coreai import Graph
+    from adaptive_apple.runtime import Runtime
 
     jit = Runtime(device=preference)
     deps = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in
             (Path(__file__), Path(coreai_probe.__file__))}
 
     layers, x = parameters(seed)
-    binding = coreai_probe.rt.NDArray(x)
+    binding = jit.tensor(x)
 
     async def open_graph(blocks, name, setup):
         start = now()
@@ -138,7 +139,7 @@ async def run(preference, rounds, seed):
         built = now()
         kernel = await jit.load(directory)
         setup.append(dict(name=name, origin=origin, build_publish_ns=built-start,
-                          load_ns=now()-built, recovered=getattr(kernel, "recovered", None)))
+                          load_ns=now()-built, recovered=jit.load_recovery(kernel)))
         return kernel
 
     async def forward(stack):
@@ -188,7 +189,7 @@ def benchmark(rounds, seed):
     with exclusive():
         result["live"] = resources()
         for device in ("ane", "gpu"):
-            with tempfile.TemporaryDirectory(prefix="dj-layers-") as work:
+            with tempfile.TemporaryDirectory(prefix="adaptive-layers-") as work:
                 (Path(work) / "Library/Caches").mkdir(parents=True)
                 env = dict(os.environ, HOME=work, CFFIXED_USER_HOME=work, USE_OS_COREAI="1",
                            COREAI_JIT_CACHE_DIR=str(Path(work) / "cache"))

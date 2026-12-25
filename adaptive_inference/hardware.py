@@ -29,7 +29,7 @@ METAL_CAPABILITIES = frozenset({
 
 @contextmanager
 def exclusive():
-    """Same advisory lock as deepjit-apple. Never replace or truncate the inode."""
+    """Share the device benchmark lock across projects. Never replace or truncate the inode."""
     import fcntl
     with LOCK.open("a") as handle:
         print(f"Waiting for {LOCK}", file=sys.stderr, flush=True)
@@ -207,7 +207,7 @@ class HardwareProfiler:
     def profile(self, *, benchmark=False, rounds=9, refresh=False):
         if type(rounds) is not int or not 3 <= rounds <= 1000:
             raise ValueError("rounds must be between 3 and 1000")
-        with tempfile.TemporaryDirectory(prefix="dj-profile-") as work, (
+        with tempfile.TemporaryDirectory(prefix="adaptive-profile-") as work, (
                 exclusive() if benchmark else nullcontext()):
             root = Path(work)
             identity, live = self.registry.probe(root)

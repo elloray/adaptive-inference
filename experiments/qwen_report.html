@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adaptive · 双层 Qwen2 实机对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f7f8f6;color:#172924;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1200px,93%);margin:0 auto;padding:36px 0 64px}header{border-top:4px solid #163e36;padding:23px 0 10px}.brand{display:flex;justify-content:space-between;font-size:12px;font-weight:650;letter-spacing:1.2px;color:#326459}
+h1{font-size:clamp(28px,4vw,47px);line-height:1.2;letter-spacing:-.03em;margin:19px 0 9px}h2{font-size:22px;letter-spacing:-.02em;margin:0 0 12px}p{margin:8px 0;color:#435750}small,footer{font-size:13px;color:#50645c}
+section{padding:26px 0 14px;border-top:1px solid #ccd7d2;margin:16px 0}form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin-bottom:18px}label{font-weight:550;color:#436058;font-size:13px;flex:auto}select{font:inherit;font-size:15px;border:1px solid #b0c1ba;border-radius:6px;display:block;width:100%;margin-top:5px;padding:8px;color:#162821;background:white}
+#callout{background:#103c34;display:grid;grid-template-columns:repeat(3,1fr);border-radius:8px;padding:18px 22px;gap:10px;color:#c1dfd3}
+#callout strong{color:#fff;font-size:clamp(20px,2.4vw,30px);display:block;letter-spacing:-.018em;overflow-wrap:anywhere}
+.chart{margin:18px 0 25px}.line{display:grid;grid-template-columns:190px 1fr 245px;gap:16px;align-items:center;margin:11px 0}.line b{font-size:13px}.line em{text-align:right;font-size:14px;font-style:normal}.track{background:#e5ebe8;border-radius:3px;height:20px;position:relative}.bar{height:100%;border-radius:3px;background:#57847a}.best .bar{background:#036750}.best b{color:#00634c}.range{position:absolute;height:4px;top:8px;background:#eab35c;min-width:2px;box-shadow:0 0 0 1px #715934}
+.wrap{overflow:auto;border:1px solid #d5ded9;border-radius:8px}table{width:100%;border-spacing:0;font-size:13px;white-space:nowrap}td,th{text-align:right;padding:11px 12px;border-bottom:1px solid #e6ebe7;background:white}td:first-child,th:first-child{text-align:left;position:sticky;left:0;z-index:1}th{background:#e6eeea;color:#354e46}tr:last-child td{border-bottom:0}tr.bad td{color:#983617;background:#fff2e7}tr.winner td{font-weight:600;background:#edf8f3}footer{margin-top:20px;padding-top:22px;border-top:1px solid #cad7d0}
+@media(max-width:680px){main{padding-top:16px}.line{grid-template-columns:1fr auto;gap:4px}.track{grid-row:2;grid-column:1/3}.line em{font-size:13px}#callout{grid-template-columns:1fr 1fr;padding:14px}#callout div:first-child{grid-column:span 2}label{width:46%}td,th{padding:9px;font-size:12px}.brand{letter-spacing:0}}
+</style>
+<main>
+<header><div class="brand"><span>ADAPTIVE INFERENCE</span><span id="chip"></span></div>
+<h1>双层 Qwen2 推理对照</h1>
+<p id="env"></p><small id="methods"></small></header>
+<section>
+<form>
+<label>数据集<select id="stage"><option value="evaluate">独立复测</option><option value="calibrate">校准</option></select></label>
+<label>提示长度<select id="length"><option>8</option><option>32</option></select></label>
+<label>计时范围<select id="phase"><option value="request16">生成 16 个 token</option><option value="prefill">生成首个 token</option><option value="decode">固定位置单步解码</option></select></label>
+<label>优化目标<select id="goal"><option value="latency">延迟 · ms</option><option value="energy">芯片能耗 · mJ</option><option value="balanced">延迟 × 能耗 · ms·mJ</option></select></label>
+</form>
+<div id="callout"></div><p id="decision"></p>
+<div id="chart" class="chart"></div>
+<small>横条表示各轮的中位数，金线表示最小到最大值。延迟与能耗的乘积按同轮数据计算。图中三种目标均越低越好。</small>
+</section>
+<section>
+<h2>性能与系统功率</h2><div class="wrap"><table id="perf"></table></div>
+<p id="note"></p>
+<div class="wrap"><table id="power"></table></div>
+<small>每轮用芯片平均功率乘以该轮平均耗时，未扣空闲功率。系统会选择实际执行单元，设备偏好和功率读数都无法证明逐算子归属。</small>
+<details><summary>模型载入、首轮请求与缓存</summary>
+<div class="wrap"><table id="setup"></table></div>
+<small>一个进程测试一个候选的一轮。模型载入计时从读取分词器开始。首次请求指本长度的第一次 16 token 生成，可能复用前一个长度的权重和系统缓存。KV 字节仅统计单份已分配状态，Core AI 函数更新临时保留新旧两份。进程峰值包含框架。</small></details>
+</section>
+<section>
+<h2>完整推理链路的正确性</h2><div class="wrap"><table id="check"></table></div>
+<p>逐步对照 Hugging Face CPU FP32 全历史重算，在两会话交错、贪心生成和不同向量输入下检查每层 K/V 与 logits。相对 L2 须小于 0.005 且 token 一致。未通过的候选保留诊断，排除在性能统计与计划外。</p>
+</section>
+<footer id="foot"></footer>
+</main>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+const $=id=>document.getElementById(id), data=JSON.parse($('data').textContent), env=data.environment;
+const names={'cpu/paged':'CPU · PyTorch','gpu/torch-mps':'MPS · PyTorch','default/coreai':'Core AI · 默认','gpu/coreai':'Core AI · GPU 偏好','ane/coreai':'Core AI · ANE 偏好','gpu/coreai-f16':'Core AI · GPU FP16','ane/coreai-f16':'Core AI · ANE FP16'};
+const fmt=(x,n=3)=>Number.isFinite(x)?x.toFixed(n):'—', exp=x=>Number.isFinite(x)?x.toExponential(3):'—';
+function table(id,columns,rows){
+ const t=$(id);t.replaceChildren();
+ function add(section,values,type,style=''){let tr=section.insertRow();tr.className=style; for(let text of values){let cell=document.createElement(type);cell.textContent=text;tr.append(cell)}}
+ add(t.createTHead(),columns,'th');let body=t.createTBody();rows.forEach(([values,style])=>add(body,values,'td',style))
+}
+$('chip').textContent=env.hardware+' / macOS '+env.system;
+$('env').textContent='本地固定种子小模型 · 2 层 · 隐藏维度 16 · 4 个查询头 / 2 个 KV 头 · 词表 32';
+$('methods').textContent=data.windows+' 个串行窗口 · 每组 '+data.rounds+' 轮 · 预热至少 450 ms 和 12 次 · 每窗至少 '+data.seconds+' 秒 · 校准种子 '+data.seeds[0]+' / 复测种子 '+data.seeds[1]+'。功率每 100 ms 采样，去首 300 ms 和尾 100 ms，每窗最少 '+data.samples+' 个有效样本。'+(data.samples<10?'功率采样不完整，缺测项不做能耗比较。':'');
+$('foot').textContent=env.started+'  |  '+env.supply+'  |  '+(env.macmon||'未采集功率')+'  |  PyTorch '+env.packages.torch+'  |  Core AI '+env.packages['coreai-core']+'。系统一分钟平均负载从 '+fmt(env.before.load_average?.[0],2)+' 到 '+fmt(env.after.load_average?.[0],2)+'。此模型用于验证执行路径，不能据此推断大型模型的性能。';
+table('check',['候选','准入','检查步数','Logits 最大 L2','K 最大 L2','V 最大 L2','Top-1 差异','贪心序列差异'],Object.entries(data.checks).map(([k,v])=>[[names[k],v.qualified?'通过':'排除',v.steps??'—',exp(v.maximum?.logits),exp(v.maximum?.K),exp(v.maximum?.V),v.token_mismatches??'—',v.greedy_mismatches??'—'],v.qualified?'':'bad']));
+function draw(){
+ const stage=$('stage').value,length=+$('length').value,phase=$('phase').value,goal=$('goal').value;
+ const metric={latency:'ms',energy:'mj',balanced:'edp'}[goal],unit={latency:'ms',energy:'mJ',balanced:'ms·mJ'}[goal];
+ const rows=data.summary.filter(r=>r.phase===phase&&r.stage===stage&&r.length===length).sort((a,b)=>(a[metric]??Infinity)-(b[metric]??Infinity));
+ const baseline=rows.find(x=>x.candidate==='cpu/paged')[metric],best=rows[0],value=best[metric],max=Math.max(...rows.map(r=>r[metric+'_range']?.[1]||0));
+ const choice=phase==='decode'?null:data.choices[length+'/'+(phase==='prefill'?1:16)][goal];
+ const tiles=[['本组最低值',value!=null?names[best.candidate]:'未测量'],['中位数',fmt(value)+' '+unit],['相对 CPU',baseline?fmt((value/baseline-1)*100,1)+'%':'—']];
+ $('callout').replaceChildren();for(const [title,number] of tiles){let b=document.createElement('div'),s=document.createElement('strong');b.textContent=title;s.textContent=number;b.append(s);$('callout').append(b)}
+ $('decision').textContent=choice?'校准计划选择 '+names[choice.candidate]+(choice.calibrated?'。':'（未校准，已回退）。')+'独立复测只用于核对，不重新排名改写计划。':'单步只用于分析。请求计划依据完整生成窗口选择。';
+ $('chart').replaceChildren();
+ for(const r of rows){
+   let line=document.createElement('div'),name=document.createElement('b'),track=document.createElement('div'),bar=document.createElement('div'),range=document.createElement('div'),v=document.createElement('em');
+   line.className='line'+(best===r&&value!=null?' best':'');name.textContent=names[r.candidate];track.className='track';bar.className='bar';range.className='range';
+   if(max&&r[metric]!=null){const [lo,hi]=r[metric+'_range'];bar.style.width=100*r[metric]/max+'%';range.style.left=100*lo/max+'%';range.style.width=100*(hi-lo)/max+'%';track.append(bar,range);v.textContent=fmt(r[metric])+' ['+fmt(lo)+'–'+fmt(hi)+']'}else v.textContent='缺少功率样本';
+   line.append(name,track,v);$('chart').append(line)
+ }
+ const style=r=>best===r&&value!=null?'winner':'';
+ table('perf',['候选','平均 ms','P95 ms','首 token ms','间隔 ms','token/s','总次数','所选目标相对 CPU'],rows.map(r=>[[names[r.candidate],fmt(r.ms),fmt(r.p95),fmt(r.ttft_ms),fmt(r.itl_ms),fmt(r.tokens_s,1),r.count,r[metric]!=null&&baseline?fmt((r[metric]/baseline-1)*100,1)+'%':'—'],style(r)]));
+ table('power',['候选','芯片 W','CPU W','GPU W','ANE W','mJ/次','mJ/token','样本下限'],rows.map(r=>[[names[r.candidate],fmt(r.chip_w),fmt(r.cpu_w),fmt(r.gpu_w),fmt(r.ane_w),fmt(r.mj),fmt(r.mj_token),r.samples],style(r)]));
+ table('setup',['候选','模型载入 ms','首次请求 ms','首次缓存','稳态缓存','KV 字节','峰值 MiB'],rows.map(r=>[[names[r.candidate],fmt(r.model_load_ms),fmt(r.first_request_ms),r.initial.join(' / '),r.cache.join(' / '),r.kv_bytes,fmt(r.process_peak_rss_bytes/1048576,1)],style(r)]));
+ $('note').textContent={request16:'完整请求包含分词、预填、15 次解码、状态更新、贪心选择和文本交付。',prefill:'首 token 窗口使用完整生成入口，只输出一个 token。',decode:'每次从同一预填状态解码一个 token，包含输入绑定、模型执行和取回首选 ID，不含预填。'}[phase]
+}
+document.querySelector('form').addEventListener('change',draw);draw();
+</script>
+</html>

@@ -9,6 +9,8 @@ from time import perf_counter_ns as now
 
 import torch
 
+from .budget import PageBudget
+
 
 @dataclass(frozen=True)
 class Geometry:
@@ -37,23 +39,6 @@ class Geometry:
 
     def empty_page(self):
         return torch.zeros(self.shape, device=self.device, dtype=self.dtype)
-
-
-class PageBudget:
-    """Share a byte ceiling across all active sessions of an engine."""
-    def __init__(self, total):
-        self.total = self.available = total
-        self.lock = Lock()
-
-    def claim(self, size):
-        with self.lock:
-            if size > self.available:
-                raise MemoryError("insufficient free KV pages across sessions")
-            self.available -= size
-
-    def release(self, size):
-        with self.lock:
-            self.available += size
 
 
 class KVCacheManager:

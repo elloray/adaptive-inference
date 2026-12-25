@@ -92,8 +92,15 @@ def validate(engine, page):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, required=True)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--output", type=Path, help="run the paged CPU boundary checks")
+    modes.add_argument("--create-fixture", type=Path, help="write the offline seed-11 checkpoint to a new directory")
     args = parser.parse_args()
+    if args.create_fixture:
+        args.create_fixture.mkdir(parents=True, exist_ok=False)
+        checkpoint(args.create_fixture)
+        print("Created the two-layer Qwen2 fixture in", args.create_fixture)
+        raise SystemExit(0)
     with tempfile.TemporaryDirectory() as work:
         checkpoint(Path(work))
         with Engine(work, jit=True, memory_budget=2**20, page_tokens=128, max_graphs=6) as engine:

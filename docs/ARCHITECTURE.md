@@ -6,18 +6,21 @@ describes the probe contract and [benchmarks](BENCHMARKS.md) covers reproduction
 
 ## Integration boundaries
 
-* The [engine](../adaptive_inference/engine.py) owns each model and its CPU or MPS
-  execution context. The paged attention path uses PyTorch and a bounded graph pool.
-  Inventory, the command parser and offline reports only require Python.
-* The optional [profiler](../adaptive_inference/hardware.py) launches its own Apple
-  and Core AI probes. Device preference and measured operator placement are distinct.
-* Only [the multi-layer comparison](../experiments/layers.py) imports the separate
-  DeepJIT Core AI backend. It uses Graph and Runtime, snapshots weights and reports
-  numerical errors before comparing timings. The generic backend owns immutable
-  graph storage, model loading and function execution.
-* The companion deepjit-apple project owns single-layer workloads, routing and
-  power replay. Its historical [audit](evidence/audit.json) is a static input
-  to this project's report. It never schedules a live request.
+* [Engine](../adaptive_inference/engine.py) loads one local model per instance.
+  CPU and MPS use PyTorch with paged attention and an optional CPU graph pool.
+  Inventory, the command parser and the original report need only Python.
+* [CoreSession](../adaptive_inference/coreai_session.py) keeps a native explicit
+  K/V tensor for one caller. A single graph has prefill and decode functions.
+  The graph cache and bounded model pool are independent of request state.
+  The session reserves space for both KV buffers before any launch.
+* [Request planning](../adaptive_inference/planning.py) uses the Apple router
+  to choose a validated execution path once, before state allocation. A missing
+  or incompatible plan selects CPU. A forced route cannot silently change to
+  another executor. Device preference alone cannot identify physical placement.
+* The [profiler](../adaptive_inference/hardware.py) launches isolated probes.
+  The [multi-layer comparison](../experiments/layers.py) and [Qwen2 comparison](QWEN2.md)
+  share the standalone graph runtime and a system-wide benchmark lock.
+  A historical [audit](evidence/audit.json) remains read-only report input.
 
 ## Proposed extensions
 

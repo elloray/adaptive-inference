@@ -7,17 +7,24 @@ from .hardware import HardwareProfiler, resources
 from .models import inspect_model
 
 
+DEVICES = ("cpu", "gpu", "mps", "coreai", "coreai-gpu", "coreai-ane", "coreai-cpu")
+
+
 class Engine:
     def __init__(self, model=None, *, devices="auto", jit=False, memory_budget="auto",
-                 page_tokens=None, max_graphs=4):
+                 page_tokens=None, max_graphs=4, coreai_dtype="float32"):
         self.path = Path(model).expanduser().absolute() if model is not None else None
         if devices == "auto":
             devices = ["cpu"]
             self.reason = "CPU reference default until calibration is available"
         else:
             self.reason = "explicit request"
-        if devices not in (["cpu"], ["gpu"]):
-            raise ValueError("whole-model execution currently supports ['cpu'] or ['gpu'] (torch MPS)")
+        if not isinstance(devices, list) or len(devices) != 1 or devices[0] not in DEVICES:
+            raise ValueError(f"specify one execution path from {DEVICES}")
+        self.coreai = devices[0].startswith("coreai")
+        self.coreai_dtype = coreai_dtype
+        if self.coreai and page_tokens is not None:
+            raise ValueError("paged KV is only available on CPU and MPS")
         if jit and devices != ["cpu"]:
             raise ValueError("experimental JIT currently requires CPU FP32")
         if memory_budget != "auto" and (type(memory_budget) is not int or memory_budget < 1):
@@ -26,12 +33,34 @@ class Engine:
             raise ValueError("page_tokens must be positive")
         if type(max_graphs) is not int or max_graphs <= 0:
             raise ValueError("max_graphs must be positive")
-        self.device = "cpu" if devices == ["cpu"] else "mps"
+        self.device = "mps" if devices == ["gpu"] else devices[0]
         self.jit, self.budget = jit, memory_budget
         self.page_tokens, self.max_graphs = page_tokens, max_graphs
         self.model = self.pool = None
         self._load_lock = Lock()
         self.last = {}
+
+    @classmethod
+    def for_request(cls, model, prompt, count, *, plans, goal="latency", memory_budget="auto"):
+        """Select once before allocating a session. No speculative state migration."""
+        from tokenizers import Tokenizer
+        from .planning import CANDIDATES, select
+        if type(count) is not int or count < 1:
+            raise ValueError("positive generation length required")
+        root = Path(model).expanduser()
+        tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
+        tokenizer.no_padding()
+        tokenizer.no_truncation()
+        length = len(tokenizer.encode(prompt).ids)
+        if not length:
+            raise ValueError("tokenized prompt is empty")
+        choice = select(root, plans, length, count, goal)
+        device, dtype = CANDIDATES[choice.candidate]
+        selected = cls(root, devices=[device], coreai_dtype=dtype, memory_budget=memory_budget)
+        selected.reason = choice.reason
+        selected.plan = dict(candidate=choice.candidate, goal=goal, calibrated=choice.calibrated,
+                             prompt_tokens=length, count=count)
+        return selected
 
     def profile(self, **kwargs):
         return HardwareProfiler().profile(**kwargs)
@@ -54,27 +83,40 @@ class Engine:
                 budget = self.budget
             if info["bytes"] >= budget:
                 raise MemoryError("checkpoint exceeds memory budget before loading")
+            from .budget import PageBudget
+            # Load the exact serialized tokenizer on every path. Model-specific
+            # auto-selection may install a different pre-tokenizer and decoder.
+            from tokenizers import Tokenizer
+            start = now()
+            tokenizer = Tokenizer.from_file(str(self.path / "tokenizer.json"))
+            tokenizer.no_padding()
+            tokenizer.no_truncation()
+            if self.coreai:
+                from adaptive_apple.qwen2 import Qwen2
+                preference = self.device.partition("-")[2] or "default"
+                model = Qwen2(self.path, preference, budget, dtype=self.coreai_dtype)
+                self.kv_budget = PageBudget(budget - model.parameter_bytes)
+                self.parameter_bytes = model.parameter_bytes
+                self.tokenizer, self.model, self.eos = tokenizer, model, model.eos
+                self.load_ns = now() - start
+                return
             import torch
-            from transformers import AutoTokenizer, Qwen2ForCausalLM
-            from .attention import GraphPool, PageBudget
+            from transformers import Qwen2ForCausalLM
+            from .attention import GraphPool
             if self.device == "mps" and not torch.backends.mps.is_available():
                 raise RuntimeError("torch MPS unavailable")
-            start = now()
-            tokenizer = AutoTokenizer.from_pretrained(self.path, local_files_only=True,
-                                                      trust_remote_code=False, use_fast=True)
             model, diagnostics = Qwen2ForCausalLM.from_pretrained(
                 self.path, local_files_only=True, use_safetensors=True, dtype="auto",
                 output_loading_info=True, attn_implementation="eager")
             if any(diagnostics.get(k) for k in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
                 raise ValueError("checkpoint keys do not match Qwen2")
-            if not tokenizer.is_fast:
-                raise ValueError("streaming requires a fast tokenizer")
             if self.jit and model.dtype != torch.float32:
                 raise ValueError("JIT validation currently covers FP32 only")
             size = sum(t.nbytes for t in model.parameters())
             if size >= budget:
                 raise MemoryError("materialized parameters exceed memory budget")
             self.kv_budget = PageBudget(budget - size)
+            self.eos = model.generation_config.eos_token_id
             self.tokenizer = tokenizer
             self.model = model.eval().to(self.device)
             if self.device == "mps":
@@ -85,6 +127,9 @@ class Engine:
 
     def session(self, batch=1):
         self.load()
+        if self.coreai:
+            from .coreai_session import CoreSession
+            return CoreSession(self, batch)
         return Session(self, batch)
 
     def warmup(self, prompt):
@@ -96,45 +141,60 @@ class Engine:
         chunks = self._stream(prompt, max_new_tokens)
         return chunks if stream else "".join(chunks)
 
+    def encode(self, prompt):
+        self.load()
+        ids = self.tokenizer.encode(prompt).ids
+        if self.coreai:
+            import numpy as np
+            return np.asarray([ids], dtype=np.int32)
+        import torch
+        return torch.tensor([ids], dtype=torch.long)
+
     def _stream(self, prompt, count):
         if not count:
             return
-        session = self.session()
         from tokenizers.decoders import DecodeStream
-        start = now()
-        tokens = self.tokenizer(prompt, return_tensors="pt")["input_ids"]
-        width = tokens.shape[-1]
-        if width == 0:
-            raise ValueError("tokenized prompt is empty")
-        session.check_length(width + count - 1)
-        eos = self.model.generation_config.eos_token_id
-        stop = set(eos if isinstance(eos, list) else [eos])
-        decoder = DecodeStream(skip_special_tokens=True)
-        generated, timestamps = [], []
-        try:
-            for index in range(count):
-                scores = session.forward(tokens)
-                tokens = scores[:, -1].argmax(dim=-1, keepdim=True)
-                value = tokens.item()
-                generated.append(value)
-                timestamps.append(now()-start)
-                if value in stop:
-                    break
-                chunk = decoder.step(self.tokenizer.backend_tokenizer, value)
-                if chunk:
-                    yield chunk
-        finally:
-            self.last = dict(prompt_tokens=width, generated_ids=generated, token_ready_ns=timestamps,
-                             steps=session.trace, kv_allocated_bytes=session.allocated_bytes,
-                             ttft_ns=timestamps[0] if timestamps else None)
-            session.close()
+        with self.session() as session:
+            start = now()
+            tokens = self.encode(prompt)
+            width = tokens.shape[-1]
+            if width == 0:
+                raise ValueError("tokenized prompt is empty")
+            if hasattr(self, "plan") and (width, count) != (self.plan["prompt_tokens"], self.plan["count"]):
+                raise ValueError("planned engine needs the selected prompt and output lengths")
+            session.check_length(width + count - 1)
+            stop = set(self.eos if isinstance(self.eos, list) else [self.eos])
+            decoder = DecodeStream(skip_special_tokens=True)
+            tokenizer = self.tokenizer
+            generated, timestamps = [], []
+            try:
+                for _ in range(count):
+                    scores = session.forward(tokens)
+                    tokens = (scores[:, -1].argmax(axis=-1, keepdims=True) if self.coreai
+                              else scores[:, -1].argmax(dim=-1, keepdim=True))
+                    value = tokens.item()
+                    generated.append(value)
+                    timestamps.append(now()-start)
+                    if value in stop:
+                        break
+                    chunk = decoder.step(tokenizer, value)
+                    if chunk:
+                        yield chunk
+            finally:
+                self.last = dict(prompt_tokens=width, generated_ids=generated, token_ready_ns=timestamps,
+                                 steps=session.trace, kv_allocated_bytes=session.allocated_bytes,
+                                 ttft_ns=timestamps[0] if timestamps else None)
 
     def report(self):
-        return dict(device=self.device, reason=self.reason, load_ns=getattr(self, "load_ns", None),
+        return dict(device=self.device, reason=self.reason, plan=getattr(self, "plan", None),
+                    precision=self.coreai_dtype if self.coreai else str(getattr(self.model, "dtype", "unknown")),
+                    load_ns=getattr(self, "load_ns", None),
                     parameter_bytes=getattr(self, "parameter_bytes", None), last_request=self.last,
                     compile_events=list(self.pool.events) if self.pool else [])
 
     def close(self):
+        if self.coreai and self.model is not None:
+            self.model.close()
         if self.pool:
             self.pool.close()
         self.pool = self.model = self.tokenizer = None
