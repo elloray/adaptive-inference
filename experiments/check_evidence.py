@@ -41,6 +41,6 @@ def verify(profile, layers):
 
 
 if __name__ == "__main__":
-    root = Path(__file__).resolve().parents[2] / "docs/adaptive/evidence"
+    root = Path(__file__).resolve().parents[1] / "docs/evidence"
     print(json.dumps(verify(json.loads((root / "profile.json").read_text()),
                             json.loads((root / "layers.json").read_text())), indent=2))

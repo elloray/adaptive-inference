@@ -13,7 +13,7 @@ import sys
 import tempfile
 from time import perf_counter_ns as now
 
-from deep_jit.adaptive.hardware import exclusive, publish, resources, worker
+from adaptive_inference.hardware import exclusive, publish, resources, worker
 
 DEPTHS = (1, 2, 4, 8)
 WIDTH, HEADS, LENGTH = 64, 4, 8
@@ -56,7 +56,7 @@ def graph(spec, weights, flags):
     layers = [[weights[f"{i}.{key}"] for key in ("qkv", "out", "up", "down")]
               for i in range(flags["depth"])]
     import numpy as np
-    from deep_jit.adaptive.coreai_probe import ai, tensor
+    from adaptive_inference.coreai_probe import ai, tensor
 
     def norm(x):
         mean = ai.reduce_mean(ai.mul(x, x), [1])
@@ -117,7 +117,7 @@ async def collect(preference, experiment):
 
 async def run(preference, rounds, seed):
     import numpy as np
-    from deep_jit.adaptive import coreai_probe
+    from adaptive_inference import coreai_probe
     from deep_jit.coreai import Graph, Runtime
 
     jit = Runtime(device=preference)
@@ -194,7 +194,7 @@ def benchmark(rounds, seed):
                            COREAI_JIT_CACHE_DIR=str(Path(work) / "cache"))
                 env.pop("USE_LOCAL_COREAI", None)
                 result["results"][device] = worker(
-                    [sys.executable, "-B", "-m", "examples.adaptive.layers", "--worker",
+                    [sys.executable, "-B", "-m", "experiments.layers", "--worker",
                      device, str(rounds), str(seed)], env=env)
         result["finished_at"] = datetime.now(timezone.utc).isoformat()
     return result

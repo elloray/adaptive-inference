@@ -6,8 +6,8 @@ import tempfile
 import torch
 import transformers
 
-from deep_jit.adaptive.engine import Engine
-from deep_jit.adaptive.hardware import publish
+from adaptive_inference.engine import Engine
+from adaptive_inference.hardware import publish
 
 
 def checkpoint(path):

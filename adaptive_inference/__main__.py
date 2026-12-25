@@ -6,7 +6,7 @@ from .models import inventory
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="python -m deep_jit.adaptive")
+    parser = argparse.ArgumentParser(prog="python -m adaptive_inference")
     commands = parser.add_subparsers(dest="action", required=True)
     profile = commands.add_parser("profile")
     profile.add_argument("--cache-dir", type=Path)
@@ -18,8 +18,9 @@ def main():
     for sub in (commands.add_parser("generate"), commands.add_parser("benchmark")):
         sub.add_argument("model", type=Path)
         sub.add_argument("prompt")
-        sub.add_argument("--device", choices=["cpu", "gpu", "ane"], default="cpu")
-        sub.add_argument("--jit", action="store_true")
+        sub.add_argument("--device", choices=["cpu", "gpu"], default="cpu",
+                         help="gpu selects PyTorch MPS")
+        sub.add_argument("--jit", action="store_true", help="experimental CPU FP32 only")
         sub.add_argument("--max-new-tokens", type=int, default=16)
         sub.add_argument("--memory-budget", type=int)
     commands.choices["benchmark"].add_argument("--rounds", type=int, default=3)

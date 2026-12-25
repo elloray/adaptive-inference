@@ -1,18 +1,25 @@
-# Adaptive DeepJIT on Apple silicon
+# Adaptive Inference on Apple silicon
 
-Design baseline 2026-12-24 · upstream and fork main at `ca6c35f`. This is a staged design. [Progress](PROGRESS.md) distinguishes executable paths from proposals. [Hardware](HARDWARE.md) describes the probe contract and [benchmarks](BENCHMARKS.md) describes reproduction.
+This standalone project grew out of the DeepJIT fork. [Progress](PROGRESS.md)
+distinguishes executable paths from proposals. [Hardware](HARDWARE.md)
+describes the probe contract and [benchmarks](BENCHMARKS.md) covers reproduction.
 
-## Integration audit
+## Integration boundaries
 
-The 118 tracked files in the baseline implement header-only C++20 kernel JIT and extension tests. The top-level CMake project indexes CUDA. Leave its dependencies, the CUDA and Ascend headers and torch stream selection untouched. Keep Python imports lazy. A new Python path under `deep_jit.adaptive` can run without a torch, Metal or Core AI installation.
+* The [engine](../adaptive_inference/engine.py) owns each model and its CPU or MPS
+  execution context. The paged attention path uses PyTorch and a bounded graph pool.
+  Inventory, the command parser and offline reports only require Python.
+* The optional [profiler](../adaptive_inference/hardware.py) launches its own Apple
+  and Core AI probes. Device preference and measured operator placement are distinct.
+* Only [the multi-layer comparison](../experiments/layers.py) imports the separate
+  DeepJIT Core AI backend. It uses Graph and Runtime, snapshots weights and reports
+  numerical errors before comparing timings. The generic backend owns immutable
+  graph storage, model loading and function execution.
+* The companion deepjit-apple project owns single-layer workloads, routing and
+  power replay. Its historical [audit](evidence/audit.json) is a static input
+  to this project's report. It never schedules a live request.
 
-* [Runtime](../../../include/deep_jit/runtime/runtime.hpp) snapshots config, merges options and hashes the dependency signature, toolchain, effective flags, hook and parsed source/include tree. Extra metadata is diagnostic. CUDA compiles CUBIN with NVCC. Ascend uses Bisheng and ld.lld with ACL and a separate AICPU bootstrap. These backends launch kernels with different device-specific options.
-* [MemCache](../../../include/deep_jit/cache/memory.hpp) is an unsynchronized map. [DiskCache](../../../include/deep_jit/cache/disk.hpp) publishes complete entries by rename with multiple roots and timeout fallback. [Precompiler](../../../include/deep_jit/runtime/precompiler.hpp) deduplicates dry runs, drains on destruction and can terminate on error. Live specialization needs bounded futures, deduplication and recoverable errors. Keep mutable state outside every cache.
-* Existing tests cover lazy import, include changes, failed publication, concurrent processes, hook behavior, GIL, streams, executor timeouts and fault injection. On macOS, the [Core AI build](../../examples/coreai/build.sh) selects the [Darwin exception header](../../include/deep_jit/utils/exception.hpp) with `-Iapple/include -Iinclude`. The shared header still uses Linux DWFL.
-* No `examples/coreai` or `FINDINGS.md` exists on this baseline. Reviewed committed [backend design](https://github.com/elloray/DeepJIT/blob/40b7db6/examples/coreai/DESIGN.md), [results](https://github.com/elloray/DeepJIT/blob/40b7db6/examples/coreai/RESULTS.zh.md), the local optimization snapshot `4022f2c` (OPTIMIZATIONS.zh.md, LONG_CONTEXT.zh.md, measurements), graph builders, bridge, routing, session and tests. After the initial audit the fork merged the backend at `3ad4340`. The current branch fast-forwarded to that integration and uses its Graph, Runtime, report summary and plan replay. Optimization code remains separate pending integration. Never resolve competing recovery implementations in another worktree.
-* The Core AI backend stores immutable serialized programs, verifies manifests, binds inputs and awaits functions. Model open, entry resolution, first inference and warm execution have different failure modes. Keep these stages visible. Reuse its locking, immutable weights, validated layout conversions and request-level decision logic when available. The example uses one 768-wide layer, GELU and a fixed decode reserve. Its query splitting keeps all K/V. Splitting keys requires separate normalization. A successful single-layer run supplies no DeepSeek qualification.
-
-## Ownership and execution
+## Proposed extensions
 
 1. **Inventory** discovers local models and toolchains without loading weights. Resolve architecture, revision, quantization, tokenizer, shards and memory headroom before selecting. A dense R1 Qwen distill and a routed DeepSeek model need different frontends. Do not fetch missing files or execute remote model code.
 2. **Registry** records observed devices, compiled workloads and correctness by operator, shape, dtype, layout and backend. Keep requested preference, planned device and verified execution separate. Missing evidence is unknown. A profile identifies the environment. Live free memory, thermal state and load are sampled at use time.

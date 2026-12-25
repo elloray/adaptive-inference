@@ -4,7 +4,7 @@ import csv
 import json
 from pathlib import Path
 
-from deep_jit.adaptive.hardware import publish
+from adaptive_inference.hardware import publish
 
 BASE = Path(__file__).resolve().parent
 
@@ -57,7 +57,7 @@ def report(evidence, out, *, request=None, layers=None, profile=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--evidence", type=Path, default=BASE.parents[1] / "docs/adaptive/evidence")
+    parser.add_argument("--evidence", type=Path, default=BASE.parent / "docs/evidence")
     parser.add_argument("--out", type=Path, required=True)
     for name in ("request", "layers", "profile"):
         parser.add_argument("--" + name, type=Path)

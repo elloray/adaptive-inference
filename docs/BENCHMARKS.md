@@ -1,28 +1,34 @@
 # Reproduction guide
 
-Run from the repository root. Choose an existing Python environment for each group. All outputs below are small JSON files. No command downloads a model. Reuse an existing C++ Core AI extension built against this commit as described in the [Core AI guide](../../examples/coreai/README.md).
+Run from the [source checkout](../README.md). Use a separate environment for each
+dependency group if desired. All model commands read local files only.
 
 ## Archive replay
 
+The single-layer replay tool lives in the companion `deepjit-apple` checkout.
+Set `DEEPJIT_APPLE` to its root. `VERIFIED` names the original
+`reload-energy/verified` directory with JSON, JSONL, plans and summary.csv.
+The tool checks three CSV files from that checkout against the digests recorded
+for `c5ce05b`. The [saved replay](evidence/audit.json) is sufficient to view the
+report without either external input.
+
 ```sh
-python3 -B -m examples.adaptive.audit "$VERIFIED" > audit.json
+(cd "$DEEPJIT_APPLE" && python -m deepjit_apple.benchmarks.history "$VERIFIED") > audit.json
 ```
 
-`VERIFIED` points to the main backend's original reload-energy/verified directory with JSON, JSONL, plans and summary.csv. This also reads the optimization snapshots from the local Git object database at `c5ce05b`. Both inputs must be available. The [saved replay](evidence/audit.json) contains source digests and selected medians. Data from separate workloads are never combined into a speedup.
-
-For the separate M5 Max snapshot run `python3 -B -m examples.adaptive.audit_m5 "$M5_ZIP" > m5-history.json` with Python 3.11+. The [recorded output](evidence/m5-history.json) fingerprints the exact archive. The replay verifies every file before parsing the tables and power data in memory. It does not import historical scripts or unpack assets. The untracked snapshot describes a different machine, OS and harness.
+For the separate M5 Max snapshot run `python3 -B -m experiments.audit_m5 "$M5_ZIP" > m5-history.json` with Python 3.11+. The [recorded output](evidence/m5-history.json) fingerprints the exact archive. The replay verifies every file before parsing the tables and power data in memory. It does not import historical scripts or unpack assets. The untracked snapshot describes a different machine, OS and harness.
 
 ## Device and multi-layer probes
 
-Use the SDK environment with NumPy and coreai-core. The unmeasured profile also works without these dependencies. Optional psutil supplies an estimate of available memory.
+Use the SDK environment with NumPy and coreai-core. The unmeasured profile also works without these dependencies. Optional psutil supplies an estimate of available memory. For the layers experiment only, build the Core AI backend with `$DEEPJIT_ROOT/csrc/coreai/build.sh "$EXTENSION_DIR"` and set `USE_OS_COREAI=1` before loading the SDK. Use absolute paths.
 
 ```sh
-python -B -m deep_jit.adaptive profile --cache-dir build/adaptive --output build/inventory.json
-python -B -m deep_jit.adaptive profile --cache-dir build/adaptive --output build/inventory-warm.json
-python -B -m deep_jit.adaptive profile --benchmark --refresh --rounds 9 \
+python -B -m adaptive_inference profile --cache-dir build/adaptive --output build/inventory.json
+python -B -m adaptive_inference profile --cache-dir build/adaptive --output build/inventory-warm.json
+python -B -m adaptive_inference profile --benchmark --refresh --rounds 9 \
   --cache-dir build/adaptive --output build/profile.json
-PYTHONPATH="$PWD:$EXTENSION_DIR" VECLIB_MAXIMUM_THREADS=1 \
-  python -B -m examples.adaptive.layers --rounds 15 --seed 203 --output build/layers.json
+PYTHONPATH="$PWD:$DEEPJIT_ROOT:$EXTENSION_DIR" VECLIB_MAXIMUM_THREADS=1 \
+  python -B -m experiments.layers --rounds 15 --seed 203 --output build/layers.json
 ```
 
 Measured profiles, multi-layer comparisons and model benchmarks take an exclusive flock on `/tmp/ane-optimization-benchmark.lock`. Wait time is outside the measurement. Run only the parent commands. Use distinct result files and avoid concurrent device work. The probe checks the first invocation and retains it separately at index zero of each `ns` array. The median excludes that invocation. On the recorded run the native host timer returned values in 1 µs increments. The 1–2 µs BLAS samples have insufficient resolution to rank implementations by effective throughput. SDK and GPU startup do not establish cold system caches.
@@ -39,19 +45,19 @@ Use the existing model environment with PyTorch, Transformers, Tokenizers and Sa
 ```sh
 export HF_HUB_OFFLINE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-python -B -m unittest discover -s apple/tests/adaptive -v
-python -B -m examples.adaptive.validate --output build/boundaries.json
-python -B -m deep_jit.adaptive inspect "$SHARED_MODELS" "$HOME/.cache/huggingface/hub"
-python -B -m deep_jit.adaptive generate "$LOCAL_HF_QWEN2" '解释一下量子力学' \
+python -B -m unittest discover -s tests -v
+python -B -m experiments.validate --output build/boundaries.json
+python -B -m adaptive_inference inspect "$SHARED_MODELS" "$HOME/.cache/huggingface/hub"
+python -B -m adaptive_inference generate "$LOCAL_HF_QWEN2" '解释一下量子力学' \
   --max-new-tokens 16 --output build/request.json
-python -B -m deep_jit.adaptive benchmark "$LOCAL_HF_QWEN2" '解释一下量子力学' \
+python -B -m adaptive_inference benchmark "$LOCAL_HF_QWEN2" '解释一下量子力学' \
   --rounds 3 --max-new-tokens 16 --output build/paired.json
 ```
 
 `LOCAL_HF_QWEN2` must be a complete local dense Qwen2ForCausalLM directory with tokenizer.json and unquantized Safetensors. No remote code. Prompt strings are passed literally through the checkpoint tokenizer. Add the model's required chat template before calling for a chat benchmark. Loading a model and profiling the host are independent.
 
 ```python
-from deep_jit.adaptive.engine import Engine
+from adaptive_inference.engine import Engine
 
 with Engine(model=local_path, devices=["cpu"]) as engine:
     engine.warmup("测试")
@@ -67,7 +73,7 @@ The paired command shares one model across HF eager with its own KV and the expl
 ## Offline report
 
 ```sh
-python3 -B -m examples.adaptive.report --out build/adaptive/report
+python3 -B -m experiments.report --out build/adaptive/report
 ```
 
-Open `build/adaptive/report/index.html`. The default view reads the checked-in M4 replay, inventory, synchronized probes, multi-layer comparison, synthetic boundary evidence and separate M5 snapshot. Run `python3 -B -m examples.adaptive.check_evidence` to validate the saved M4 timing arithmetic, sample counts, error gates and fitted coefficients offline. Each historical group is filtered independently. The CSV beside the HTML contains just the evaluation medians. Optional arguments `--profile build/profile.json`, `--layers build/layers.json` and `--request build/request.json` add new measurements. Supply files from the same machine. A request adds steps.csv and trace.json for Perfetto or Chrome Trace, using monotonic host times and clipping the selection of compiler jobs to those overlapping the request. The compiler lane is shared across sessions. The report embeds the supplied JSON, including generated token IDs. Keep private request data local.
+Open `build/adaptive/report/index.html`. The default view reads the checked-in M4 replay, inventory, synchronized probes, multi-layer comparison, synthetic boundary evidence and separate M5 snapshot. Run `python3 -B -m experiments.check_evidence` to validate the saved M4 timing arithmetic, sample counts, error gates and fitted coefficients offline. Each historical group is filtered independently. The CSV beside the HTML contains just the evaluation medians. Optional arguments `--profile build/profile.json`, `--layers build/layers.json` and `--request build/request.json` add new measurements. Supply files from the same machine. A request adds steps.csv and trace.json for Perfetto or Chrome Trace, using monotonic host times and clipping the selection of compiler jobs to those overlapping the request. The compiler lane is shared across sessions. The report embeds the supplied JSON, including generated token IDs. Keep private request data local.

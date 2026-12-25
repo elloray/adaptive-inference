@@ -1,6 +1,6 @@
 # Hardware profile and capability matrix
 
-[Recorded inventory](evidence/inventory.json) from this worktree on 2026-12-24. Values describe a single run. No model name or system build is a scheduling key on its own.
+[Recorded inventory](evidence/inventory.json) from the original experiment on 2026-12-24. Values describe a single run. No model name or system build is a scheduling key on its own.
 
 | Component | Observed on this host | Scope |
 |---|---|---|

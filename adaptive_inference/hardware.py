@@ -23,7 +23,7 @@ SOURCE = Path(__file__).parent
 
 @contextmanager
 def exclusive():
-    """Same advisory lock as examples/coreai. Never replace or truncate the inode."""
+    """Same advisory lock as deepjit-apple. Never replace or truncate the inode."""
     import fcntl
     with LOCK.open("a") as handle:
         print(f"Waiting for {LOCK}", file=sys.stderr, flush=True)
@@ -194,7 +194,8 @@ def measure_copy(rounds):
 
 class HardwareProfiler:
     def __init__(self, cache_dir=None):
-        self.cache_dir = Path(cache_dir or Path.home() / ".dj" / "adaptive")
+        root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        self.cache_dir = Path(cache_dir or root / "adaptive-inference")
         self.registry = DeviceRegistry()
 
     def profile(self, *, benchmark=False, rounds=9, refresh=False):

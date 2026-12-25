@@ -7,8 +7,8 @@ import tempfile
 import threading
 import unittest
 
-from deep_jit.adaptive.engine import Engine
-from deep_jit.adaptive.models import inspect_model, inventory
+from adaptive_inference.engine import Engine
+from adaptive_inference.models import inspect_model, inventory
 
 HAS_TORCH = importlib.util.find_spec("torch") and importlib.util.find_spec("transformers")
 
@@ -40,7 +40,7 @@ class DenseTests(unittest.TestCase):
     def setUpClass(cls):
         global torch
         import torch
-        from examples.adaptive.validate import checkpoint
+        from experiments.validate import checkpoint
         cls.work = tempfile.TemporaryDirectory()
         cls.path = Path(cls.work.name)
         cls.addClassCleanup(cls.work.cleanup)
@@ -107,7 +107,7 @@ class DenseTests(unittest.TestCase):
             Engine(self.path, memory_budget=1).load()
 
     def test_running_session_picks_up_late_real_graph(self):
-        from deep_jit.adaptive.attention import specialize
+        from adaptive_inference.attention import specialize
         engine = self.engine(jit=True)
         session = engine.session()
         g = session.kv.geometry
@@ -136,7 +136,7 @@ class DenseTests(unittest.TestCase):
         self.assertEqual(session.kv.pages[0][0].data_ptr(), ptr)
 
     def test_late_compile_dedup_and_eviction(self):
-        from deep_jit.adaptive.attention import GraphPool
+        from adaptive_inference.attention import GraphPool
         event = threading.Event()
         pool = GraphPool(lambda *args: event.wait(5), 1)
         self.addCleanup(pool.close)
@@ -157,7 +157,7 @@ class DenseTests(unittest.TestCase):
         self.assertNotIn((g, 1), pool.jobs)
 
     def test_stable_softmax_with_extreme_inputs_and_masked_tail(self):
-        from deep_jit.adaptive.attention import online_attention
+        from adaptive_inference.attention import online_attention
         gen = torch.Generator().manual_seed(5)
         q = torch.randn(2, 4, 5, 8, generator=gen) * 100
         k, v = torch.randn(2, 2, 2, 12, 8, generator=gen)
@@ -221,7 +221,7 @@ class DenseTests(unittest.TestCase):
         self.assertEqual([step["incoming"] for step in engine.last["steps"]], [3, 1, 1, 1, 1])
         self.assertEqual(stream, engine.generate("a b c", 5, stream=False))
         output = self.path / "cli.json"
-        text = subprocess.check_output([sys.executable, "-B", "-m", "deep_jit.adaptive", "generate",
+        text = subprocess.check_output([sys.executable, "-B", "-m", "adaptive_inference", "generate",
                                         self.path, "a b c", "--max-new-tokens", "5",
                                         "--memory-budget", str(2**20), "--output", output], text=True)
         self.assertEqual(text.rstrip("\n"), stream)

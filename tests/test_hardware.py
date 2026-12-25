@@ -4,9 +4,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from deep_jit.adaptive import HardwareProfiler
-from deep_jit.adaptive import hardware as hw
-from examples.adaptive.layers import fit
+from adaptive_inference import HardwareProfiler
+from adaptive_inference import hardware as hw
+from experiments.layers import fit
 
 
 class ProfileTests(unittest.TestCase):
@@ -88,7 +88,7 @@ class ProfileTests(unittest.TestCase):
         self.assertIn("error", fit(rows[:2]))
 
     def test_summary_separates_first_token_and_decode(self):
-        from deep_jit.adaptive.benchmark import summarize
+        from adaptive_inference.benchmark import summarize
         rows = [dict(step_ns=[1000, 20, 40], elapsed_ns=1060)] * 3
         data = summarize(rows, prompt_tokens=4)
         self.assertEqual(data["inter_token_ns"]["p95"], 40)
@@ -97,7 +97,7 @@ class ProfileTests(unittest.TestCase):
         self.assertIsNone(summarize([dict(step_ns=[1], elapsed_ns=1)], 1)["decode_tokens_per_s"])
 
     def test_request_trace_preserves_clock_and_filters_earlier_jobs(self):
-        from examples.adaptive.report import export_request
+        from experiments.report import export_request
         record = {"last_request": {"steps": [dict(start_ns=21000, duration_ns=5400, visible=1)]},
                   "compile_events": [dict(start_ns=1, duration_ns=15), dict(start_ns=20000, duration_ns=2000)]}
         export_request(record, self.root)
@@ -107,7 +107,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_partial_layer_results_are_retained_but_not_qualified(self):
         import asyncio
-        from examples.adaptive.layers import collect
+        from experiments.layers import collect
 
         async def fail_at_second_depth(setup, rows):
             setup.append(dict(name="layer0"))
