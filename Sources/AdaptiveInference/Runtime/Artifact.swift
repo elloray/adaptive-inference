@@ -118,11 +118,11 @@ public struct Artifact: Sendable {
 
 final class FileLock: Sendable {
     let descriptor: Int32
-    init(_ url: URL) throws {
+    init(_ url: URL, wait: Bool = true) throws {
         let fd = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw AdaptiveError("unable to open artifact lock") }
         var result: Int32
-        repeat { result = flock(fd, LOCK_EX) } while result == -1 && errno == EINTR
+        repeat { result = flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) } while result == -1 && errno == EINTR
         guard result == 0 else { close(fd); throw AdaptiveError("artifact lock acquisition") }
         descriptor = fd
     }

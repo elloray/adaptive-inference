@@ -7,6 +7,7 @@ private let help = """
     adaptive-inference inspect MODEL [--digest SHA256]
     adaptive-inference run MODEL CALL.json [--goal performance|energy|balanced] [--plan FILE]
         [--unit UNIT | --route ID] [--digest SHA256] [--report FILE] [--private]
+        [--learning bundled|disabled] [--power-file JSONL]
     adaptive-inference calibrate MODEL SETS.json [--digest SHA256] [--save FILE] [--power-file JSONL]
         [--decoder UNIT] [--program-index-digest SHA256]
     adaptive-inference transcribe MODEL AUDIO.wav [--goal performance|energy|balanced]
@@ -21,7 +22,9 @@ private let help = """
 
     UNIT is system, cpu, gpu or ane. Direct uses system defaults unless explicitly overridden.
     Automatic speech loading prefers a single ANE decoder on compatible hosts.
-    Explicit plan errors are fatal. Without a matching plan, automatic execution uses a safe baseline.
+    Dynamic run, generate and transcribe accept --learning bundled|disabled and --power-file JSONL.
+    A model with samples may calibrate once at load. Without samples or a plan the baseline runs.
+    Explicit plan errors are fatal. The CLI never collects user inputs.
     Use ADAPTIVE_PLAN_DIRECTORY to isolate CLI plans from the system model cache.
     Use --token-fingerprint only for public fixtures. The digest can reveal repeated outputs.
     Use --private to suppress text. Reports contain timings and decisions, without recordings or text.
@@ -56,6 +59,20 @@ private struct Arguments {
             } else {
                 names.append(item)
             }
+        }
+    }
+
+    func power() throws -> Calibrator.Meter? {
+        guard let log = url("power-file") else { return nil }
+        let reader = try ChipPowerLog(log)
+        return { try await reader.measure($0) }
+    }
+
+    func learning() throws -> LearningPolicy {
+        switch flags["learning"] ?? "bundled" {
+        case "bundled": return .bundled
+        case "disabled": return .disabled
+        default: throw AdaptiveError("unknown learning policy")
         }
     }
 
@@ -164,12 +181,14 @@ struct CLI {
                     ))
             }
         case "run":
-            try args.validate(2, ["digest", "plan", "goal", "report", "unit", "route"])
+            try args.validate(
+                2, ["digest", "plan", "goal", "report", "unit", "route", "learning", "power-file"])
             let explicit = try args.flags["unit"].map { _ in try args.option("unit", Preference.system) }
             if explicit != nil && args.flags["route"] != nil { throw AdaptiveError("choose a unit or route") }
             let mode = args.flags["route"].map { ExecutionMode.fixed($0) } ?? .dynamic
             let options = LoadOptions(
-                digest: digest, plan: args.url("plan"), plans: plans, mode: mode, preference: explicit)
+                digest: digest, plan: args.url("plan"), plans: plans, mode: mode, preference: explicit,
+                learning: try args.learning(), calibrationPower: try args.power())
             let call = try Evidence.read(FunctionCall.self, at: URL(fileURLWithPath: args.names[1]))
             let goal = try args.option("goal", Goal.performance)
             let handle = try await Adaptive.load(model: root, goal: goal, options: options)
@@ -178,17 +197,11 @@ struct CLI {
             try write(item.receipt, file: args.url("report"), diagnostic: true)
         case "calibrate":
             try args.validate(2, ["digest", "program-index-digest", "decoder", "save", "power-file"])
-            let sets = try CalibrationInput.samples(at: URL(fileURLWithPath: args.names[1]), for: root)
+            let sets = try TuningInputs.read(from: URL(fileURLWithPath: args.names[1]), for: root)
             let decoder = try args.flags["decoder"].map { _ in try args.option("decoder", Preference.system) }
             let options = LoadOptions(
                 digest: digest, programIndexDigest: args.flags["program-index-digest"], preference: decoder)
-            let meter: Calibrator.Meter?
-            if let log = args.url("power-file") {
-                let reader = try ChipPowerLog(log)
-                meter = { try await reader.measure($0) }
-            } else {
-                meter = nil
-            }
+            let meter = try args.power()
             let plan = try await Adaptive.calibrate(model: root, samples: sets, options: options, power: meter)
             if let dest = args.url("save") { try plan.save(at: dest) } else { _ = try plans.install(plan) }
             print("Qualified routes:", plan.qualified.sorted().joined(separator: ", "))
@@ -224,16 +237,27 @@ struct CLI {
                 print("Loaded", handle.descriptors.count, "entries", milliseconds(.now - start))
             }
         case "transcribe":
-            try args.validate(2, ["digest", "plan", "goal", "mode", "encoder", "decoder", "prefill", "report"])
+            try args.validate(
+                2,
+                [
+                    "digest", "plan", "goal", "mode", "encoder", "decoder", "prefill", "report", "learning",
+                    "power-file",
+                ])
             try await speech(root, args)
         case "generate":
-            try args.validate(2, ["digest", "program-index-digest", "max", "goal", "plan", "route", "report"])
+            try args.validate(
+                2,
+                [
+                    "digest", "program-index-digest", "max", "goal", "plan", "route", "report", "learning",
+                    "power-file",
+                ])
             let maximum = Int(args.flags["max"] ?? "16") ?? 0
             let goal = try args.option("goal", Goal.performance)
             let settings = LoadOptions(
                 digest: digest, programIndexDigest: args.flags["program-index-digest"], plan: args.url("plan"),
                 plans: plans,
-                mode: args.flags["route"].map { .fixed($0) } ?? .dynamic)
+                mode: args.flags["route"].map { .fixed($0) } ?? .dynamic,
+                learning: try args.learning(), calibrationPower: try args.power())
             let opened = ContinuousClock.now
             let handle = try await Adaptive.load(model: root, goal: goal, options: settings)
             guard case .text(let engine) = handle else { throw AdaptiveError("expected text model") }
@@ -274,8 +298,8 @@ struct CLI {
             }
             requested = mode == "dynamic" ? .dynamic : .frozen
         case "direct", "fixed":
-            guard plan == nil else {
-                throw AdaptiveError("direct and fixed modes do not consume a routing plan")
+            guard plan == nil && args.flags["learning"] == nil && args.flags["power-file"] == nil else {
+                throw AdaptiveError("direct and fixed modes do not use plans or calibration options")
             }
             requested = .fixed(fixed.id)
         default: throw AdaptiveError("invalid speech mode")
@@ -292,7 +316,8 @@ struct CLI {
             receipt = nil
         } else {
             let options = LoadOptions(
-                digest: args.flags["digest"], plan: plan, plans: plans, mode: requested, preference: decoder)
+                digest: args.flags["digest"], plan: plan, plans: plans, mode: requested, preference: decoder,
+                learning: try args.learning(), calibrationPower: try args.power())
             let handle = try await Adaptive.load(model: root, goal: goal, options: options)
             guard case .speech(let engine) = handle else { throw AdaptiveError("expected speech model") }
             model = engine.model.identity.model

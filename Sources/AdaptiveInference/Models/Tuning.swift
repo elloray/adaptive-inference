@@ -21,57 +21,87 @@ public extension HardwareProfile {
 
 public extension Adaptive {
     /// Perform one explicit calibration using independent inputs for qualification.
-    /// No setup sweep is performed in load() or during an ordinary request.
-    /// The caller can inspect the resulting table before installing it.
+    /// Use this API to inspect results before installation or supply custom data.
     static func calibrate(
         model directory: URL, samples: TuningInputs,
         options: LoadOptions = .init(), power: Calibrator.Meter? = nil
     ) async throws -> Calibration {
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
-        let hardware = HardwareProfile.current()
-        let units = hardware.preferences
-        let optional = units.subtracting([.system])
         try require(options.plan == nil, "calibration cannot consume a previous plan")
         if case .fixed = options.mode { throw AdaptiveError("fixed mode does not calibrate") }
         switch samples {
-        case .graph(let sets):
+        case .graph:
             try require(options.preference == nil, "graph calibration compares all available preferences")
             if root.pathExtension != "aimodel" {
                 let family = try GraphFamily(at: root, trustedDigest: options.digest)
-                let workload = try await FamilyWorkload(
-                    family, selected: Set(family.identity.routes.map(\.id)),
-                    required: family.baseline, store: options.programStore)
-                return try await Calibrator.fit(workload, sets: sets, power: power, excluded: workload.failures)
-                {
-                    try TensorValues.equivalent($0, $1)
-                }
+                return try await tune(family, samples: samples, store: options.programStore, power: power)
             }
             let asset = try Artifact.open(root, expectedDigest: options.digest)
-            let model = try await CoreWorkload(
-                asset, preferences: units, optional: optional, store: options.programStore)
-            return try await Calibrator.fit(model, sets: sets, power: power, excluded: model.loadFailures) {
-                try TensorValues.equivalent($0, $1)
-            }
-        case .speech(let sets):
+            return try await tune(asset, samples: samples, store: options.programStore, power: power)
+        case .speech:
             let package = try QwenASR(at: root, trustedDigest: options.digest)
-            let decoder = options.preference ?? (hardware.neuralEngines > 0 ? .ane : .system)
-            let routes = SpeechRoute.candidates(decoder: decoder)
-            let runner = try await SpeechRunner(
-                package, encoders: units, decoder: decoder, optional: optional,
-                store: options.programStore, stateBudget: options.stateBudget)
-            let baseline = SpeechRoute(encoder: .system, decoder: decoder)
-            let model = try SpeechWorkload(runner: runner, candidates: routes, baseline: baseline)
-            var excluded = [String: String]()
-            for route in routes { excluded[route.id] = runner.encoderFailures[route.encoder] }
-            return try await Calibrator.fit(
-                model, sets: sets, power: power, excluded: excluded,
-                screen: model.screenEncoders
-            ) { $0.tokens == $1.tokens && $0.stopToken == $1.stopToken }
-        case .text(let sets):
+            return try await tune(package, samples: samples, options: options, power: power)
+        case .text:
             try require(options.preference == nil, "text calibration uses registered backends")
             let model = try await openText(at: root, options: options)
-            return try await Calibrator.fit(model, sets: sets, power: power) { $0.tokens == $1.tokens }
+            return try await tune(model, samples: samples, power: power)
         }
+    }
+
+    internal static func tune(
+        _ family: GraphFamily, samples: TuningInputs,
+        store: ProgramStore?, power: Calibrator.Meter?
+    ) async throws -> Calibration {
+        guard case .graph(let sets) = samples else { throw AdaptiveError("expected graph samples") }
+        let workload = try await FamilyWorkload(
+            family, selected: Set(family.identity.routes.map(\.id)),
+            required: family.baseline, store: store)
+        return try await Calibrator.fit(workload, sets: sets, power: power, excluded: workload.failures) {
+            try TensorValues.equivalent($0, $1)
+        }
+    }
+
+    internal static func tune(
+        _ asset: Artifact, samples: TuningInputs,
+        store: ProgramStore?, power: Calibrator.Meter?
+    ) async throws -> Calibration {
+        guard case .graph(let sets) = samples else { throw AdaptiveError("expected graph samples") }
+        let units = HardwareProfile.current().preferences
+        let model = try await CoreWorkload(
+            asset, preferences: units, optional: units.subtracting([.system]), store: store)
+        return try await Calibrator.fit(model, sets: sets, power: power, excluded: model.loadFailures) {
+            try TensorValues.equivalent($0, $1)
+        }
+    }
+
+    internal static func tune(
+        _ package: QwenASR, samples: TuningInputs,
+        options: LoadOptions, power: Calibrator.Meter?
+    ) async throws -> Calibration {
+        guard case .speech(let sets) = samples else { throw AdaptiveError("expected speech samples") }
+        let hardware = HardwareProfile.current()
+        let units = hardware.preferences
+        let decoder = options.preference ?? (hardware.neuralEngines > 0 ? .ane : .system)
+        let routes = SpeechRoute.candidates(decoder: decoder)
+        let runner = try await SpeechRunner(
+            package, encoders: units, decoder: decoder, optional: units.subtracting([.system]),
+            store: options.programStore, stateBudget: options.stateBudget)
+        let baseline = SpeechRoute(encoder: .system, decoder: decoder)
+        let model = try SpeechWorkload(runner: runner, candidates: routes, baseline: baseline)
+        var excluded = [String: String]()
+        for route in routes { excluded[route.id] = runner.encoderFailures[route.encoder] }
+        return try await Calibrator.fit(
+            model, sets: sets, power: power, excluded: excluded,
+            screen: model.screenEncoders
+        ) { $0.tokens == $1.tokens && $0.stopToken == $1.stopToken }
+    }
+
+    internal static func tune(
+        _ model: TextWorkload, samples: TuningInputs,
+        power: Calibrator.Meter?
+    ) async throws -> Calibration {
+        guard case .text(let sets) = samples else { throw AdaptiveError("expected text samples") }
+        return try await Calibrator.fit(model, sets: sets, power: power) { $0.tokens == $1.tokens }
     }
 
     /// A model can supply optional prompt specializations in programs/*. Each

@@ -37,6 +37,106 @@ start due to resource pressure can remain unavailable across goals. An
 override cannot move an active state, change the explicitly pinned route,
 or load a new plan. Reload explicitly to pick up a newly installed plan.
 
+## First use and learning
+
+`Adaptive.load(model: url, goal: .energy)` verifies the model before looking
+for evidence. Dynamic loads use an explicit plan first, then a matching
+installed table. Without a table, the default `.bundled` policy looks for
+a sample file. Fixed routes and frozen plans never start calibration.
+`learning: .disabled` also disables preparation without disabling cached plans.
+Use it on a deadline-sensitive path or when the examples have not been
+trusted. For the CLI use `--learning disabled`.
+
+### Package samples
+
+Keep an original `.aimodel` intact. Put `net.aimodel.samples.json` beside
+`net.aimodel`. For a graph family, speech or text package use
+`adaptive-samples.json` in the package root. The following text package
+example wraps the same batches used by the explicit `calibrate` command.
+Use the model digest printed by `inspect`. Digest matching prevents
+accidental reuse across models. Distribute the samples with the trusted
+model and verify their provenance in your application.
+
+```json
+{
+  "version": 1,
+  "model": "MODEL_DIGEST",
+  "batches": [{
+    "examples": [{"tokens":[1,2,3], "maximum":4}],
+    "qualification": [{"tokens":[2,1,3], "maximum":4}]
+  }]
+}
+```
+
+Graph batches contain complete function calls. Speech batches contain WAV
+paths relative to the package root. The bundled reader rejects absolute
+paths, links and parent traversal. Only an explicit, application-supplied
+input list may refer to external audio. The metadata limit is 8 MiB and
+bundled audio has a combined 16 MiB limit. Use up to four request classes
+and 1–8 examples in each split. A packaged text prompt accepts up to 8,192
+input tokens and 256 outputs, subject to the model's smaller limits.
+The two splits must be disjoint after conversion to the runtime dtype.
+The examples must belong to one request class per batch.
+
+The initial load waits for qualification and full-window measurements.
+Three rounds include at least 12 warmups, 450 ms of warmup time and
+2 seconds of measurement **per candidate per class per round**. This can
+take minutes. Prepare trusted models at installation or when idle.
+No inference call performs a sweep. A per-identity lock prevents competing
+automatic writers. Another caller can use the reference in the meantime.
+A cancelled task does not publish partial measurements. A valid plan
+survives removal of the sample file. To replace it, run explicit calibration
+or choose a fresh plan directory.
+
+`Receipt.planSource` reports `bundled`, `local`, `cached`, `explicit` or
+`fixed`. With no evidence the reference runs. `baseline` and `collecting`
+identify normal reference operation. `deferred` indicates resource pressure
+or an unavailable store or lock. `invalidSamples`, `calibrationFailed` and
+`installFailed` distinguish setup failures. Failed explicit plans throw.
+Always check `decision.calibrated` and `decision.objective` as well. A
+matching table can lack a particular shape or power measurements.
+`LoadOptions.calibrationPower` accepts a `Calibrator.Meter` during enrollment.
+The CLI equivalent is `--power-file` with an already running log. The engine
+does not start any sensor or helper. Supplying a power source later does
+not upgrade a cached latency-only table. Recalibrate explicitly.
+
+### Local opt-in
+
+No collector exists by default. An application can explicitly authorize
+in-memory collection when neither a plan nor bundled samples are present.
+Keep the collector private to one model and one consenting user. Call
+`stop()` to discard examples and close it. Do not opt in for requests
+that cannot be processed again.
+
+```swift
+let session = LocalLearning(maximumBytes: 8 << 20)
+let options = LoadOptions(learning: .local(session))
+var model = try await Adaptive.load(model: packageURL, goal: .performance, options: options)
+// Use model normally. On an idle maintenance path after distinct successful calls
+if await session.ready {
+    model = try await Adaptive.load(model: packageURL, goal: .performance, options: options)
+}
+```
+
+For each of at most four classes this stores the first completed reference
+input and a distinct check input. Arrays use Swift value semantics.
+Function inputs are copied. The budget limits retained tensor, token and
+audio payloads. Extra allocations such as temporary conversion buffers are
+separate. No timer or replay runs in the foreground call. The next dynamic
+load with the same collector consumes complete pairs and discards any
+remainder. It runs each example in its own fresh inference state. The
+original handle and any requests in flight keep their old route table.
+Release unused handles before preparing large models, or share a
+`ProgramStore`. Cancel an already started load separately. After consuming
+the samples the collector is closed even if calibration fails.
+
+Local plans record request classes, candidates, timestamps, measurements
+and per-batch random nonces. They store neither raw request content nor
+reusable hashes of private samples. Automatic failure details are reduced
+to categories. Use the explicit calibrator on public fixtures for more
+detailed error analysis. Keep the plan directory private because shapes
+and timings can be sensitive.
+
 ## Package recognition
 
 | Source | Requirements | Initial uncalibrated execution |
@@ -204,7 +304,7 @@ Optional exported prefill/decode functions are listed in `programs/index.json` a
 "$BIN" plan measurements.json --save imported.json
 ```
 
-Omit `--save` to install under the current identity. `plan` takes a plain `Calibration` measurement table. The on-disk plan adds a version and content checksum. Explicitly loading a bad or stale plan fails. An invalid automatic plan leaves the safe reference in use. `PlanDirectory` defaults to the current process's caches directory under `AdaptiveInference/plans`. For an isolated CLI test set `ADAPTIVE_PLAN_DIRECTORY`. This affects only the plan store. Library users pass a `PlanDirectory` in `LoadOptions`.
+Omit `--save` to install under the current identity. `plan` takes a plain `Calibration` measurement table. The on-disk plan adds a version and content checksum. Explicitly loading a bad or stale plan fails. A damaged automatic entry is treated as a cache miss. `PlanDirectory` defaults to the current process's caches directory under `AdaptiveInference/plans`. For an isolated CLI test set `ADAPTIVE_PLAN_DIRECTORY`. This affects only the plan store. Library users pass a `PlanDirectory` in `LoadOptions`.
 
 The scheduler tests eligible alternatives individually against the matched reference. It compares medians of whole-request cost and paired relative gains, including amortized setup where applicable. Ordinary selection requires a reduction above 3% on both summaries, a majority of wins, and median paired savings greater than the median absolute deviation. If the requested metric improves by less, an alternative may still qualify when it beats the reference on **both** time and measured energy in **every** paired round and the paired product passes the same margin. This second check requires complete per-round power data. Rank qualifying alternatives by the requested objective. A missing power measurement cannot be filled with a latency estimate. The paired test does not predict improvement on another workload. Validate the selected plan on independent inputs.
 

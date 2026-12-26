@@ -81,9 +81,13 @@ output. A receipt still contains timing, shape, route and machine class.
    Workload adapters can separate extra completed work from slower service.
    Live energy feedback requires a cumulative energy sensor.
 
-The first run uses a conservative baseline. An application can supply its own
-calibration, or run the native, one-time preparation command on representative
-inputs. No inference call secretly benchmarks every backend.
+A dynamic load with no installed plan looks for [bundled samples](docs/API.md#first-use-and-learning).
+Where supplied, the first load waits for local qualification and measurement.
+That step can take minutes. Prepare when idle, or use `learning: .disabled`
+for a deadline-sensitive load. With no samples the reference runs.
+Recording real requests requires explicit application opt-in. The CLI
+never records requests for learning. An application can also supply its
+own plan or run explicit calibration.
 
 For compatible causal models, [prefix scheduling](docs/API.md#pipelining-causal-producers)
 can overlap an independent producer with a ready prefix while keeping one

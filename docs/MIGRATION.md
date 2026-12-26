@@ -34,7 +34,7 @@ override affects the CLI. In a Swift application pass a `PlanDirectory` to
 | `generate --device mps` | `generate "$MODEL" "$TEXT" --route mps/paged` | Projection uses MPS directly. Attention and sampling use the host. |
 | Explicit Core AI text device | `generate ... --route ID` | The index must describe the prefill and decode functions for that prompt length. Use the exact ID from a qualified plan. |
 | `transcribe --encoder ane` | `transcribe "$ASR" "$WAV" --mode fixed --encoder ane --decoder ane` | Explicit overrides bypass numerical qualification. The measured ASR encoder failed this preference. Keep automatic qualification for normal use. |
-| Automatic selection | `--goal performance` or `--goal energy` | Omit explicit routes. Without a matching plan the engine uses a reference implementation. |
+| Automatic selection | `--goal performance` or `--goal energy` | Omit explicit routes. The dynamic loader looks for matching measurements, then bundled examples. Without either it uses the reference. Pass `--learning disabled` to skip automatic setup. |
 | `--jit` and legacy cache or graph controls | `ProgramStore`, `TensorGraph`, `ProgramPages`, `SequenceWorkload` | Declare equivalent programs and legal handoff boundaries in the importer. There is no flag that compiles a Python graph in the app. |
 | Python experiments and reports | [Research suite](../experiments/README.md) | The experiment environment is optional. The CLI and Swift library do not load it. |
 

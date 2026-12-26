@@ -43,6 +43,19 @@ swift test -c release --skip-build --no-parallel
 python experiments/check_cli.py "$BIN/adaptive-inference" "$RUN/cli" --fixtures "$ADAPTIVE_FIXTURES" --power --family
 ```
 
+To check automatic enrollment, use **only generated fixtures**. The first
+command runs a function, a multi-stage pipeline and a small text model in
+fresh processes, measuring preparation with `macmon`. The second command
+reconciles all energy observations offline. The separate Swift test exercises
+explicit opt-in learning without a meter. Run it on an idle host.
+
+```sh
+python experiments/check_learning.py "$RUN/learning" --binary "$BIN/adaptive-inference" \
+    --fixtures "$ADAPTIVE_FIXTURES" --text "${ADAPTIVE_DENSE_MODEL:-$ADAPTIVE_FIXTURES/tiny}"
+python experiments/check_learning.py "$RUN/learning" --verify
+ADAPTIVE_TEST_LEARNING=1 swift test -c release --skip-build --no-parallel --filter automaticEnrollment
+```
+
 To reuse an existing compatible two-layer test checkpoint pass `--model PATH`
 to `fixtures.py`, set `ADAPTIVE_DENSE_MODEL=PATH` and pass `--text PATH` to
 `check_cli.py`. The default creates random local parameters without a download.

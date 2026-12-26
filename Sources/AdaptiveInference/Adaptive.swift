@@ -50,6 +50,8 @@ public enum ExecutionMode: Sendable {
 
 public struct Receipt: Codable, Sendable {
     public let decision: Decision
+    /// How this engine acquired its plan. The decision still reports per-request coverage.
+    public let planSource: PlanSource?
     public let request: RequestClass
     public let elapsedMS: Double
     public let schedulerMS: Double
@@ -75,6 +77,8 @@ public actor Engine<Model: Workload> {
     private var scheduler: Scheduler
     private let resources: @Sendable () -> Resources
     private let meter: CumulativeEnergyMeter?
+    public nonisolated let planSource: PlanSource?
+    private let completedReference: (@Sendable (Model.Input, RequestClass) async -> Void)?
 
     /// Optional meter returns a cumulative energy reading in mJ, or nil if unavailable.
     public init(
@@ -82,6 +86,19 @@ public actor Engine<Model: Workload> {
         resources: @escaping @Sendable () -> Resources = { .current() },
         meter: CumulativeEnergyMeter? = nil
     ) throws {
+        try self.init(
+            model, goal: goal, mode: mode, calibration: calibration, resources: resources,
+            meter: meter, planSource: nil, completedReference: nil)
+    }
+
+    init(
+        _ model: Model, goal: Goal, mode: ExecutionMode, calibration: Calibration?,
+        resources: @escaping @Sendable () -> Resources = { .current() },
+        meter: CumulativeEnergyMeter?, planSource: PlanSource?,
+        completedReference: (@Sendable (Model.Input, RequestClass) async -> Void)?
+    ) throws {
+        self.planSource = planSource
+        self.completedReference = completedReference
         self.model = model
         self.goal = goal
         self.mode = mode
@@ -167,10 +184,15 @@ public actor Engine<Model: Workload> {
         let feedback = scheduler.observe(
             decision, for: request, ms: elapsed, mj: energy,
             work: model.variableWork(result))
+        if let completedReference, decision.route == model.baseline,
+            decision.estimatedMS == nil, !Task.isCancelled
+        {
+            await completedReference(input, request)
+        }
         return Inference(
             output: result,
             receipt: Receipt(
-                decision: decision, request: request,
+                decision: decision, planSource: planSource, request: request,
                 elapsedMS: elapsed, schedulerMS: milliseconds(ready - start), resources: live,
                 declined: declined, energyMJ: energy, feedbackMS: feedback))
     }

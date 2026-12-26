@@ -123,18 +123,22 @@ extension Adaptive {
     static func openFamily(_ root: URL, goal: Goal, options: LoadOptions) async throws -> ModelHandle {
         try require(options.preference == nil, "choose a registered family route")
         let family = try GraphFamily(at: root, trustedDigest: options.digest)
-        let plan = try options.plans.load(for: family.identity, explicit: options.plan)
+        let store = try options.programStore ?? ProgramStore()
+        let setup = try await options.enroll(
+            root, identity: family.identity, baseline: family.baseline, mode: options.mode
+        ) { try await tune(family, samples: $0, store: store, power: options.calibrationPower) }
         let selected: Set<String>, required: String
         if case .fixed(let id) = options.mode {
             selected = [id]
             required = id
         } else {
             required = family.baseline
-            selected = plan?.qualified ?? [required]
+            selected = setup.plan?.qualified ?? [required]
         }
         let workload = try await FamilyWorkload(
-            family, selected: selected, required: required, store: options.programStore)
+            family, selected: selected, required: required, store: store)
         return try .family(
-            load(model: workload, goal: goal, mode: options.mode, calibration: plan, meter: options.meter))
+            setup.start(
+                workload, goal: goal, mode: options.mode, meter: options.meter, sample: LearningSample.graph))
     }
 }
