@@ -215,6 +215,14 @@ public struct Scheduler: Sendable {
         old.previous.contains(best.name) || best.improvement(over: active) == nil
     }
 
+    // Whole-chip power cannot distinguish a longer generation from a
+    // regression. Decline variable work unless its count matches calibration.
+    func comparableWork(for decision: Decision, request: RequestClass, work: VariableWork?) -> Bool {
+        guard let candidate = measurements[request]?[decision.route] else { return false }
+        let typical = candidate.rows.first?.meanUnits
+        return typical == work.map { Double($0.units) }
+    }
+
     public enum PowerUpdate: String, Sendable, Codable {
         case observed, uncorroborated, missing, ignored
     }

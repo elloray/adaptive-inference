@@ -57,6 +57,18 @@ python experiments/check_learning.py "$RUN/learning" --verify
 ADAPTIVE_TEST_LEARNING=1 swift test -c release --skip-build --no-parallel --filter automaticEnrollment
 ```
 
+Check the [dispatch comparison](DISPATCH.md) separately from long speech
+requests. To exercise online power feedback without downloading a model, use
+the same release test build. The test drives a generated editable projection
+through Accelerate and MPS, and requires a running local `macmon` executable
+on `PATH`. The client checks only complete windows. The script starts and
+stops the local sampler under the benchmark lock.
+
+```sh
+python experiments/check_feedback.py "$RUN/live-power"
+python experiments/check_feedback.py "$RUN/live-power" --verify
+```
+
 To reuse an existing compatible two-layer test checkpoint pass `--model PATH`
 to `fixtures.py`, set `ADAPTIVE_DENSE_MODEL=PATH` and pass `--text PATH` to
 `check_cli.py`. The default creates random local parameters without a download.

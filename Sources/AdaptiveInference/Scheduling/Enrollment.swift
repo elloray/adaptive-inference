@@ -20,7 +20,7 @@ struct Enrollment: Sendable {
 
     /// The handler is absent on normal inference, including every calibrated call.
     func start<M: Workload>(
-        _ model: M, goal: Goal, mode: ExecutionMode, meter: CumulativeEnergyMeter?,
+        _ model: M, goal: Goal, mode: ExecutionMode, options: LoadOptions,
         sample: @escaping @Sendable (M.Input) -> LearningSample
     ) throws -> Engine<M> {
         let handler: (@Sendable (M.Input, RequestClass) async -> Void)?
@@ -33,7 +33,8 @@ struct Enrollment: Sendable {
             handler = nil
         }
         return try Engine(
-            model, goal: goal, mode: mode, calibration: plan, meter: meter, planSource: source,
+            model, goal: goal, mode: mode, calibration: plan, meter: options.meter,
+            sharedPower: options.sharedPower, planSource: source,
             completedReference: handler)
     }
 }
@@ -47,6 +48,7 @@ extension LoadOptions {
         fit: (TuningInputs) async throws -> Calibration
     ) async throws -> Enrollment {
         try Task.checkCancellation()
+        try require(meter == nil || sharedPower == nil, "choose either cumulative or whole-chip feedback")
         if let plan {
             return try Enrollment(.explicit, plan: plans.load(for: identity, explicit: plan))
         }

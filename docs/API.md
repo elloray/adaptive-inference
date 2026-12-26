@@ -342,6 +342,40 @@ Calibration requires exact speech and generation token sequences. Native speech 
 
 The optional `ChipPowerLog` actor consumes an append-only, trusted JSONL file with UTC or offset-qualified fractional-second ISO 8601 `timestamp` and `chip_power` in watts. The client starts and stops its sampler independently. Existing records and a partial opening record are ignored. The log must stay open in place and the timestamps must increase. A measurement waits 220 ms for flushing, excludes 300 ms at the start and 100 ms at the end, and requires at least 2 seconds, ten observations and no gaps over 550 ms. If coverage is poor, discard the whole observation. Never substitute zero for missing energy.
 
+For ongoing, serialized traffic an application can attach a sensor directly
+to the dynamic engine. Keep the stream private to this engine.
+
+```swift
+let reader = try ChipPowerLog(logURL)
+let options = LoadOptions(sharedPower: { try await reader.measure($0) })
+let h = try await Adaptive.load(model: packageURL, goal: .energy, options: options)
+// Use h normally, then inspect completed windows
+let status = await h.powerFeedback()
+print(status.observed, status.uncorroborated, status.missing, status.discarded)
+```
+
+With this option the engine uses the supplied power source both for bundled
+preparation (unless `calibrationPower` overrides it) and for ongoing
+observations of qualified energy choices. Pass `calibrationPower` alone
+for setup-only use. The CLI's `--power-file` is for setup. Do not mix
+a cumulative meter with `sharedPower`.
+
+A usable window spans at least two seconds on one route and request
+class, with at least 97% of its time occupied by model calls. Gaps over
+60 ms, overlapping requests, differing routes or power conditions, and
+inconsistent clock readings invalidate the corresponding evidence.
+If a model reports variable work, the completed count must equal the
+calibrated reference count. Mixed-length generations rarely meet that
+condition. For those workloads use an attributable cumulative energy
+meter or rely on offline evidence. The engine submits at most one chip
+reading at a time. It keeps serving requests while the reader catches
+up. `powerFeedback()` waits for an outstanding read and never turns a
+partial interval into a valid window. A per-request receipt's `energyMJ`
+stays empty for these chip readings.
+
+For an application managing its own non-overlapping windows, the same
+filter is available directly on a `Scheduler`.
+
 For ordinary calibration, pass `power: { try await reader.measure($0) }` to `Adaptive.calibrate`. To adjust a sequence of recurring, homogeneous batches, use a `Scheduler` and the same reader. Pick one qualified route and hold it through each window. Run complete independent requests, warm outside the window, count completed requests, wait for the last result and capture both the wall and monotonic clocks. This is the feedback step after one valid window.
 
 ```swift
@@ -372,7 +406,24 @@ Await the reading before starting another window. Keep observations in submissio
 
 Implement `Workload` for a typed input and output. Declare an immutable `PlanIdentity` containing the content identity, implementation revision, current hardware profile and actual route definitions. Supply a safe baseline, `resident`, `classify`, `execute` and optionally `available(for:)` and `admit`. Assign each shape, phase and generation length a stable `RequestClass`. Do not include an expected answer in the decision key. The same `Adaptive.load(model:goal:mode:calibration:)` API works with application-defined workloads. `Calibrator.fit` accepts a task-specific equivalence check. The optional `screen` closure may reject a route for a specific request class before timing, for example on an intermediate-tensor error hidden by an unchanged label.
 
-A model may return `VariableWork` for a completed stage with approximately proportional per-unit time. Native calibration records the reference's mean actual units on examples, separately for each request class. A dynamic latency controller compares `elapsedMS - stageMS + stageMS * meanUnits / actualUnits` to the matched cost. The decision never depends on future output size. Invalid or missing observations for such a class are skipped. Older plans without this field use raw latency. The original duration remains in the receipt alongside optional `feedbackMS`. Unadjusted hardware energy measurements remain the only feedback for energy or EDP. Supply `LoadOptions.meter` or the generic overload's meter closure only for a trustworthy, cumulative reading in mJ.
+The controller compares the interval of the awaited model call (`executionMS`)
+to the corresponding calibration interval. `elapsedMS` retains end-to-end
+engine time and `schedulerMS` includes admission. Comparing the whole request
+to an execution-only reference can trigger needless switches, especially for
+small operations. The controller averages normalized latency in blocks of
+`clamp(floor(minimum requests per calibration round / 100), 1, 1024)`.
+For a full speech request the block usually consists of one call. Three
+successive observation blocks must regress before a trial. Admission failures
+are still handled immediately. Power and memory are never inferred from time.
+
+The scheduler prepares resident scores once per plan, and recalculates
+nonresident costs with the live reuse estimate. For power supply it checks
+IOKit's change token on every admission and refreshes the value at least
+once per second of active service. A missing or invalid token forces a live
+read. Available memory, pressure, thermal state and low-power mode are
+checked on every request.
+
+A model may return `VariableWork` for a completed stage with approximately proportional per-unit time. Native calibration records the reference's mean actual units on examples, separately for each request class. A dynamic latency controller compares `executionMS - stageMS + stageMS * meanUnits / actualUnits` to the matched cost. The decision never depends on future output size. Invalid or missing observations for such a class are skipped. Older plans without this field use raw latency. The original duration remains in the receipt alongside optional `feedbackMS`. Unadjusted hardware energy measurements remain the only feedback for energy or EDP. Supply `LoadOptions.meter` or the generic overload's meter closure only for a trustworthy, cumulative reading in mJ.
 
 Use `Dataflow` for explicit dependencies, `TensorGraph` for editable projections and attention, and `RouteEstimate` for planning split costs. Include setup, transfers and temporary storage. A pure expression can be reused within a request on the same backend. A `CrossAttentionMemory` belongs to one source and set of weights. Replace it when either changes. `MemoryBudget` accounts for the live KV allocations, not the whole process.
 
@@ -382,6 +433,6 @@ Use `Dataflow` for explicit dependencies, `TensorGraph` for editable projections
 - Share a store explicitly to reuse handles across independent loads. A model handle keeps programs alive after LRU eviction. Calls on one program serialize across suspension points. A published asset, loaded function, route plan and mutable state have separate lifetimes.
 - An optional `MemoryBudget` can be shared across `LoadOptions.stateBudget`, `SequenceWorkload`, `SequenceSession` and explicit `Program.makeState(for:budget:)` calls. It covers retained state exposed by descriptors, logical text KV or allocated host pages. Framework-internal temporaries and the full process footprint are outside the budget. A replacement prefill reserves its state before releasing the previous prompt. Admission can fall back before dispatch. If a race consumes the last space afterwards, execution fails without replay.
 - Native states come from `Program.makeState(for:)`. A state can move between compatible functions of its owner. A failed submitted call poisons that state. Explicit KV can cross a declared compatible boundary. `SequenceSession` enforces prefill, reset and step limits.
-- Only a pre-dispatch `AdmissionFailure` can trigger immediate reselection. Explicit routes propagate the failure. A submitted inference is never replayed. A measured regression can trigger a trial after three consistent observations, with a noise margin and rollback. After a switch the controller waits for three consecutive usable observations. Three missing measurements during a trial end it without attributing a speedup. If a previously slow route recovers, it can be tried again after at least six valid observations on the replacement and a new sustained regression. A cumulative energy meter may be provided to the engine. Without one, energy mode uses the calibrated table and admission feedback.
+- Only a pre-dispatch `AdmissionFailure` can trigger immediate reselection. Explicit routes propagate the failure. A submitted inference is never replayed. A measured regression can trigger a trial after three consistent observations, with a noise margin and rollback. After a switch the controller waits for three consecutive usable observations. Three missing measurements during a trial end it without attributing a speedup. If a previously slow route recovers, it can be tried again after at least six valid observations on the replacement and a new sustained regression. Without live energy readings, energy mode uses the calibrated table and admission feedback.
 - Cache repair is opt-in. Only a cached ANE model for which **all** entries fail with the recognized Foundation lookup error is eligible. A description such as `nilError` without the original type is insufficient. The store checks memory pressure before and after acquiring the lock, reopens the entire family, then checks pressure again before attempting an intervention.
 - A caller-supplied trusted helper can prime in isolation. Its temporary home also redirects `COREAI_JIT_CACHE_DIR` if configured. A successful helper exit still requires a successful reopen in the caller. Alternatively, an application can request targeted invalidation of an owned artifact. Active references may prevent deletion. Only one final reopen is attempted. The original error and action are retained. External assets, partial failures, resource errors and failed state writes never trigger eviction. No inference is replayed.

@@ -80,6 +80,9 @@ public actor Engine<Model: Workload> {
     private var scheduler: Scheduler
     private let resources: @Sendable () -> Resources
     private let meter: CumulativeEnergyMeter?
+    private let sharedPower: Calibrator.Meter?
+    private var intervals = PowerIntervals()
+    private var pendingPower: Task<Void, Never>?
     public nonisolated let planSource: PlanSource?
     private let completedReference: (@Sendable (Model.Input, RequestClass) async -> Void)?
 
@@ -87,17 +90,17 @@ public actor Engine<Model: Workload> {
     public init(
         _ model: Model, goal: Goal, mode: ExecutionMode = .dynamic, calibration: Calibration? = nil,
         resources: @escaping @Sendable () -> Resources = { .current() },
-        meter: CumulativeEnergyMeter? = nil
+        meter: CumulativeEnergyMeter? = nil, sharedPower: Calibrator.Meter? = nil
     ) throws {
         try self.init(
             model, goal: goal, mode: mode, calibration: calibration, resources: resources,
-            meter: meter, planSource: nil, completedReference: nil)
+            meter: meter, sharedPower: sharedPower, planSource: nil, completedReference: nil)
     }
 
     init(
         _ model: Model, goal: Goal, mode: ExecutionMode, calibration: Calibration?,
         resources: @escaping @Sendable () -> Resources = { .current() },
-        meter: CumulativeEnergyMeter?, planSource: PlanSource?,
+        meter: CumulativeEnergyMeter?, sharedPower: Calibrator.Meter?, planSource: PlanSource?,
         completedReference: (@Sendable (Model.Input, RequestClass) async -> Void)?
     ) throws {
         self.planSource = planSource
@@ -115,9 +118,63 @@ public actor Engine<Model: Workload> {
             try require(model.identity.routes.contains { $0.id == id }, "unknown explicit route")
             live = false
         }
+        try require(meter == nil || sharedPower == nil, "choose either cumulative or whole-chip feedback")
+        self.sharedPower = live ? sharedPower : nil
         scheduler = try Scheduler(
             identity: model.identity, baseline: model.baseline,
             calibration: calibration, adaptive: live)
+    }
+
+    deinit { pendingPower?.cancel() }
+
+    /// Wait only for a complete window already handed to the reader. A short
+    /// or mixed interval can never be forced into an energy observation.
+    public func powerFeedback() async -> PowerFeedback {
+        await pendingPower?.value
+        return intervals.status
+    }
+
+    private func interrupted(_ segment: PowerIntervals.Segment?) {
+        guard let segment else { return }
+        scheduler.observe(segment.decision, for: segment.request, ms: segment.service)
+    }
+
+    private func finishPower(
+        _ decision: Decision, request: RequestClass, window: Calibrator.Window, power: Calibrator.Power?
+    ) {
+        defer { pendingPower = nil }
+        let current = resources()
+        let hardware = scheduler.identity.hardware
+        guard current.powerSource == hardware.powerSource && current.lowPower == hardware.lowPower else {
+            intervals.status.ignored += 1
+            return
+        }
+        let update = scheduler.observeSharedPower(decision, for: request, window: window, power: power)
+        intervals.status.record(update)
+    }
+
+    private func samplePower(
+        _ decision: Decision, request: RequestClass, work: VariableWork?, date: Date,
+        start: ContinuousClock.Instant, end: ContinuousClock.Instant
+    ) {
+        guard let sharedPower, pendingPower == nil else { return }
+        guard !Task.isCancelled,
+            scheduler.comparableWork(for: decision, request: request, work: work)
+        else {
+            interrupted(intervals.discard())
+            return
+        }
+        let (dropped, window) = intervals.append(
+            decision, request: request, date: date, until: Date(), start: start, end: end)
+        interrupted(dropped)
+        guard let window else { return }
+        // The slow sensor is off the inference path. Keep at most one read
+        // in flight, with no reference to the application input or result.
+        pendingPower = Task(priority: .utility) { [weak self] in
+            let reading = try? await sharedPower(window)
+            guard !Task.isCancelled else { return }
+            await self?.finishPower(decision, request: request, window: window, power: reading)
+        }
     }
 
     /// A per-request objective reuses the loaded model and its measured plan.
@@ -129,7 +186,15 @@ public actor Engine<Model: Workload> {
         let live = resources()
         guard !readingMeter else { throw AdmissionFailure.busy }
         readingMeter = meter != nil
-        defer { readingMeter = false }
+        var completedRequest = false
+        if sharedPower != nil { intervals.begin() }
+        defer {
+            readingMeter = false
+            if sharedPower != nil {
+                if !completedRequest { interrupted(intervals.discard()) }
+                intervals.end()
+            }
+        }
         let decision: Decision
         var allowed = await model.available(for: request)
         var declined = [String: String]()
@@ -168,6 +233,8 @@ public actor Engine<Model: Workload> {
         try Task.checkCancellation()
         let ready = ContinuousClock.now
         let before = meter?()
+        let windowStart =
+            sharedPower != nil && decision.objective == .energy && decision.calibrated ? Date() : nil
         let submitted = ContinuousClock.now
         let result: Model.Output
         do {
@@ -187,9 +254,18 @@ public actor Engine<Model: Workload> {
         } else {
             energy = nil
         }
-        let feedback = scheduler.observe(
-            decision, for: request, ms: executionMS, mj: energy,
-            work: model.variableWork(result))
+        let work = model.variableWork(result)
+        let feedback: Double?
+        if let windowStart {
+            samplePower(
+                decision, request: request, work: work, date: windowStart, start: submitted, end: completed)
+            feedback = nil
+        } else {
+            if sharedPower != nil { interrupted(intervals.discard()) }
+            feedback = scheduler.observe(
+                decision, for: request, ms: executionMS, mj: energy, work: work)
+        }
+        completedRequest = true
         if let completedReference, decision.route == model.baseline,
             decision.estimatedMS == nil, !Task.isCancelled
         {
@@ -210,8 +286,9 @@ public enum Adaptive {
         model: W, goal: Goal = .performance,
         mode: ExecutionMode = .dynamic,
         calibration: Calibration? = nil,
-        meter: CumulativeEnergyMeter? = nil
+        meter: CumulativeEnergyMeter? = nil, sharedPower: Calibrator.Meter? = nil
     ) throws -> Engine<W> {
-        try Engine(model, goal: goal, mode: mode, calibration: calibration, meter: meter)
+        try Engine(
+            model, goal: goal, mode: mode, calibration: calibration, meter: meter, sharedPower: sharedPower)
     }
 }

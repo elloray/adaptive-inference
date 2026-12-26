@@ -79,7 +79,9 @@ output. A receipt still contains timing, shape, route and machine class.
    failures and sustained observed regressions. A stateful sequence stays
    on its owner. An explicit device failure is surfaced to the caller.
    Workload adapters can separate extra completed work from slower service.
-   Live energy feedback requires a cumulative energy sensor.
+   [Live energy feedback](docs/API.md#when-a-power-sample-spans-many-requests)
+   accepts a reliable cumulative meter, or a chip-power reader for sustained
+   traffic with comparable work. The reader runs outside the request path.
 
 A dynamic load with no installed plan looks for [bundled samples](docs/API.md#first-use-and-learning).
 Where supplied, the first load waits for local qualification and measurement.

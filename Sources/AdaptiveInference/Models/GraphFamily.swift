@@ -128,7 +128,10 @@ extension Adaptive {
         let store = try options.programStore ?? ProgramStore()
         let setup = try await options.enroll(
             root, identity: family.identity, baseline: family.baseline, mode: options.mode
-        ) { try await tune(family, samples: $0, store: store, power: options.calibrationPower) }
+        ) {
+            try await tune(
+                family, samples: $0, store: store, power: options.calibrationPower ?? options.sharedPower)
+        }
         let selected: Set<String>, required: String
         if case .fixed(let id) = options.mode {
             selected = [id]
@@ -141,6 +144,6 @@ extension Adaptive {
             family, selected: selected, required: required, store: store)
         return try .family(
             setup.start(
-                workload, goal: goal, mode: options.mode, meter: options.meter, sample: LearningSample.graph))
+                workload, goal: goal, mode: options.mode, options: options, sample: LearningSample.graph))
     }
 }

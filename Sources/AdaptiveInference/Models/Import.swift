@@ -14,13 +14,15 @@ public struct LoadOptions: Sendable {
     public var meter: CumulativeEnergyMeter?
     public var learning: LearningPolicy
     public var calibrationPower: Calibrator.Meter?
+    public var sharedPower: Calibrator.Meter?
 
     public init(
         digest: String? = nil, programIndexDigest: String? = nil, programStore: ProgramStore? = nil,
         plan: URL? = nil, plans: PlanDirectory = .init(),
         mode: ExecutionMode = .dynamic, preference: Preference? = nil, budget: Int? = nil,
         stateBudget: MemoryBudget? = nil, meter: CumulativeEnergyMeter? = nil,
-        learning: LearningPolicy = .bundled, calibrationPower: Calibrator.Meter? = nil
+        learning: LearningPolicy = .bundled, calibrationPower: Calibrator.Meter? = nil,
+        sharedPower: Calibrator.Meter? = nil
     ) {
         self.digest = digest
         self.programIndexDigest = programIndexDigest
@@ -34,6 +36,7 @@ public struct LoadOptions: Sendable {
         self.meter = meter
         self.learning = learning
         self.calibrationPower = calibrationPower
+        self.sharedPower = sharedPower
     }
 }
 
@@ -131,6 +134,15 @@ public enum ModelHandle: Sendable {
     case graph(Engine<CoreWorkload>)
     case family(Engine<FamilyWorkload>)
 
+    public func powerFeedback() async -> PowerFeedback {
+        switch self {
+        case .graph(let engine): return await engine.powerFeedback()
+        case .family(let engine): return await engine.powerFeedback()
+        case .text(let engine): return await engine.powerFeedback()
+        case .speech(let engine): return await engine.powerFeedback()
+        }
+    }
+
     public func transcribe(_ waveform: Waveform, goal: Goal? = nil) async throws -> Inference<Transcript> {
         guard case .speech(let engine) = self else { throw AdaptiveError("this model has no speech input") }
         return try await engine.run(waveform, goal: goal)
@@ -167,7 +179,10 @@ extension Adaptive {
             let store = try options.programStore ?? ProgramStore()
             let setup = try await options.enroll(
                 root, identity: identity, baseline: Preference.system.rawValue, mode: mode
-            ) { try await tune(artifact, samples: $0, store: store, power: options.calibrationPower) }
+            ) {
+                try await tune(
+                    artifact, samples: $0, store: store, power: options.calibrationPower ?? options.sharedPower)
+            }
             let units: Set<Preference>
             if case .fixed(let id) = mode, let unit = Preference(rawValue: id) {
                 units = [unit]
@@ -178,7 +193,7 @@ extension Adaptive {
             let model = try await CoreWorkload(
                 artifact, preferences: units, optional: optional, store: store)
             return try .graph(
-                setup.start(model, goal: goal, mode: mode, meter: options.meter, sample: LearningSample.graph))
+                setup.start(model, goal: goal, mode: mode, options: options, sample: LearningSample.graph))
         }
         if files.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
             return try await openFamily(root, goal: goal, options: options)
@@ -192,10 +207,10 @@ extension Adaptive {
             let model = try await openText(at: root, options: options)
             let setup = try await options.enroll(
                 root, identity: model.identity, baseline: model.baseline, mode: options.mode
-            ) { try await tune(model, samples: $0, power: options.calibrationPower) }
+            ) { try await tune(model, samples: $0, power: options.calibrationPower ?? options.sharedPower) }
             return try .text(
                 setup.start(
-                    model, goal: goal, mode: options.mode, meter: options.meter, sample: LearningSample.text))
+                    model, goal: goal, mode: options.mode, options: options, sample: LearningSample.text))
         }
         throw AdaptiveError(
             "unknown model package. Expected a registered workload, a supported configuration or an .aimodel")
@@ -220,7 +235,8 @@ extension Adaptive {
                 preparation.programStore = try ProgramStore(capacity: 1 + host.preferences.count)
             }
             return try await tune(
-                package, samples: samples, options: preparation, power: options.calibrationPower)
+                package, samples: samples, options: preparation,
+                power: options.calibrationPower ?? options.sharedPower)
         }
         let selected: Set<String>
         if case .fixed(let fixed) = options.mode {
@@ -236,6 +252,6 @@ extension Adaptive {
             store: preparation.programStore, stateBudget: options.stateBudget)
         let workload = try SpeechWorkload(runner: runner, candidates: routes, baseline: baseline)
         return try setup.start(
-            workload, goal: goal, mode: options.mode, meter: options.meter, sample: LearningSample.speech)
+            workload, goal: goal, mode: options.mode, options: options, sample: LearningSample.speech)
     }
 }
