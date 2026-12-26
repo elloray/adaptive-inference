@@ -87,6 +87,14 @@ again for these workloads. Plans without those placements keep their
 identity. A custom workload that uses the revised Metal executor should
 also update its own revision. Weight and program files are unchanged.
 
+Dynamic scheduling can now keep a compatible placement from the preceding
+completed request across shape classes. Existing measurements stay valid.
+To compare independent per-class choices, select frozen mode. Applications
+using `Engine` need no additional calls. Standalone schedulers can opt in by
+calling [`recordCompletion(_:for:)`](API.md#consecutive-requests-with-different-shapes)
+after success. Count a switch within a class separately from a change of
+device preference across adjacent requests.
+
 For reliable chip-energy decisions, supply a trusted power log during
 calibration or a native meter in the application. Review `calibrated`,
 `objective`, `route` and `reason` before interpreting reductions. Inspect

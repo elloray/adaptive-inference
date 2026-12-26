@@ -37,6 +37,23 @@ def verify(report, chromium, previews=None):
                         assert observations == 0 and "未向运行中的控制器提供" in evidence
                     text = tab.locator("#room").inner_text().replace(",", "")
                     assert f"{panel['trainingRoom'][goal]['lowest']:.2f}" in text
+                    if cohort == "transfer":
+                        evidence = study["movements"][cohort][goal]
+                        assert "探索" in tab.locator("#description").inner_text()
+                        assert tab.locator("#placement").is_visible()
+                        for key, style in (("dynamic", "dynamic"), ("frozen", "control")):
+                            tab.select_option("#control", "frozen")
+                            cells = tab.locator(f"#moves tr.{style} td").all_inner_texts()
+                            v = evidence[key]
+                            assert cells[:4] == [
+                                str(v["changes"]),
+                                str(v["withinClass"]),
+                                f"{v['longAfter']} / {v['changes']}",
+                                f"{v['longSame']} / {v['unchanged']}",
+                            ]
+                            assert abs(float(cells[4].replace(",", "")) - v["maxEncoderMS"]) <= 0.05001
+                    else:
+                        assert tab.locator("#placement").is_hidden()
                     if "repeatability" in study:
                         options = [x for x in study["repeatability"]["choices"] if x["goal"] == goal]
                         rows = tab.locator("#choices tbody tr")

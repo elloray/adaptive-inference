@@ -451,6 +451,33 @@ the same work into both paths. Neither method changes a device within a session.
 
 Await the reading before starting another window. Keep observations in submission order and keep power conditions, input mix, shape, state ownership and generation length consistent within a series. A system-wide power log cannot disambiguate concurrent users. A per-request `CumulativeEnergyMeter` is useful when a device supplies a reliable counter at request boundaries. Sparse wattage readings cannot replace such a counter. See `experiments/Sequence/Feedback.swift` for the measured window example and deterministic replay.
 
+## Consecutive requests with different shapes
+
+`Engine` records a placement only after the workload returns successfully.
+The placement is the ordered list of stage names and backend preferences.
+It holds no input data, model state or device trace. In a phase with multiple
+calibrated request classes, the next dynamic decision can reuse the last
+placement under the same goal. It still checks the **current** request's
+resource and qualification constraints. Only resident choices on that
+placement are eligible for this preference. Each choice must be the baseline
+or pass the usual paired comparison with it.
+
+When an alternative on the same logical stages would change devices, it must
+beat the best such resident choice by more than 3% in every matched round.
+Algorithms on a single placement may differ. The rule cannot restore an
+excluded candidate, override admission, interrupt a trial or migrate state.
+A sustained regression can still prompt a trial. The frozen policy uses the
+original independent per-class choices.
+
+Users of the lower-level `Scheduler` can call
+`recordCompletion(_:for:)` once per successful execution, in completion
+order. Do not call it on a proposed decision, a rejected launch or a delayed
+power reading. Omitting it leaves adjacent-placement reuse disabled.
+`Decision.switched` compares routes within the same request class and goal.
+For adjacent placement changes, compare stage names and backends of
+consecutive completed calls. A change of algorithm on the same backend
+can count as a same-class switch without a placement change.
+
 ## Extending the engine
 
 Implement `Workload` for a typed input and output. Declare an immutable `PlanIdentity` containing the content identity, implementation revision, current hardware profile and actual route definitions. Supply a safe baseline, `resident`, `classify`, `execute` and optionally `available(for:)` and `admit`. Assign each shape, phase and generation length a stable `RequestClass`. Do not include an expected answer in the decision key. The same `Adaptive.load(model:goal:mode:calibration:)` API works with application-defined workloads. `Calibrator.fit` accepts a task-specific equivalence check. The optional `screen` closure may reject a route for a specific request class before timing, for example on an intermediate-tensor error hidden by an unchanged label.

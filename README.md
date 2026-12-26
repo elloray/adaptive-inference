@@ -79,7 +79,9 @@ output. A receipt still contains timing, shape, route and machine class.
    request. `.balanced` minimizes per-round latency × energy. Missing energy
    is explicit in the decision. Unseen inputs use a reference route.
 4. In dynamic mode the scheduler can respond to resource changes, admission
-   failures and sustained observed regressions. A stateful sequence stays
+   failures and sustained observed regressions. For mixed shapes it can
+   [keep devices in use](docs/API.md#consecutive-requests-with-different-shapes)
+   when a qualified resident option is competitive. A stateful sequence stays
    on its owner. An explicit device failure is surfaced to the caller.
    Workload adapters can separate extra completed work from slower service.
    [Live energy feedback](docs/API.md#when-a-power-sample-spans-many-requests)
@@ -98,6 +100,8 @@ For compatible causal models, [prefix scheduling](docs/API.md#pipelining-causal-
 can overlap an independent producer with a ready prefix while keeping one
 state owner. See the [five-arm experiment and tuned fixed control](experiments/speech/ROUTING.md)
 for how to separate a better graph schedule from a better routing decision.
+The [separate follow-up](experiments/speech/PLACEMENT.md) checks whether
+avoiding device preference changes helps with mixed-length requests.
 
 ```sh
 "$BIN" calibrate "$MODEL" samples.json --save plan.json

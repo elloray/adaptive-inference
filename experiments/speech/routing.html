@@ -82,7 +82,7 @@ h2{font-size:18px}
 <header>
 <div class="eyebrow">ADAPTIVE / NATIVE SWIFT <span class="chip">Qwen3-ASR-1.7B</span> <span id="hardware"></span></div>
 <h1>自动调度跑赢固定路线了吗？</h1>
-<p>五组完整语音请求对照，另加一条由校准数据选出的固定路线。所有路线使用相同录音和同一份模型。</p>
+<p id="description">五组完整语音请求对照，另加一条由校准数据选出的固定路线。所有路线使用相同录音和同一份模型。</p>
 </header>
 <main>
 <div class="controls">
@@ -97,6 +97,12 @@ h2{font-size:18px}
 <div class="pair"><div id="plot" role="img"></div><div id="summary"></div></div>
 <p class="fact" id="verdict"></p>
 <p class="small" id="feedback"></p>
+</section>
+<section id="placement" hidden>
+<h2>连续请求是否频繁更换编码设备偏好？</h2>
+<p id="migration"></p>
+<div class="scroll" tabindex="0" id="moves"></div>
+<p class="small">每个计时窗从最后一次预热开始比较，仅统计正式请求。相邻偏好改变统计系统与 GPU 偏好的变化。同类改选则比较上一次同长度输入的完整路线。两者计数可以不同。超过一秒按主机测得的编码区间统计，保留所有长等待，不能据此认定硬件迁移是原因。</p>
 </section>
 <section>
 <h2>完整请求的成本</h2><p id="sample" class="small"></p>
@@ -146,7 +152,7 @@ h2{font-size:18px}
 const el = id => document.getElementById(id)
 const data = JSON.parse(el("data").textContent)
 const names = {reference:"直接 Core AI",manual:"手选固定",fixed:"框架固定",frozen:"自动选路 · 冻结",dynamic:"自动选路 · 动态",challenger:"校准最优固定"}
-const kinds = {primary:"主测",replication:"独立复核"}
+const kinds = {primary:"主测",replication:"独立复核",transfer:"设备偏好复测"}
 const labels = {ms:"延迟",mj:"芯片能耗",p95:"P95 延迟"}
 const perf = Object.keys(names)
 const num = (x,n=1) => x.toLocaleString("zh-CN",{minimumFractionDigits:n,maximumFractionDigits:n})
@@ -165,7 +171,13 @@ const hw = data.hardware
 el("hardware").textContent = hw.chip+" · "+hw.memory/2**30+" GB · "+hw.systemBuild
 Object.entries(data.panels).forEach(([k,p])=>option("panel",k,kinds[k]+" · "+p.clips+" 条"))
 data.protocol.comparisons.forEach(k=>option("control",k,names[k]))
-el("control").value="manual"
+const followUp=Boolean(data.panels.transfer)
+if(followUp){
+  document.title="Adaptive 本机复测 · 连续请求的设备偏好"
+  document.querySelector("h1").textContent="减少设备偏好切换，整次请求更省吗？"
+  el("description").textContent="单独的探索性复测。20 位新说话人，沿用首次校准计划，六组都用同一新版程序。先和关闭动态反馈的冻结计划比较。原两组实验不计入新版收益。"
+}
+el("control").value=followUp?"frozen":"manual"
 el("legend").innerHTML = titles.map((x,i)=>'<span><i style="background:'+colors[i]+'"></i>'+x+'</span>').join('')
 const fit=data.enrollment
 el("enrollment").textContent="首次校准的 "+fit.windows+" 个有效计时窗共 "+fit.requests+" 次正式请求，耗时 "+num(fit.seconds/60,2)+" 分钟，芯片能耗约 "+num(fit.joules/1000,2)+" kJ。另需计入正确性筛选、重试、加载和预热。"
@@ -194,11 +206,24 @@ function calibration(goal){
   el("choices").innerHTML=table(["输入长度","首次选路","再次选路","原路线 "+unit,"新路线 "+unit,"改选节省"],rows.map(x=>
     row([x.class+" 段",identity(x.first),identity(x.repeat),num(x.firstOnRepeat,2),num(x.repeatOnRepeat,2),x.changed?colored(x.differencePercent):"未变"])))
 }
+function transitions(cohort,goal,css){
+  const values=data.movements?.[cohort]?.[goal]
+  el("placement").hidden=!values
+  if(!values)return
+  const auto=values.dynamic
+  el("migration").textContent="相邻偏好改变从冻结计划的 "+values.frozen.changes+" 次变为动态调度的 "+auto.changes+
+    " 次。动态调度有 "+auto.retained+" 次沿用刚完成的设备组合。每组 "+auto.requests+" 次正式请求。"
+  el("moves").innerHTML=table(["方案","相邻偏好改变","同类改选","改变后超过 1 秒","不变时超过 1 秒","最长编码 ms"],perf.map(k=>{
+    const v=values[k]
+    return row([names[k],v.changes,v.withinClass,v.longAfter+" / "+v.changes,v.longSame+" / "+v.unchanged,num(v.maxEncoderMS,1)],css(k))
+  }))
+}
 function render(){
   const p=data.panels[el("panel").value], g=el("goal").value, c=el("control").value, m=el("metric").value
   calibration(g)
   const scene=p.goals[g], a=scene.arms, comparison=scene.paired[c], delta=comparison[m]
   const css=k=>k===c?"control":k==="dynamic"?"dynamic":""
+  transitions(p.panel,g,css)
   const all=Object.values(data.panels).map(v=>v.goals[g].paired[c][m])
   const fixed=p.fixed[g]
   const room=p.trainingRoom[g]
@@ -207,7 +232,7 @@ function render(){
   const cardMetric=(key,title,unit)=>card(title,num(a.dynamic.stats[key].median,key==="ms"?1:0),unit,
      "对照 "+num(a[c].stats[key].median,key==="ms"?1:0)+" · 配对改善 "+colored(comparison[key].median))
   el("cards").innerHTML=cardMetric("ms","动态 · 平均延迟","ms / 请求")+cardMetric("mj","动态 · 芯片能耗","mJ / 请求")+
-      card("同一类输入的反馈切换",a.dynamic.phases.switches,"次","正式请求 "+a.dynamic.phases.n+" 次 · 预热切换 "+a.dynamic.warmSwitches+" 次")
+      card("同一类输入的路线改变",a.dynamic.phases.switches,"次","正式请求 "+a.dynamic.phases.n+" 次 · 预热切换 "+a.dynamic.warmSwitches+" 次")
   el("comparison").textContent="动态调度相对「"+names[c]+"」的"+labels[m]+"改善"
   plot(delta.rounds)
   el("summary").innerHTML="<em>"+colored(delta.median)+"</em>配对中位数 · "+delta.wins+" / 12 轮胜出"+
@@ -218,6 +243,7 @@ function render(){
   const verdict=m==="p95"?"P95 用于判断长尾延迟，不参与上线判定。":
     all.length===2&&all.every(x=>x.passes)?"两组语料均达到该指标的稳定改善标准。":
     delta.differentRequests===0?"本组逐请求选路完全相同，时间和功耗差不能归为选路收益。":
+    followUp?(delta.passes?"本组达到单组门槛，尚不足以证明稳定收益。":"本组未达到预设改善标准。"):
     all.length<2?"尚未完成独立复核。":"两组语料未能同时达到该指标的稳定改善标准。"
   el("verdict").textContent=verdict+" "+Object.entries(data.panels).map(([k,v])=>kinds[k]+" "+signed(v.goals[g].paired[c][m].median,2)).join("，")+"。"
   const count=key=>a.dynamic.windows.reduce((v,r)=>v+r[key],0)
