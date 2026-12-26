@@ -106,7 +106,7 @@ extension GraphFamily {
 
     /// Exhaust small search spaces. For long open chains, try uniform placement
     /// first, then a single device change, starting with the central cut.
-    private static func placements(_ menus: [[Preference]], limit: Int) throws -> [[Preference]] {
+    static func placements(_ menus: [[Preference]], limit: Int) throws -> [[Preference]] {
         if try product(menus.map(\.count)) <= limit {
             return menus.reduce([[]]) { partial, menu in
                 partial.flatMap { prefix in menu.map { prefix + [$0] } }
@@ -149,39 +149,92 @@ struct GraphPipeline: Sendable {
 
     init(family: GraphFamily, spec: GraphFamily.Variant, pool: ProgramStore) async throws {
         var calls = [Call](), loading = [ProgramLoading]()
-        var shape = [Int]()
-        var previous: InferenceFunctionDescriptor?
         for step in spec.steps {
             guard family.identity.hardware.preferences.contains(step.unit),
                 let artifact = family.assets[step.asset]
             else { throw AdmissionFailure.unavailable }
             try artifact.summary.checkStateless(entry: step.entry)
             let (program, details) = try await pool.open(artifact, preference: step.unit)
-            guard let d = program.descriptors[step.entry], d.stateNames.isEmpty else {
-                throw AdaptiveError(program.entryErrors[step.entry] ?? "missing or stateful pipeline function")
+            calls.append(Call(program: program, entry: step.entry, bindings: step.bindings))
+            loading.append(details)
+        }
+        try self.init(calls, loading: loading, inputs: family.inputs, outputs: family.outputs)
+    }
+
+    /// The public reference and the discovered path must expose compatible
+    /// tensor contracts. Only a later independent numerical check can qualify it.
+    init(
+        entry: String, route: Route, programs: [String: Program], loading: [String: ProgramLoading]
+    ) throws {
+        guard let reference = programs[Preference.system.rawValue]?.descriptors[entry],
+            reference.stateNames.isEmpty
+        else { throw AdmissionFailure.unavailable }
+        var calls = [Call](), details = [ProgramLoading]()
+        for stage in route.stages {
+            guard case .coreAI(let unit) = stage.backend,
+                let p = programs[unit.rawValue], let info = loading[unit.rawValue],
+                let d = p.descriptors[stage.name], d.stateNames.isEmpty
+            else { throw AdmissionFailure.unavailable }
+            var bindings = [String: String]()
+            if !calls.isEmpty {
+                for name in d.inputNames { bindings[name] = name }
+            }
+            calls.append(Call(program: p, entry: stage.name, bindings: bindings))
+            details.append(info)
+        }
+        try self.init(
+            calls, loading: details, inputs: reference.inputNames.sorted(),
+            outputs: Set(reference.outputNames), reference: reference)
+    }
+
+    private init(
+        _ calls: [Call], loading: [ProgramLoading], inputs: [String], outputs: Set<String>,
+        reference: InferenceFunctionDescriptor? = nil
+    ) throws {
+        var shape = [Int]()
+        var previous: InferenceFunctionDescriptor?
+        for call in calls {
+            guard let d = call.program.descriptors[call.entry], d.stateNames.isEmpty else {
+                throw AdaptiveError(
+                    call.program.entryErrors[call.entry] ?? "missing or stateful pipeline function")
             }
             if let prior = previous {
-                try Self.validate(step.bindings, from: prior, to: d)
+                try Self.validate(call.bindings, from: prior, to: d)
             } else {
-                try require(d.inputNames.sorted() == family.inputs, "different input contract")
-                for name in family.inputs {
+                try require(d.inputNames.sorted() == inputs, "different input contract")
+                for name in inputs {
                     guard case .ndArray(let port) = d.inputDescriptor(of: name) else {
                         throw AdaptiveError("expected NDArray input")
+                    }
+                    if let reference {
+                        try Self.checkPort(d.inputDescriptor(of: name), reference.inputDescriptor(of: name))
                     }
                     shape.append(port.shape.count + 1)
                     shape += port.shape
                 }
             }
-            calls.append(Call(program: program, entry: step.entry, bindings: step.bindings))
-            loading.append(details)
             previous = d
         }
-        guard let last = previous, Set(last.outputNames) == family.outputs else {
+        guard let last = previous, Set(last.outputNames) == outputs else {
             throw AdaptiveError("different output contract")
+        }
+        if let reference {
+            for name in outputs {
+                try Self.checkPort(last.outputDescriptor(of: name), reference.outputDescriptor(of: name))
+            }
         }
         self.calls = calls
         self.shape = shape
         self.loading = loading
+    }
+
+    private static func checkPort(
+        _ candidate: InferenceValue.Descriptor?, _ reference: InferenceValue.Descriptor?
+    ) throws {
+        guard case .ndArray(let x) = candidate, case .ndArray(let y) = reference,
+            x.scalarType == y.scalarType, x.shape.count == y.shape.count,
+            zip(x.shape, y.shape).allSatisfy({ $1 < 0 || $0 == $1 })
+        else { throw AdaptiveError("changed public tensor contract") }
     }
 
     private static func validate(
@@ -192,12 +245,12 @@ struct GraphPipeline: Sendable {
             Set(map.keys) == Set(to.inputNames) && Set(map.values) == Set(from.outputNames),
             "incomplete graph boundary")
         for (next, prior) in map {
-            guard case .ndArray(let x) = from.outputDescriptor(of: prior),
-                case .ndArray(let y) = to.inputDescriptor(of: next),
-                x.scalarType == y.scalarType, x.shape.count == y.shape.count,
-                zip(x.shape, y.shape).allSatisfy({ $1 < 0 || $0 == $1 })
-            else { throw AdaptiveError("incompatible intermediate tensor") }
+            try checkPort(from.outputDescriptor(of: prior), to.inputDescriptor(of: next))
         }
+    }
+
+    func accepts(_ dimensions: [Int]) -> Bool {
+        shape.count == dimensions.count && zip(shape, dimensions).allSatisfy { $0 < 0 || $0 == $1 }
     }
 
     func run(_ input: FunctionInput) async throws -> [String: NDArray] {

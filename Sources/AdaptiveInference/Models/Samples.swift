@@ -10,7 +10,7 @@ public extension TuningInputs {
 
     private struct Bundle<T: Codable>: Decodable {
         let version: Int
-        let model: String
+        let model: String?
         let batches: [Batch<T>]
     }
 
@@ -32,7 +32,15 @@ public extension TuningInputs {
         return model.appending(path: "adaptive-samples.json")
     }
 
-    internal static func bundled(for model: URL, digest: String) throws -> Self {
+    internal static func bundled(for model: URL, digest: String, embedded: String? = nil) throws -> Self {
+        if let embedded {
+            // The complete asset fingerprint covers its metadata. An embedded
+            // declaration cannot contain the digest of its own enclosing asset.
+            try require(
+                model.pathExtension == "aimodel" && (1...(8 << 20)).contains(embedded.utf8.count),
+                "invalid embedded samples")
+            return try decode(Data(embedded.utf8), root: model, model: model, digest: digest, embedded: true)
+        }
         let source = sampleURL(for: model)
         let root = source.deletingLastPathComponent()
         let url = try AssetInventory.checkedURL(root, source.lastPathComponent)
@@ -43,13 +51,16 @@ public extension TuningInputs {
         return try decode(bytes, root: root, model: model, digest: digest)
     }
 
-    private static func decode(_ data: Data, root: URL, model: URL, digest: String? = nil) throws -> Self {
+    private static func decode(
+        _ data: Data, root: URL, model: URL, digest: String? = nil, embedded: Bool = false
+    ) throws -> Self {
         func batches<T: Codable>(_ type: T.Type) throws -> [Batch<T>] {
             let decoder = JSONDecoder()
             guard let digest else { return try decoder.decode([Batch<T>].self, from: data) }
             let package = try decoder.decode(Bundle<T>.self, from: data)
             try require(
-                package.version == 1 && package.model == digest && (1...4).contains(package.batches.count)
+                package.version == 1 && (embedded ? package.model == nil : package.model == digest)
+                    && (1...4).contains(package.batches.count)
                     && package.batches.allSatisfy {
                         (1...8).contains($0.examples.count) && (1...8).contains($0.qualification.count)
                     }, "incompatible sample bundle")

@@ -62,7 +62,11 @@ extension LoadOptions {
         guard case .dynamic = mode else { return Enrollment(.baseline) }
         if case .disabled = learning { return Enrollment(.baseline) }
 
-        let bundled = FileManager.default.fileExists(atPath: TuningInputs.sampleURL(for: root).path)
+        let embedded =
+            root.pathExtension == "aimodel"
+            ? try ProgramTopology.metadata("adaptive.samples", at: root) : nil
+        let bundled =
+            embedded != nil || FileManager.default.fileExists(atPath: TuningInputs.sampleURL(for: root).path)
         var session: LocalLearning?
         if !bundled {
             guard case .local(let collector) = learning, await collector.accepts(identity) else {
@@ -93,7 +97,7 @@ extension LoadOptions {
                 guard let pending = try await session.take(for: identity) else { return Enrollment(.deferred) }
                 inputs = pending
             } else {
-                inputs = try TuningInputs.bundled(for: root, digest: identity.model)
+                inputs = try TuningInputs.bundled(for: root, digest: identity.model, embedded: embedded)
             }
         } catch { return Enrollment(.invalidSamples) }
 

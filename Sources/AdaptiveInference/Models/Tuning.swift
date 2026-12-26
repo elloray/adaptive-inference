@@ -66,9 +66,11 @@ public extension Adaptive {
         store: ProgramStore?, power: Calibrator.Meter?
     ) async throws -> Calibration {
         guard case .graph(let sets) = samples else { throw AdaptiveError("expected graph samples") }
-        let units = HardwareProfile.current().preferences
+        let topology = try ProgramTopology(asset)
+        let units = topology.identity.hardware.preferences
         let model = try await CoreWorkload(
-            asset, preferences: units, optional: units.subtracting([.system]), store: store)
+            asset, topology: topology, preferences: units, optional: units.subtracting([.system]),
+            store: store, certified: nil)
         return try await Calibrator.fit(model, sets: sets, power: power, excluded: model.loadFailures) {
             try TensorValues.equivalent($0, $1)
         }

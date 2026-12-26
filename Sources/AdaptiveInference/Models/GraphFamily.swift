@@ -108,10 +108,7 @@ public struct FamilyWorkload: Workload {
     }
 
     public func available(for request: RequestClass) async -> Set<String> {
-        resident.filter { id in
-            guard let target = targets[id], target.shape.count == request.shape.count else { return false }
-            return zip(target.shape, request.shape).allSatisfy { $0 < 0 || $0 == $1 }
-        }
+        resident.filter { targets[$0]?.accepts(request.shape) == true }
     }
 
     public func execute(_ input: FunctionInput, route: String) async throws -> [String: NDArray] {

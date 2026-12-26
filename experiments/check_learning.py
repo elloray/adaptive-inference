@@ -20,8 +20,7 @@ def require(value, message):
         raise ValueError(message)
 
 
-def verify(directory):
-    group = directory.name
+def audit_windows(directory):
     [file] = (directory / "bank").glob("*.json")
     plan = load(file)["table"]
     rows = plan["observations"]
@@ -43,6 +42,13 @@ def verify(directory):
     require(plan["rounds"] == 3 and plan["baseline"] in groups and len(groups) >= 2, "missing comparisons")
     order = groups[plan["baseline"]]
     require(set(order) == {0, 1, 2} and all(v == order for v in groups.values()), "unpaired order")
+    return file, plan, groups
+
+
+def verify(directory):
+    group = directory.name
+    file, plan, groups = audit_windows(directory)
+    rows = plan["observations"]
     if group == "pipeline":
         require("broken/cpu/cpu" in plan["failures"], "bad pipeline was accepted")
     if group in {"pipeline", "automatic"}:

@@ -68,25 +68,39 @@ public struct CoreWorkload: Workload {
     public var availableRoutes: Set<String> { resident }
     public let summary: ProgramSummary
     private let handles: [String: Program]
+    private let composedEntry: String?
+    private let paths: [String: GraphPipeline]
+    private let certified: [RequestClass: Set<String>]?
     public let loadFailures: [String: String]
     public let loading: [String: ProgramLoading]
 
     public static func identity(for artifact: Artifact) throws -> PlanIdentity {
-        let variants = Preference.allCases.map { unit in
-            Route(unit.rawValue, stages: [.init("graph", on: .coreAI(unit))])
-        }
-        return try PlanIdentity(model: artifact.digest, revision: "program-1", routes: variants)
+        try ProgramTopology(artifact).identity
     }
 
     public init(
         _ asset: Artifact, preferences: Set<Preference>, optional: Set<Preference> = [],
         store: ProgramStore? = nil
     ) async throws {
+        try await self.init(
+            asset, topology: ProgramTopology(asset), preferences: preferences, optional: optional,
+            store: store, certified: [:])
+    }
+
+    // Only the calibrator receives nil. The ordinary entry point loads only
+    // qualified paths, and permits each on its own request classes.
+    init(
+        _ asset: Artifact, topology: ProgramTopology,
+        preferences: Set<Preference>, optional: Set<Preference>, store: ProgramStore?,
+        certified: [RequestClass: Set<String>]?
+    ) async throws {
         try asset.verify()
         try require(!preferences.isEmpty, "no model preferences")
         summary = asset.summary
         try summary.checkStateless()
-        identity = try Self.identity(for: asset)
+        identity = topology.identity
+        self.certified = certified
+        composedEntry = topology.entry
         var programs = [String: Program]()
         var failures = [String: String]()
         var details = [String: ProgramLoading]()
@@ -102,10 +116,23 @@ public struct CoreWorkload: Workload {
             }
         }
         try require(!programs.isEmpty, "no usable program")
+        var paths = [String: GraphPipeline]()
+        if let entry = topology.entry {
+            let ids = certified.map { Set($0.values.joined()) }
+            for path in topology.paths where ids?.contains(path.id) ?? true {
+                do {
+                    paths[path.id] = try GraphPipeline(
+                        entry: entry, route: path, programs: programs, loading: details)
+                } catch {
+                    failures[path.id] = String(describing: error)
+                }
+            }
+        }
+        self.paths = paths
         loadFailures = failures
         loading = details
         handles = programs
-        resident = Set(handles.keys)
+        resident = Set(programs.keys).union(paths.keys)
     }
 
     public func classify(_ input: FunctionInput) throws -> RequestClass {
@@ -114,15 +141,34 @@ public struct CoreWorkload: Workload {
         else {
             throw AdaptiveError("unknown entry, stateful entry or incorrect tensor names")
         }
-        return try input.request(ordered: entry.inputs)
+        // The discovered path has a canonical, name-sorted boundary. Preserve
+        // existing calibration keys on unannotated programs.
+        let ports = input.entry == composedEntry ? entry.inputs.sorted() : entry.inputs
+        return try input.request(ordered: ports)
+    }
+
+    private func accepts(_ path: GraphPipeline, id: String, request: RequestClass) -> Bool {
+        guard let composedEntry, request.phase == "function/" + composedEntry,
+            certified == nil || certified?[request]?.contains(id) == true
+        else { return false }
+        return path.accepts(request.shape)
     }
 
     public func available(for request: RequestClass) async -> Set<String> {
         let entry = String(request.phase.dropFirst("function/".count))
-        return resident.filter { handles[$0]?.descriptors[entry] != nil }
+        return resident.filter { id in
+            if let path = paths[id] { return accepts(path, id: id, request: request) }
+            return handles[id]?.descriptors[entry] != nil
+        }
     }
 
     public func execute(_ input: FunctionInput, route: String) async throws -> [String: NDArray] {
+        if let path = paths[route] {
+            guard try accepts(path, id: route, request: classify(input)) else {
+                throw AdmissionFailure.unavailable
+            }
+            return try await path.run(input)
+        }
         guard let handle = handles[route] else { throw AdmissionFailure.unavailable }
         return try await handle.run(input.entry, inputs: input.tensors)
     }
@@ -174,24 +220,39 @@ extension Adaptive {
         let files = FileManager.default
         if root.pathExtension == "aimodel" {
             let artifact = try Artifact.open(root, expectedDigest: options.digest)
-            let identity = try CoreWorkload.identity(for: artifact)
+            let topology = try ProgramTopology(artifact)
             let mode = options.preference.map { ExecutionMode.fixed($0.rawValue) } ?? options.mode
             let store = try options.programStore ?? ProgramStore()
             let setup = try await options.enroll(
-                root, identity: identity, baseline: Preference.system.rawValue, mode: mode
+                root, identity: topology.identity, baseline: Preference.system.rawValue, mode: mode
             ) {
                 try await tune(
                     artifact, samples: $0, store: store, power: options.calibrationPower ?? options.sharedPower)
             }
-            let units: Set<Preference>
-            if case .fixed(let id) = mode, let unit = Preference(rawValue: id) {
-                units = [unit]
+            var certified = setup.plan?.matched.mapValues { Set($0.keys) } ?? [:]
+            var units: Set<Preference>
+            if case .fixed(let id) = mode {
+                if let unit = Preference(rawValue: id) {
+                    units = [unit]
+                    certified = [:]
+                } else {
+                    try require(setup.plan?.qualified.contains(id) == true, "unqualified composed route")
+                    certified = certified.mapValues { $0.intersection([id]) }
+                    units = [.system]
+                }
             } else {
                 units = Set(setup.plan?.qualified.compactMap(Preference.init(rawValue:)) ?? [.system])
             }
+            let ids = Set(certified.values.joined())
+            for path in topology.paths where ids.contains(path.id) {
+                for stage in path.stages {
+                    if case .coreAI(let unit) = stage.backend { units.insert(unit) }
+                }
+            }
             let optional = units.contains(.system) ? units.subtracting([.system]) : []
             let model = try await CoreWorkload(
-                artifact, preferences: units, optional: optional, store: store)
+                artifact, topology: topology, preferences: units, optional: optional,
+                store: store, certified: certified)
             return try .graph(
                 setup.start(model, goal: goal, mode: mode, options: options, sample: LearningSample.graph))
         }

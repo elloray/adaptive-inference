@@ -115,6 +115,7 @@ private struct Inspection: Encodable {
     let kind, digest: String
     let programs: [ProgramSummary]
     let parameterBytes: Int?
+    var candidates: [Route]? = nil
 }
 
 @main
@@ -158,7 +159,8 @@ struct CLI {
                 let model = try Artifact.open(root, expectedDigest: digest)
                 try write(
                     Inspection(
-                        kind: "program", digest: model.digest, programs: [model.summary], parameterBytes: nil))
+                        kind: "program", digest: model.digest, programs: [model.summary], parameterBytes: nil,
+                        candidates: try CoreWorkload.identity(for: model).routes))
             } else if FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
                 let model = try GraphFamily(at: root, trustedDigest: digest)
                 try write(
