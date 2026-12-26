@@ -57,7 +57,7 @@ struct Detail: Codable {
     let request: RequestClass?
     let resources: Resources?
     let schedulerMS: Double?
-    let feedbackMS, requestMS: Double?
+    let feedbackMS, requestMS, executionMS: Double?
     let elapsedMS: Double
     let featureMS, encoderMS, prefillMS, decodeMS: Double
     let ids: String
@@ -97,6 +97,7 @@ struct Pending {
             clip: id, route: route, decision: receipt?.decision,
             request: receipt?.request, resources: receipt?.resources,
             schedulerMS: receipt?.schedulerMS, feedbackMS: receipt?.feedbackMS, requestMS: receipt?.elapsedMS,
+            executionMS: receipt?.executionMS,
             elapsedMS: ms,
             featureMS: result.featureMS, encoderMS: result.encoderMS,
             prefillMS: result.prefillMS, decodeMS: result.decodeMS,

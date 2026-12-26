@@ -35,7 +35,7 @@ extension Experiment {
                     throw AdaptiveError("controller decision changed")
                 }
                 let duration = control.observe(
-                    predicted, for: request, ms: ms,
+                    predicted, for: request, ms: row.executionMS ?? ms,
                     work: VariableWork(units: row.tokens, elapsedMS: row.decodeMS))
                 guard duration == row.feedbackMS else { throw AdaptiveError("feedback changed") }
             }

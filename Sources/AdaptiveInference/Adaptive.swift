@@ -55,6 +55,9 @@ public struct Receipt: Codable, Sendable {
     public let request: RequestClass
     public let elapsedMS: Double
     public let schedulerMS: Double
+    /// Service time on the same boundary as Calibrator.fit, excluding
+    /// classification, admission, sensor reads and route selection.
+    public let executionMS: Double?
     public let resources: Resources
     public let declined: [String: String]
     public let energyMJ: Double?
@@ -165,6 +168,7 @@ public actor Engine<Model: Workload> {
         try Task.checkCancellation()
         let ready = ContinuousClock.now
         let before = meter?()
+        let submitted = ContinuousClock.now
         let result: Model.Output
         do {
             result = try await model.execute(input, route: decision.route)
@@ -174,7 +178,9 @@ public actor Engine<Model: Workload> {
             if error is ProgramFailure { scheduler.exclude(decision.route) }
             throw error
         }
-        let elapsed = milliseconds(.now - start)
+        let completed = ContinuousClock.now
+        let elapsed = milliseconds(completed - start)
+        let executionMS = milliseconds(completed - submitted)
         let energy: Double?
         if let before, let after = meter?(), before.isFinite, before >= 0, after.isFinite, after > before {
             energy = after - before
@@ -182,7 +188,7 @@ public actor Engine<Model: Workload> {
             energy = nil
         }
         let feedback = scheduler.observe(
-            decision, for: request, ms: elapsed, mj: energy,
+            decision, for: request, ms: executionMS, mj: energy,
             work: model.variableWork(result))
         if let completedReference, decision.route == model.baseline,
             decision.estimatedMS == nil, !Task.isCancelled
@@ -193,7 +199,8 @@ public actor Engine<Model: Workload> {
             output: result,
             receipt: Receipt(
                 decision: decision, planSource: planSource, request: request,
-                elapsedMS: elapsed, schedulerMS: milliseconds(ready - start), resources: live,
+                elapsedMS: elapsed, schedulerMS: milliseconds(ready - start), executionMS: executionMS,
+                resources: live,
                 declined: declined, energyMJ: energy, feedbackMS: feedback))
     }
 }

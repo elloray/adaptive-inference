@@ -30,3 +30,29 @@ private struct EchoChoice: Workload {
     let locked = try await forced.run(3, goal: .energy)
     #expect(locked.output == "b" && !locked.receipt.decision.calibrated)
 }
+
+private struct SlowAdmission: Workload {
+    let identity: PlanIdentity
+    let baseline = "a"
+    let resident: Set<String> = ["a", "b"]
+    func classify(_ input: Int) -> RequestClass { forward }
+    func admit(_ request: RequestClass, route: String, resources: Resources) async throws {
+        try await Task.sleep(for: .milliseconds(16))
+    }
+    func execute(_ input: Int, route: String) async -> Int { input }
+}
+
+@Test func admissionTimeCannotMakeHealthyExecutionLookSlow() async throws {
+    let plan = try table(records("a", [10, 10, 10]), records("b", [7, 7, 7]))
+    let model = SlowAdmission(identity: plan.identity)
+    let engine = try Adaptive.load(model: model, calibration: plan)
+    for n in 0..<7 {
+        let response = try await engine.run(n)
+        let r = response.receipt
+        #expect(response.output == n)
+        #expect(r.decision.route == "b" && !r.decision.switched)
+        #expect(r.schedulerMS >= 15 && r.elapsedMS >= r.schedulerMS)
+        #expect(r.executionMS != nil && r.executionMS == r.feedbackMS)
+        #expect((r.feedbackMS ?? r.elapsedMS) < r.elapsedMS - 10)
+    }
+}
