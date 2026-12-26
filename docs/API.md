@@ -19,7 +19,7 @@ func recognize(model: URL, audio: URL) async throws -> String {
 
 Retain the returned `ModelHandle` across requests. It has typed operations for `call(FunctionInput)`, `generate(Prompt)` and `transcribe(Waveform)`. Calling the wrong operation throws. `Goal.performance` minimizes mean request time. `.energy` minimizes chip mJ per request. `.balanced` is an advanced objective using paired time × energy per round. An energy decision without usable measurement coverage is explicitly uncalibrated.
 
-Use `LoadOptions` to supply a trusted digest, choose a plan directory or a specific file, set an execution mode, or share a `ProgramStore` across model handles. A direct Core AI preference is `.system`, `.cpu` (CPU only), `.gpu` or `.ane`. The latter two express a preference. Core AI determines actual operation placement. An ordinary load never performs a hidden tuning sweep.
+Use `LoadOptions` to supply a trusted digest, choose a plan directory or a specific file, set an execution mode, or share a `ProgramStore` across model handles. A direct Core AI preference is `.system`, `.cpu` (CPU only), `.gpu` or `.ane`. The latter two express a preference. Core AI determines actual operation placement. A first dynamic load can prepare a model with trusted samples. Use `learning: .disabled` to skip automatic preparation.
 
 | Mode | Dispatch |
 | --- | --- |
@@ -42,14 +42,20 @@ or load a new plan. Reload explicitly to pick up a newly installed plan.
 `Adaptive.load(model: url, goal: .energy)` verifies the model before looking
 for evidence. Dynamic loads use an explicit plan first, then a matching
 installed table. Without a table, the default `.bundled` policy looks for
-a sample file. Fixed routes and frozen plans never start calibration.
+embedded samples or a sample file. Fixed routes and frozen plans never start calibration.
 `learning: .disabled` also disables preparation without disabling cached plans.
 Use it on a deadline-sensitive path or when the examples have not been
 trusted. For the CLI use `--learning disabled`.
 
 ### Package samples
 
-Keep an original `.aimodel` intact. Put `net.aimodel.samples.json` beside
+A new `.aimodel` export can carry a JSON string under the public creator
+metadata key `adaptive.samples`. Include `version` and `batches` as below,
+using graph calls in both splits. Omit `model` because the enclosing model
+digest already covers these bytes. Embedded data takes precedence over
+sidecar files. An invalid bundle never authorizes retaining live inputs.
+
+For an existing asset, put `net.aimodel.samples.json` beside
 `net.aimodel`. For a graph family, speech or text package use
 `adaptive-samples.json` in the package root. The following text package
 example wraps the same batches used by the explicit `calibrate` command.
@@ -164,6 +170,43 @@ Applications with existing Core AI NDArrays should pass `FunctionInput("main", [
 ```
 
 `adaptive-inference inspect` reads public program summaries. `run MODEL CALL.json` returns named outputs. The automatic path accepts stateless functions. Use `Program` or `SequenceSession` for mutations.
+
+### Discovering paths in one program
+
+The application can use the same call above with a multi-function asset.
+A trusted exporter can mark pure, equivalent parts in the asset's public
+creator metadata. Set `adaptive.composition` to a JSON string.
+
+```json
+{"version":1,"entry":"extract","parts":["finalise","encode","activation"]}
+```
+
+Here `extract(x) → score` is the reference. The model exposes
+`encode(x) → features`, `activation(features) → mixed` and
+`finalise(mixed) → score`. The author promises that a complete path in
+this shared tensor namespace implements the reference. The parts are
+unordered. No stage order, transfer table, devices or costs are supplied.
+Public Core AI summaries expose function interfaces and operation counts.
+They do not expose enough data dependencies to reconstruct an opaque graph.
+
+Adaptive connects identical sets of tensor names. It checks dtypes and
+shapes using the actual loaded function descriptors. All ports in a
+boundary must be consumed at the next stage. A path cannot mutate state,
+reuse a previous output name or split a branch across stages. For at most
+16 declared parts it admits up to 256 search states, four paths of two to
+eight calls and 16 derived placements. The planner tries uniform and
+mixed preferences on available devices alongside the original function.
+The ordinary device candidates remain available without this declaration.
+An invalid composition declaration fails import.
+
+Use `inspect` to list candidates. Names and compatible shapes alone cannot
+qualify a path. Calibration compares outputs against the original function
+on separate development and qualification inputs, then times complete
+chains, including their boundaries. Only matching entry and shape classes
+can use a measured path. A fixed composed route requires the corresponding
+explicit `--plan`. An explicit `--unit` runs the original function. Unseen
+entries and shapes continue on the reference. To use several assets or
+explicitly rebind names, use a graph family.
 
 ### A family of equivalent graphs
 

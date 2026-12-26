@@ -46,6 +46,10 @@ A failed partially written session requires a fresh prefill.
 
 ## Keep the existing model bytes
 
+- Existing standalone Core AI programs need no changes. For a new export
+  you can embed independent examples and name composable pure functions
+  in [creator metadata](API.md#discovering-paths-in-one-program). All
+  scheduling and plan storage stay outside the model.
 - Use the existing ASR export directory and its trusted inventory digest.
   Keep any PCM inputs, decoded text and preferences under the caller's
   ownership. Every transcription creates its own decoder state. Never copy

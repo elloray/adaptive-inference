@@ -57,6 +57,21 @@ python experiments/check_learning.py "$RUN/learning" --verify
 ADAPTIVE_TEST_LEARNING=1 swift test -c release --skip-build --no-parallel --filter automaticEnrollment
 ```
 
+To test a **single asset with no sidecars**, create two synthetic exports
+and launch the same native CLI for both. The public metadata contains
+independent sample splits and an unordered list of pure functions. The
+test requires macmon, checks a third input against NumPy, attempts a
+deliberately incorrect function, reloads both goals in fresh processes and
+checks the refusal of an unqualified mixed route. Use an empty model
+directory and a new output directory. The offline check needs neither the
+models nor the power meter.
+
+```sh
+python experiments/check_topology.py "$RUN/topology" --binary "$BIN/adaptive-inference" \
+    --fixtures "$RUN/composable"
+python experiments/check_topology.py "$RUN/topology" --verify
+```
+
 Check the [dispatch comparison](DISPATCH.md) separately from long speech
 requests. To exercise online power feedback without downloading a model, use
 the same release test build. The test drives a generated editable projection

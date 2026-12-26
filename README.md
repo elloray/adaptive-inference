@@ -25,7 +25,7 @@ The next ordinary request still uses the original objective.
 
 | Input | Public operation | Scheduling boundary |
 | --- | --- | --- |
-| Stateless `.aimodel` | `call(FunctionInput)` | Named function, shape, available Core AI preferences |
+| Stateless `.aimodel` | `call(FunctionInput)` | Function and shape, optional discovery of equivalent chains, Core AI preferences |
 | Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
 | Recurrent programs | `SequenceWorkload`, `SequenceSession` | Choose by shape and step count, pin native state, explicit tensor links or recomputation for the session |
 | Editable `TensorGraph` | `Engine.run(Matrix)` | CPU operations, MPS projections, verified Core AI regions and whole functions |
@@ -34,6 +34,9 @@ The next ordinary request still uses the original objective.
 | Custom model | `Workload` and `Engine.run` | Application-defined operations with a common qualification and scheduling protocol |
 
 The library inspects exposed function signatures and declared data dependencies.
+A [single asset](docs/API.md#discovering-paths-in-one-program) can include
+samples and an unordered set of equivalent parts. Adaptive derives chains
+and tests placements using their named interfaces.
 It cannot recover private operators from an opaque compiled program. A new
 weights-only architecture needs an importer. A Core AI device preference can
 allow fallback. A decision receipt describes the requested placement.
