@@ -40,7 +40,11 @@ def pressure():
     value = ctypes.c_int()
     length = ctypes.c_size_t(ctypes.sizeof(value))
     status = ctypes.CDLL(None).sysctlbyname(
-        b"kern.memorystatus_vm_pressure_level", ctypes.byref(value), ctypes.byref(length), None, 0
+        b"kern.memorystatus_vm_pressure_level",
+        ctypes.byref(value),
+        ctypes.byref(length),
+        None,
+        0,
     )
     return value.value if not status else -1
 
@@ -72,11 +76,30 @@ def environment():
 
 def stop(proc):
     if proc.poll() is None:
+        # swift test starts a separate testing helper. Finish any children
+        # of this invocation before releasing the hardware lock on an abort.
+        try:
+            children = psutil.Process(proc.pid).children(recursive=True)
+        except psutil.NoSuchProcess:
+            children = []
+        for child in children:
+            try:
+                child.terminate()
+            except psutil.NoSuchProcess:
+                pass
         proc.terminate()
         try:
             proc.wait(timeout=4)
         except subprocess.TimeoutExpired:
             proc.kill()
+        if children:
+            _, left = psutil.wait_procs(children, timeout=4)
+            for child in left:
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            psutil.wait_procs(left, timeout=4)
     proc.wait()
 
 
@@ -104,10 +127,51 @@ def meter(directory, name):
             stop(proc)
 
 
+def system_reserve(directory, max_swap=1200):
+    """Retain the default floor unless the entire workspace is on separate storage."""
+    if os.getenv("ADAPTIVE_BENCH_EXTERNAL_CACHE") != "1":
+        return 15
+    keys = (
+        "HOME",
+        "CFFIXED_USER_HOME",
+        "TMPDIR",
+        "XDG_CACHE_HOME",
+        "COREAI_JIT_CACHE_DIR",
+    )
+    if any(not os.getenv(k) for k in keys):
+        return 15
+    try:
+        boot = {Path(p).stat().st_dev for p in ("/", "/private/var", "/Users")}
+        folders = [Path(directory), Path.cwd(), *(Path(os.environ[k]) for k in keys)]
+        for p in folders:
+            if (
+                not p.is_absolute()
+                or (p if p.exists() else p.parent).stat().st_dev in boot
+            ):
+                return 15
+    except OSError:
+        return 15
+    # Retain 8 GiB for the OS plus a whole trial's rounded-up swap budget.
+    return 8 + math.ceil(max_swap / 1024)
+
+
+class ResourceLimit(RuntimeError):
+    """The host stopped its own worker, distinct from a failing program."""
+
+
 def run_guarded(
-    directory, name, command, seconds=5400, *, max_swap=4200, max_rss=7550, env=None, capture=False
+    directory,
+    name,
+    command,
+    seconds=5400,
+    *,
+    max_swap=4200,
+    max_rss=7550,
+    env=None,
+    capture=False,
 ):
     """Run while holding exclusive(). Bound the child only, keep a reason for every stop."""
+    reserve = system_reserve(directory, max_swap)
     path = directory / (name + "-guard.json")
     if path.exists():
         raise FileExistsError(path)
@@ -119,7 +183,9 @@ def run_guarded(
     # workers emit diagnostics to disk and never print decoded transcripts.
     output = None
     with (directory / (name + ".log")).open("xb") as log:
-        proc = subprocess.Popen(command, stdout=subprocess.PIPE if capture else log, stderr=log, env=env)
+        proc = subprocess.Popen(
+            command, stdout=subprocess.PIPE if capture else log, stderr=log, env=env
+        )
         try:
             local = psutil.Process(proc.pid)
             while proc.poll() is None:
@@ -144,9 +210,9 @@ def run_guarded(
                     reason = "child resident limit"
                 elif swap - used > (max_swap << 20) or swap > (8200 << 20):
                     reason = "swap limit"
-                elif shutil.disk_usage("/").free < (15 << 30) or shutil.disk_usage(directory).free < (
-                    2 << 30
-                ):
+                elif shutil.disk_usage("/").free < (reserve << 30) or shutil.disk_usage(
+                    directory
+                ).free < (2 << 30):
                     reason = "free space limit"
                 elif dt > seconds:
                     reason = "timeout"
@@ -167,11 +233,20 @@ def run_guarded(
                 path,
                 {
                     "rc": proc.returncode,
+                    "minimumSystemGiB": reserve,
                     "samples": samples,
                     "reason": reason,
                     "fields": ["seconds", "rss", "swapGrowth", "available", "pressure"],
                 },
             )
+    if reason in {
+        "OS pressure critical or unavailable",
+        "sustained OS pressure",
+        "low memory estimate",
+        "swap limit",
+        "free space limit",
+    }:
+        raise ResourceLimit(reason)
     if proc.returncode or reason:
         raise RuntimeError(f"{name} exited {proc.returncode}, {reason or 'see log'}")
     return output

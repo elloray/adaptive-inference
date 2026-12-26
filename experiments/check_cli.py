@@ -74,22 +74,28 @@ def test(args):
                 and max(abs(a - b) for a, b in zip(target, y["values"])) < 1e-5
             )
 
+        home = (out / "graph-plans").resolve()
+        if args.install:
+            home.mkdir()
+            env.update(ADAPTIVE_PLAN_DIRECTORY=str(home))
+            check("cold", "--goal", "performance")
+            cold = logs["cold"]["decision"]
+            assert cold["route"] == "system" and not cold["calibrated"]
+            assert not list(home.glob("*.json"))
         check("system", "--unit", "system")
         run("specialize", path, "--unit", "gpu")
         run("prime", path, "--unit", "gpu")
+        command = ["calibrate", path, fixtures / "calls.json"]
+        if not args.install:
+            command.extend(["--save", plan])
         if args.power:
             with meter(out, "calibration"):
-                run(
-                    "calibrate",
-                    path,
-                    fixtures / "calls.json",
-                    "--save",
-                    plan,
-                    "--power-file",
-                    out / "calibration.jsonl",
-                )
+                run(*command, "--power-file", out / "calibration.jsonl")
         else:
-            run("calibrate", path, fixtures / "calls.json", "--save", plan)
+            run(*command)
+        if args.install:
+            [installed] = home.glob("*.json")
+            plan.write_bytes(installed.read_bytes())
         observations = load(plan)["table"]
         assert all(r["correct"] for r in observations["observations"])
         assert len(observations["observations"]) >= 3
@@ -101,6 +107,22 @@ def test(args):
         check("energy", "--goal", "energy", "--plan", plan)
         assert logs["performance"]["decision"]["calibrated"]
         assert logs["energy"]["decision"]["calibrated"] == args.power
+        if args.install:
+            for goal in ("performance", "energy"):
+                name = "installed-" + goal
+                check(name, "--goal", goal)
+                assert logs[name]["decision"] == logs[goal]["decision"]
+            assert installed.read_bytes() == plan.read_bytes()
+            # Damage a throwaway copy. An explicit path must surface the error.
+            broken = out / "broken-plans"
+            broken.mkdir()
+            damaged = broken / installed.name
+            damaged.write_bytes(b"{}")
+            env.update(ADAPTIVE_PLAN_DIRECTORY=str(broken.resolve()))
+            check("fallback", "--goal", "performance")
+            assert logs["fallback"]["decision"] == cold
+            run("run", path, request, "--plan", damaged, success=False)
+            env.update(ADAPTIVE_PLAN_DIRECTORY=str(home))
         family = fixtures / "family"
         info = json.loads(run("inspect", family))
         assert info["kind"] == "family" and len(info["programs"]) == 3
@@ -214,6 +236,19 @@ def test(args):
             home = (out / "isolated-plans").resolve()
             home.mkdir()
             env.update(ADAPTIVE_PLAN_DIRECTORY=str(home))
+            cold = call(
+                "cold-speech",
+                "transcribe",
+                args.speech,
+                args.wav,
+                "--goal",
+                "energy",
+                "--token-fingerprint",
+            )
+            decision = logs["cold-speech"]["receipt"]["decision"]
+            assert not decision["calibrated"] and not list(home.glob("*.json"))
+            assert decision["route"] == plan["baseline"] and cold == expected
+            parity("cold-speech")
             store(out / "observations.json", plan)
             run("plan", out / "observations.json")
             matches = list(home.glob("*.json"))

@@ -69,7 +69,9 @@ output. A receipt still contains timing, shape, route and machine class.
    OS build, power conditions and route definitions.
 2. On each call, classify the input without reading future results. Match
    phase, dimensions and requested generation length. Use only a complete,
-   qualified set of paired measurements. A close result keeps the baseline.
+   qualified set of paired measurements. Keep the baseline on close results
+   unless both latency and energy improve in every round and their paired
+   product clears the noise margin.
 3. Choose `.performance` for mean latency or `.energy` for chip energy per
    request. `.balanced` minimizes per-round latency × energy. Missing energy
    is explicit in the decision. Unseen inputs use a reference route.
@@ -82,6 +84,11 @@ output. A receipt still contains timing, shape, route and machine class.
 The first run uses a conservative baseline. An application can supply its own
 calibration, or run the native, one-time preparation command on representative
 inputs. No inference call secretly benchmarks every backend.
+
+For compatible causal models, [prefix scheduling](docs/API.md#pipelining-causal-producers)
+can overlap an independent producer with a ready prefix while keeping one
+state owner. See the [five-arm experiment and tuned fixed control](experiments/speech/ROUTING.md)
+for how to separate a better graph schedule from a better routing decision.
 
 ```sh
 "$BIN" calibrate "$MODEL" samples.json --save plan.json

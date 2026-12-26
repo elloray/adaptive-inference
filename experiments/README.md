@@ -6,6 +6,12 @@ model and engine for controlled experiments. Python in this folder constructs
 test assets, computes independent references, controls isolated processes and
 renders reports. Neither product imports these modules.
 
+For the current speech importer use the [routing comparison](speech/ROUTING.md).
+It compares five arms and a calibrated fixed control. Use revision
+`c2ad3e1` to reproduce the older speech-v1 and speech-v2 experiments,
+including the strict, transfer and duplicate-control plans below.
+A current default speech engine requires a freshly qualified speech-v3 plan.
+
 The last complete implementation of the earlier research code is available
 in the parent history at `79b5c0cbfae1c9cdee49273a76ff4e9be92837b4`. Use
 `git archive 79b5c0c` to recover the historical reports, scripts and compiler
@@ -407,6 +413,145 @@ control discrepancy, at least eight energy wins and at most 3% median
 latency increase. Report all windows separately from the original three
 rounds. This comparison reuses the same speakers.
 
+## Current speech routing study
+
+Read the [decision rule and controls](speech/ROUTING.md) before timing. Use the same
+release `SpeechLab` for the whole measurement. Keep the Swift test executable
+in the scratch directory. The experiment host uses Python 3.12 and psutil
+for orchestration, macmon for power, and the same Swift runtime as the app.
+Playwright is only needed to test the resulting page. Keep recordings, the model,
+tokenizer, references and app caches in a separate private folder.
+
+For ordinary use, run `adaptive-inference calibrate` with your own examples
+as described in [the API guide](../docs/API.md). The following longer protocol
+serves an independent comparison. It isolates each calibration window in a
+fresh process, retains interrupted windows and imports audited costs through
+`adaptive-inference plan`. Neither benchmark nor automatic tuning runs
+during an ordinary inference call.
+
+For this study set `ASR`, `PIN`, `AUDIO`, `MANIFEST` to the existing speech
+package, its trusted digest, the 83-file recording folder and its verified
+JSON index. Set `SLR12` to the directory containing the three original
+archives, and `HISTORY1`, `HISTORY2`, `HISTORY3` to the previously evaluated
+recording manifests. These assets are not included. Do not silently substitute
+new recordings for missing originals. To use different data, declare new
+splits, independently verify speaker separation and recalibrate.
+
+```bash
+set -euo pipefail
+export WORK="$PWD/build/routing"
+PRIVATE="$WORK/private"
+DATA="$WORK/results"
+LAB=experiments/speech
+SCRATCH="$WORK/swift"
+mkdir -p "$PRIVATE" "$DATA"
+swift build -c release --build-tests -Xswiftc -enable-testing --scratch-path "$SCRATCH"
+BIN="$(swift build -c release --scratch-path "$SCRATCH" --show-bin-path)"
+python "$LAB/test_routing.py"
+
+# Recreate the historical calibration and reserved subsets, with no inference.
+PYTHONPATH="$LAB" python - "$AUDIO" "$MANIFEST" "$PRIVATE/split" <<'PY'
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from deploy import selection
+from host import load,store
+from long_inputs import build
+from protocol import partition
+
+audio, manifest, directory = map(Path, sys.argv[1:])
+primary, extended = directory/"natural", directory/"long"
+primary.mkdir(parents=True,exist_ok=False)
+extended.mkdir()
+store(primary/"split.json",partition(load(manifest)))
+build(SimpleNamespace(output=extended,private=directory/"joined",parent=primary,manifest=manifest,audio=audio))
+record=selection(primary,extended)
+store(directory/"selection.json",record)
+print("Calibration sets",[(row['length'], len(row['examples']),len(row['qualification'])) for row in record['sets']])
+PY
+
+python "$LAB/routing_inputs.py" --public "$SLR12" --training "$MANIFEST" \
+  --history "$HISTORY1" "$HISTORY2" "$HISTORY3" --private "$PRIVATE" --output "$DATA/panels"
+MODEL=(--model "$ASR" --pin "$PIN" --binary "$BIN/SpeechLab")
+FIT=(--selection "$PRIVATE/split/selection.json" --audio "$AUDIO" --manifest "$MANIFEST"
+     --joined "$PRIVATE/split/joined" --joined-manifest "$PRIVATE/split/long/joined.json")
+python "$LAB/routing_native.py" "${MODEL[@]}" "${FIT[@]}" --build "$SCRATCH" \
+  --private "$PRIVATE/gates" --output "$DATA/gates"
+python "$LAB/routing_calibration.py" "${MODEL[@]}" "${FIT[@]}" --cli "$BIN/adaptive-inference" \
+  --private "$PRIVATE/training" --output "$DATA/training" --gates "$DATA/gates"
+
+# Choose FIRST_WAV from a class represented by the plan.
+python experiments/check_cli.py "$BIN/adaptive-inference" "$DATA/recognize" \
+  --speech "$ASR" --pin "$PIN" --wav "$FIRST_WAV" --plan "$DATA/training/plan.json" --install
+for cohort in primary replication; do
+  INPUT=(--audio "$PRIVATE/$cohort" --panel "$DATA/panels/$cohort.json")
+  python "$LAB/routing_native.py" "${MODEL[@]}" "${INPUT[@]}" --build "$SCRATCH" \
+    --private "$PRIVATE/test-$cohort" --output "$DATA/test-$cohort"
+  python "$LAB/routing_study.py" "${MODEL[@]}" "${INPUT[@]}" --training "$DATA/training" \
+    --private "$PRIVATE" --output "$DATA/$cohort"
+done
+# Check calibration repeatability separately, without changing either test run.
+python "$LAB/routing_calibration.py" "${MODEL[@]}" "${FIT[@]}" --cli "$BIN/adaptive-inference" \
+  --private "$PRIVATE/repeat" --output "$DATA/repeat" --gates "$DATA/gates"
+python "$LAB/routing_sensitivity.py" --first "$DATA/training" --repeat "$DATA/repeat" \
+  --binary "$BIN/SpeechLab" --output "$DATA/sensitivity"
+python "$LAB/routing_report.py" --training "$DATA/training" --gates "$DATA/gates" \
+  --results "$DATA/primary" "$DATA/replication" --vectors "$DATA/test-primary" "$DATA/test-replication" \
+  --sensitivity "$DATA/repeat" "$DATA/sensitivity" --replay "$BIN/SpeechLab" --output "$DATA/report"
+python "$LAB/routing_browser.py" "$DATA/report"
+```
+
+All measurement drivers acquire the shared hardware lock themselves. A quiet
+host, ample available memory and free disk space are required. The driver
+waits before starting a window. An opt-in `ADAPTIVE_BENCH_EXTERNAL_CACHE=1`
+allows an external workspace only when the project, output, home, temporary
+directory and runtime caches are all off the startup device. In that case
+the startup-disk reserve is 8 GiB plus the trial swap budget rounded up to
+whole GiB (10 GiB for these timing trials). The default remains 15 GiB.
+Allow 2 GiB on the results volume. Admission requires an extra 512 MiB on
+both volumes. Logs record resource measurements for each attempt.
+The host waits for six two-second samples with normal memory pressure,
+at most 25% aggregate CPU use and 5000 MiB of available memory before
+starting. A dedicated host may set `ADAPTIVE_BENCH_START_MIB` after
+qualifying its heaviest requests separately. The minimum accepted value is
+4608 MiB. This option only affects admission. The worker always monitors
+available memory, pressure and swap independently. During the run, external
+compute jobs, abnormal pressure, median CPU above 35% or three consecutive
+CPU samples above 50% invalidate the window. Interrupted attempts stay on
+disk. Reproduce the original host thresholds using the accompanying study
+archive if comparing historical runs.
+
+After an interruption rerun the same command
+against the original folder. It checks completed windows against their raw
+evidence. Increase `--attempts` if interruptions consumed the initial budget.
+Use `--until 1` for a single paired round during setup. Incomplete studies
+cannot pass the final audit. A numerical disagreement requires investigation,
+not a retry to improve the result.
+
+The report command rebuilds the plan and verifies request order, power
+alignment, vector screens, all warm and measured output digests and the exact
+decision logs. Omit `--replay` for a portable read-only audit without a Swift
+binary. The original decision logs still have to match the measured counts.
+Open `index.html` without a network connection. The same directory contains
+`study.json`, `windows.csv` and `requests.csv`. When a window has to be retried, a separate `excluded.csv` records the
+reason and any recoverable counter data. These rows never enter the timing
+statistics. The requests file excludes token IDs, fingerprints and transcripts. Raw power logs and machine snapshots
+stay with their individual run folders.
+
+The report also estimates the gap between a single route and the cheapest
+eligible route for each input class, holding costs at the first calibration
+medians. Only the mix of input lengths comes from the evaluation panel.
+This diagnostic does not use evaluation results to select a route.
+
+The repeatability check compares the native initial decisions and costs for
+each shape and goal, using only calibration observations. The first plan
+remains frozen for both cohorts. Use `--logs "$DATA/sensitivity"` instead
+of `--binary` to recheck the archived decisions without the measured Swift
+executable. The sensitivity CSV shows cost differences on the second fit
+only and cannot establish how either policy generalizes. The report verifies
+that this repeat started after both evaluations. Omit the repeat and the
+`--sensitivity` option for just the held-out comparison.
+
 ## Native integration checks with an existing speech package
 
 Each process loads the actual Swift executable or test host. Choose two
@@ -421,13 +566,18 @@ python experiments/tokenizer_cases.py "$ADAPTIVE_BPE_TOKENIZER" "$ADAPTIVE_BPE_C
 export ADAPTIVE_SPEECH_MODEL="$ASR" ADAPTIVE_SPEECH_PIN="$PIN"
 export ADAPTIVE_SPEECH_FIRST="$FIRST_WAV" ADAPTIVE_SPEECH_SECOND="$SECOND_WAV"
 swift test -c release --skip-build --no-parallel
+python experiments/check_cli.py "$BIN/adaptive-inference" "$RUN/discovery" \
+  --fixtures "$ADAPTIVE_FIXTURES" --text "$ADAPTIVE_DENSE_MODEL" --install --power --family
 python experiments/check_cli.py "$BIN/adaptive-inference" "$RUN/recognize" \
   --speech "$ASR" --pin "$PIN" --wav "$FIRST_WAV" \
-  --plan "$RUN/strict/plan.json" --legacy-plan "$RUN/controlled/plan.json" --install
+  --plan "$RUN/training/plan.json" --install
 ```
 
 `--install` verifies native plan discovery under isolated application preferences.
-Select a WAV covered by the plan. The native CLI can load a plan explicitly or
+For a standalone graph this checks an empty plan directory, native calibration
+and installation, reuse by both goals in fresh processes, and safe handling
+of a corrupted copy. The speech check also starts without a plan, then
+imports an independently measured table. Select a WAV covered by the plan. The native CLI can load a plan explicitly or
 use the installed entry. The test removes Python variables from the child
 environment, compares the emitted bytes in memory and checks private mode.
 Only timings, route decisions, test diagnostics and resource traces should be
