@@ -103,3 +103,35 @@ private func part(_ name: String, _ inputs: [String], _ outputs: [String], state
         _ = try decode(valid.replacingOccurrences(of: input(7), with: input(4)))
     }
 }
+
+@Test func discoverBranchesAndReleaseAfterFinalReader() throws {
+    let parts = [
+        part("projection", ["x", "bias"], ["v"]),
+        part("combine", ["v", "x", "g"], ["y"]),
+        part("gate", ["x"], ["g"]),
+        part("whole", ["x", "bias"], ["y"]),
+        part("cycle", ["loop", "x"], ["loop", "g"]),
+    ]
+    let model = Composition(version: 1, entry: "whole", parts: ["projection", "combine", "gate", "cycle"])
+    let orders = try ProgramTopology.discover(model, in: parts)
+    #expect(orders == [["gate", "projection", "combine"]])
+    let retained = try ProgramTopology.retained(
+        inputs: ["x", "bias"], outputs: ["y"],
+        steps: [(["x"], ["g"]), (["x", "bias"], ["v"]), (["g", "v", "x"], ["y"])])
+    #expect(retained == [["bias", "x"], ["g", "x"], []])
+    let fanout = try ProgramTopology.retained(
+        inputs: ["x"], outputs: ["result", "extra"],
+        steps: [(["x"], ["a", "extra"]), (["a"], ["b"]), (["a", "b"], ["result"])])
+    #expect(fanout == [[], ["a", "extra"], ["extra"]])
+    for invalid in [
+        [(["x"], ["a"]), (["a"], ["x"]), (["x"], ["y"])],
+        [(["x"], ["a"]), (["x"], ["a"]), (["a"], ["y"])],
+        [(["z"], ["a"]), (["a"], ["y"])],
+        [(["x"], ["a", "unused"]), (["a"], ["y"])],
+        [(["x"], ["a"]), (["a", "b"], ["y"]), (["x"], ["b"])],
+    ] {
+        #expect(throws: AdaptiveError.self) {
+            _ = try ProgramTopology.retained(inputs: ["x"], outputs: ["y"], steps: invalid)
+        }
+    }
+}

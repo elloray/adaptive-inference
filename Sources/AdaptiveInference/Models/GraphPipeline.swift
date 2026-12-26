@@ -134,14 +134,15 @@ extension GraphFamily {
     }
 }
 
-/// A linear chain of synchronous boundaries between asynchronous Core AI
-/// calls. Only fully materialized NDArray outputs cross them. No writable
+/// Execute the dependency order selected at load time. Only fully materialized
+/// NDArray outputs cross boundaries between Core AI calls. No writable
 /// state, pointer alias contracts or implicit dtype conversions are allowed.
 struct GraphPipeline: Sendable {
     private struct Call: Sendable {
         let program: Program
         let entry: String
         let bindings: [String: String]
+        var retained: [String] = []
     }
     private let calls: [Call]
     let shape: [Int]
@@ -169,27 +170,62 @@ struct GraphPipeline: Sendable {
         guard let reference = programs[Preference.system.rawValue]?.descriptors[entry],
             reference.stateNames.isEmpty
         else { throw AdmissionFailure.unavailable }
+        let inputs = Set(reference.inputNames)
+        let outputs = Set(reference.outputNames)
         var calls = [Call](), details = [ProgramLoading]()
+        var boundaries = [(inputs: [String], outputs: [String])]()
+        var producer = [String: InferenceValue.Descriptor]()
+        var required = [String: [Int]]()
         for stage in route.stages {
             guard case .coreAI(let unit) = stage.backend,
                 let p = programs[unit.rawValue], let info = loading[unit.rawValue],
                 let d = p.descriptors[stage.name], d.stateNames.isEmpty
             else { throw AdmissionFailure.unavailable }
             var bindings = [String: String]()
-            if !calls.isEmpty {
-                for name in d.inputNames { bindings[name] = name }
+            for name in d.inputNames {
+                let consumer = d.inputDescriptor(of: name)
+                if inputs.contains(name) {
+                    try Self.checkPort(consumer, reference.inputDescriptor(of: name))
+                    guard case .ndArray(let port) = consumer else { throw AdmissionFailure.unavailable }
+                    // One public input may be read by differently specialized
+                    // stages. Intersect static constraints across all readers.
+                    var dims = required[name] ?? port.shape
+                    for i in dims.indices where port.shape[i] >= 0 {
+                        try require(dims[i] < 0 || dims[i] == port.shape[i], "incompatible input shapes")
+                        dims[i] = port.shape[i]
+                    }
+                    required[name] = dims
+                } else {
+                    try Self.checkPort(producer[name], consumer)
+                }
+                bindings[name] = name
             }
+            for name in d.outputNames {
+                let result = d.outputDescriptor(of: name)
+                if outputs.contains(name) {
+                    try Self.checkPort(result, reference.outputDescriptor(of: name))
+                }
+                producer[name] = result
+            }
+            boundaries.append((d.inputNames, d.outputNames))
             calls.append(Call(program: p, entry: stage.name, bindings: bindings))
             details.append(info)
         }
-        try self.init(
-            calls, loading: details, inputs: reference.inputNames.sorted(),
-            outputs: Set(reference.outputNames), reference: reference)
+        let retained = try ProgramTopology.retained(inputs: inputs, outputs: outputs, steps: boundaries)
+        for i in calls.indices { calls[i].retained = retained[i] }
+        var shape = [Int]()
+        for name in inputs.sorted() {
+            guard let dims = required[name] else { throw AdaptiveError("missing graph input") }
+            shape.append(dims.count + 1)
+            shape += dims
+        }
+        self.calls = calls
+        self.shape = shape
+        self.loading = details
     }
 
     private init(
-        _ calls: [Call], loading: [ProgramLoading], inputs: [String], outputs: Set<String>,
-        reference: InferenceFunctionDescriptor? = nil
+        _ calls: [Call], loading: [ProgramLoading], inputs: [String], outputs: Set<String>
     ) throws {
         var shape = [Int]()
         var previous: InferenceFunctionDescriptor?
@@ -206,9 +242,6 @@ struct GraphPipeline: Sendable {
                     guard case .ndArray(let port) = d.inputDescriptor(of: name) else {
                         throw AdaptiveError("expected NDArray input")
                     }
-                    if let reference {
-                        try Self.checkPort(d.inputDescriptor(of: name), reference.inputDescriptor(of: name))
-                    }
                     shape.append(port.shape.count + 1)
                     shape += port.shape
                 }
@@ -217,11 +250,6 @@ struct GraphPipeline: Sendable {
         }
         guard let last = previous, Set(last.outputNames) == outputs else {
             throw AdaptiveError("different output contract")
-        }
-        if let reference {
-            for name in outputs {
-                try Self.checkPort(last.outputDescriptor(of: name), reference.outputDescriptor(of: name))
-            }
         }
         self.calls = calls
         self.shape = shape
@@ -258,7 +286,9 @@ struct GraphPipeline: Sendable {
         for call in calls {
             try Task.checkCancellation()
             let args = call.bindings.isEmpty ? values : try call.bindings.mapValues { try values.tensor($0) }
-            values = try await call.program.run(call.entry, inputs: args)
+            var next = try await call.program.run(call.entry, inputs: args)
+            for name in call.retained { next[name] = try values.tensor(name) }
+            values = next
         }
         return values
     }

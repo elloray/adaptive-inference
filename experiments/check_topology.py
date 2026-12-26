@@ -62,6 +62,37 @@ def make_asset(root, name):
             z = x + x
             return z / (1 + np.exp(-z))
 
+    elif name == "branched":
+        gate_matrix = rng.standard_normal((1, 8, 8), dtype=np.float32) / np.float32(3)
+        value_matrix = rng.standard_normal((1, 8, 8), dtype=np.float32) / np.float32(3)
+        with ai.Module.create() as module:
+
+            @ai.graph
+            def join(x: tensor(8), value: tensor(8), scale: tensor(8)) -> tensor(8, "result"):
+                return ai.add(x, ai.mul(value, scale))
+
+            @ai.graph
+            def project(x: tensor(8), bias: tensor(1)) -> tensor(8, "value"):
+                return ai.broadcasting_add(ai.batch_matmul(x, value_matrix), bias)
+
+            @ai.graph
+            def gate(x: tensor(8)) -> tensor(8, "scale"):
+                return ai.silu(ai.batch_matmul(x, gate_matrix))
+
+            @ai.graph
+            def predict(x: tensor(8), bias: tensor(1)) -> tensor(8, "result"):
+                value = ai.broadcasting_add(ai.batch_matmul(x, value_matrix), bias)
+                scale = ai.silu(ai.batch_matmul(x, gate_matrix))
+                return ai.add(x, ai.mul(value, scale))
+
+        entry, key, width, output = "predict", "x", 8, "result"
+        parts = ["join", "project", "gate"]
+
+        def reference(pair):
+            x, bias = pair
+            z = x @ gate_matrix
+            return x + (x @ value_matrix + bias) * (z / (1 + np.exp(-z)))
+
     else:
         left = rng.standard_normal((1, 12, 24), dtype=np.float32) / np.float32(4)
         right = rng.standard_normal((1, 24, 7), dtype=np.float32) / np.float32(5)
@@ -93,7 +124,16 @@ def make_asset(root, name):
     def call():
         x = rng.standard_normal((1, 16, width), dtype=np.float32)
         values = {"shape": list(x.shape), "dtype": "float32", "values": x.flatten().tolist()}
-        return {"entry": entry, "inputs": {key: values}}, x
+        inputs = {key: values}
+        if name == "branched":
+            bias = rng.standard_normal((1, 16, 1), dtype=np.float32)
+            inputs["bias"] = {
+                "shape": list(bias.shape),
+                "dtype": "float32",
+                "values": bias.flatten().tolist(),
+            }
+            return {"entry": entry, "inputs": inputs}, (x, bias)
+        return {"entry": entry, "inputs": inputs}, x
 
     samples = {"version": 1, "batches": [{"examples": [call()[0]], "qualification": [call()[0]]}]}
     composition = {"version": 1, "entry": entry, "parts": parts}
@@ -115,7 +155,7 @@ def validate(directory):
     identity, rows = plan["identity"], plan["observations"]
     require(identity["model"] == inspection["digest"], "model changed")
     require(identity["routes"] == inspection["candidates"], "route set changed")
-    require(identity["revision"] == "composable-1", "expected composable program")
+    require(identity["revision"] in {"composable-1", "composable-2"}, "expected composable program")
     require(plan["baseline"] == "system", "reference")
     paths = {r["id"]: [s["name"] for s in r["stages"]] for r in identity["routes"] if len(r["stages"]) > 1}
     rejected = {x["route"] for x in plan.get("rejections", [])}
@@ -129,6 +169,13 @@ def validate(directory):
     if directory.name == "nonlinear":
         require(bad and bad <= rejected, "wrong function passed qualification")
         require(all(v in (["prepare", "transform"], ["prepare", "broken"]) for v in paths.values()), "joins")
+    elif directory.name == "branched":
+        require(
+            identity["revision"] == "composable-2"
+            and all(v == ["gate", "project", "join"] for v in paths.values()),
+            "fork and join",
+        )
+        require(all(v["request"]["shape"] == [4, 1, 16, 1, 4, 1, 16, 8] for v in rows), "public input order")
     else:
         require(all(v == ["encode", "activation", "finalise"] for v in paths.values()), "three-way joins")
     calls = load(directory / "calls.json")
@@ -283,7 +330,9 @@ def exercise(args, name):
     call("mixed", "--route", chain, "--plan", plan)
     first = next(v for v in inspect["candidates"] if v["id"] == chain)["stages"][0]["name"]
     other = folder / "other.json"
-    store(other, dict(load(source), entry=first))
+    inputs = next(item["inputs"] for item in inspect["programs"][0]["entries"] if item["name"] == first)
+    given = load(source)["inputs"]
+    store(other, {"entry": first, "inputs": {k: given[k] for k in inputs}})
     call("other", request=other, previous=invoke("run", model, other, "--unit", "system"))
     rejected = [v["id"] for v in inspect["candidates"] if any(t["name"] == "broken" for t in v["stages"])]
     reason = b"unqualified composed route"
@@ -305,13 +354,13 @@ if __name__ == "__main__":
     cli.add_argument("--binary", type=Path)
     cli.add_argument("--fixtures", type=Path)
     cli.add_argument("--verify", action="store_true")
-    cli.add_argument("--group", nargs="+", choices=["nonlinear", "features"])
+    cli.add_argument("--group", nargs="+", choices=["nonlinear", "features", "branched"])
     args = cli.parse_args()
     if not args.verify:
         if not (args.binary and args.fixtures):
             cli.error("set --binary and --fixtures")
         args.fixtures.mkdir(parents=True, exist_ok=True)
-    for name in args.group or ["nonlinear", "features"]:
+    for name in args.group or ["nonlinear", "features", "branched"]:
         if not args.verify:
             with exclusive():
                 exercise(args, name)

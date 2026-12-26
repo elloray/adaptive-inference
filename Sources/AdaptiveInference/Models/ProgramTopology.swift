@@ -42,11 +42,11 @@ struct ProgramTopology: Sendable {
         paths = extra
         routes += extra
         identity = try PlanIdentity(
-            model: asset.digest, revision: entry == nil ? "program-1" : "composable-1",
+            model: asset.digest, revision: entry == nil ? "program-1" : "composable-2",
             routes: routes, hardware: hardware)
     }
 
-    /// Find short, acyclic chains by exact named interfaces. Never infer
+    /// Find small acyclic subgraphs by exact named interfaces. Never infer
     /// mathematical equivalence from similar shapes or coincident function names.
     static func discover(
         _ model: Declaration, in entries: [ProgramSummary.Entry]
@@ -65,28 +65,72 @@ struct ProgramTopology: Sendable {
         }
         let whole = try find(model.entry)
         let nodes = try model.parts.sorted().map(find)
-        let output = Set(whole.outputs)
-        var ready = [(ports: Set(whole.inputs), chain: [String](), used: Set(whole.inputs))]
-        var found = [[String]]()
+        let roots = Set(whole.inputs)
+        let outputs = Set(whole.outputs)
+        try require(roots.isDisjoint(with: outputs), "composition needs distinct external names")
+
+        // Work backwards from a required output. This avoids spending the
+        // search budget on unused stages or permutations of independent arms.
+        typealias Entry = ProgramSummary.Entry
+        typealias Search = (needs: Set<String>, assigned: Set<String>, selected: [Entry])
+        var pending: [Search] = [(outputs, roots, [])]
         var cursor = 0
-        while cursor < ready.count && found.count < 4 {
-            let item = ready[cursor]
+        var solutions = [[String]]()
+        while cursor < pending.count && solutions.count < 4 {
+            let item = pending[cursor]
             cursor += 1
-            guard item.chain.count < 8 else { continue }
-            for node in nodes where Set(node.inputs) == item.ports {
-                let ports = Set(node.outputs)
-                guard ports.isDisjoint(with: item.used) else { continue }
-                let chain = item.chain + [node.name]
-                if ports == output {
-                    if chain.count >= 2 { found.append(chain) }
-                    if found.count == 4 { break }
-                } else if ready.count < 256 {
-                    ready.append((ports, chain, item.used.union(ports)))
+            if let port = item.needs.subtracting(item.assigned).min() {
+                guard item.selected.count < 8 else { continue }
+                for node in nodes where node.outputs.contains(port) {
+                    if pending.count >= 256 { break }
+                    guard item.assigned.isDisjoint(with: node.outputs) else { continue }
+                    pending.append(
+                        (
+                            item.needs.union(node.inputs), item.assigned.union(node.outputs),
+                            item.selected + [node]
+                        ))
                 }
+                continue
             }
+            // Every declared input and produced value has a consumer. A name
+            // may have several readers but cannot have two writers.
+            guard item.selected.count >= 2 && item.needs == item.assigned else { continue }
+            var waiting = item.selected.sorted { $0.name < $1.name }
+            var ready = roots
+            var order = [String]()
+            while let index = waiting.firstIndex(where: { ready.isSuperset(of: $0.inputs) }) {
+                let step = waiting.remove(at: index)
+                order.append(step.name)
+                ready.formUnion(step.outputs)
+            }
+            if waiting.isEmpty { solutions.append(order) }
         }
-        try require(!found.isEmpty, "no complete named path to the declared outputs")
-        return found
+        try require(!solutions.isEmpty, "no complete acyclic composition to the declared outputs")
+        return solutions
+    }
+
+    /// Keep a residual or shared tensor until its last reader. No earlier
+    /// stage can read the value of a later stage, even when the names match.
+    static func retained(
+        inputs: Set<String>, outputs: Set<String>,
+        steps: [(inputs: [String], outputs: [String])]
+    ) throws -> [[String]] {
+        var retained = Array(repeating: [String](), count: steps.count)
+        var needed = outputs
+        var written = Set<String>()
+        for index in steps.indices.reversed() {
+            let step = steps[index]
+            try require(
+                needed.isSuperset(of: step.outputs) && written.isDisjoint(with: step.outputs)
+                    && inputs.isDisjoint(with: step.outputs),
+                "unused result or duplicate tensor producer")
+            written.formUnion(step.outputs)
+            needed.subtract(step.outputs)
+            retained[index] = needed.sorted()
+            needed.formUnion(step.inputs)
+        }
+        try require(needed == inputs, "unresolved graph input")
+        return retained
     }
 
     static func placements(_ chains: [[String]], on preferences: Set<Preference>) throws -> [Route] {
