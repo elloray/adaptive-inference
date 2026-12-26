@@ -1,0 +1,116 @@
+import Foundation
+import CoreAI
+
+/// Supplied only for one-time local qualification. New request shapes without
+/// representative examples continue to use a verified reference route.
+public enum TuningInputs: Sendable {
+    case graph([CalibrationSet<FunctionInput>])
+    case speech([CalibrationSet<Waveform>])
+    case text([CalibrationSet<Prompt>])
+}
+
+public extension HardwareProfile {
+    /// Presence is a filter, not evidence that a specific asset will run on a unit.
+    var preferences: Set<Preference> {
+        var devices: Set<Preference> = [.system, .cpu]
+        if metal != nil { devices.insert(.gpu) }
+        if neuralEngines > 0 { devices.insert(.ane) }
+        return devices
+    }
+}
+
+public extension Adaptive {
+    /// Perform one explicit calibration using independent inputs for qualification.
+    /// No setup sweep is performed in load() or during an ordinary request.
+    /// The caller can inspect the resulting table before installing it.
+    static func calibrate(
+        model directory: URL, samples: TuningInputs,
+        options: LoadOptions = .init(), power: Calibrator.Meter? = nil
+    ) async throws -> Calibration {
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let hardware = HardwareProfile.current()
+        let units = hardware.preferences
+        let optional = units.subtracting([.system])
+        try require(options.plan == nil, "calibration cannot consume a previous plan")
+        if case .fixed = options.mode { throw AdaptiveError("fixed mode does not calibrate") }
+        switch samples {
+        case .graph(let sets):
+            try require(options.preference == nil, "graph calibration compares all available preferences")
+            if root.pathExtension != "aimodel" {
+                let family = try GraphFamily(at: root, trustedDigest: options.digest)
+                let workload = try await FamilyWorkload(
+                    family, selected: Set(family.identity.routes.map(\.id)),
+                    required: family.baseline, store: options.programStore)
+                return try await Calibrator.fit(workload, sets: sets, power: power, excluded: workload.failures)
+                {
+                    try TensorValues.equivalent($0, $1)
+                }
+            }
+            let asset = try Artifact.open(root, expectedDigest: options.digest)
+            let model = try await CoreWorkload(
+                asset, preferences: units, optional: optional, store: options.programStore)
+            return try await Calibrator.fit(model, sets: sets, power: power, excluded: model.loadFailures) {
+                try TensorValues.equivalent($0, $1)
+            }
+        case .speech(let sets):
+            let package = try QwenASR(at: root, trustedDigest: options.digest)
+            let decoder = options.preference ?? (hardware.neuralEngines > 0 ? .ane : .system)
+            let routes = SpeechRoute.candidates(decoder: decoder)
+            let runner = try await SpeechRunner(
+                package, encoders: units, decoder: decoder, optional: optional,
+                store: options.programStore, stateBudget: options.stateBudget)
+            let baseline = SpeechRoute(encoder: .system, decoder: decoder)
+            let model = try SpeechWorkload(runner: runner, candidates: routes, baseline: baseline)
+            var excluded = [String: String]()
+            for route in routes { excluded[route.id] = runner.encoderFailures[route.encoder] }
+            return try await Calibrator.fit(
+                model, sets: sets, power: power, excluded: excluded,
+                screen: model.screenEncoders
+            ) { $0.tokens == $1.tokens }
+        case .text(let sets):
+            try require(options.preference == nil, "text calibration uses registered backends")
+            let model = try await openText(at: root, options: options)
+            return try await Calibrator.fit(model, sets: sets, power: power) { $0.tokens == $1.tokens }
+        }
+    }
+
+    /// A model can supply optional prompt specializations in programs/*. Each
+    /// directory must bind its asset to this exact tensor inventory. Opening a
+    /// directory never loads arbitrary plugins, scripts or model-supplied code.
+    internal static func openText(at root: URL, options: LoadOptions) async throws -> TextWorkload {
+        let model = try Qwen2(at: root, trustedDigest: options.digest, budget: options.budget)
+        var programs = [TextProgram]()
+        let devices = HardwareProfile.current().preferences
+        if FileManager.default.fileExists(atPath: root.appending(path: "programs/index.json").path) {
+            let indexURL = try AssetInventory.checkedURL(root, "programs/index.json")
+            struct Entry: Decodable {
+                let name: String
+                let preference: Preference
+                let digest: String
+            }
+            let index = try Data(contentsOf: indexURL)
+            if let expected = options.programIndexDigest {
+                try require(Evidence.digest(index) == expected, "untrusted text program index")
+            } else if options.digest != nil {
+                throw AdaptiveError("supply a separate trust digest for the optional text program index")
+            }
+            let entries = try JSONDecoder().decode([Entry].self, from: index)
+            try require(entries.count <= 64, "too many text specializations")
+            for item in entries {
+                try require(!item.name.contains("/"), "unexpected program directory")
+                let directory = try AssetInventory.checkedURL(root, "programs/" + item.name, kind: .directory)
+                let meta = try AssetInventory.checkedURL(directory, "program.json")
+                let actual = try Evidence.digest(file: meta)
+                try require(actual == item.digest, "mismatched text specialization")
+                if devices.contains(item.preference) {
+                    programs.append(
+                        try await TextProgram(at: directory, model: model, preference: item.preference))
+                }
+            }
+        } else if options.programIndexDigest != nil {
+            throw AdaptiveError("missing text program index")
+        }
+        return try TextWorkload(
+            model, metal: try? MetalExecutor(), programs: programs, budget: options.stateBudget)
+    }
+}

@@ -1,0 +1,289 @@
+import CoreAI
+import Foundation
+
+/// A verified read-only model. Model-specific dimensions are confined to the importer.
+public struct QwenASR: Sendable {
+    private struct Metadata: Decodable {
+        struct Language: Decodable {
+            let hidden_size, vocab_size, argmax_block_size, max_context_length: Int
+            let eos_token_ids: [Int]
+            let fused_decode: Bool
+        }
+        let kind: String
+        let asr: [String: Int]
+        let language: Language
+    }
+
+    public let identity: String
+    public let root: URL
+    let vocabulary: Vocabulary
+    let prefix, suffix: [Int]
+    let end: Set<Int>
+    let context, width, vocabSize, stride: Int
+    private let embedding: TensorFile
+    private let scaleOffset, weightOffset: Int
+
+    public init(at directory: URL, trustedDigest: String? = nil) throws {
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let inventory = try AssetInventory.verify(
+            at: root, manifest: "echo-model.json", trustedDigest: trustedDigest,
+            required: ["metadata.json", "embed_tokens.safetensors", "tokenizer/tokenizer.json"],
+            programs: ["audio_encoder.aimodel", "decoder.aimodel"])
+        let meta = try Evidence.read(Metadata.self, at: root.appending(path: "metadata.json"))
+        let language = meta.language
+        let required = [
+            "sample_rate": 16000, "n_fft": 400, "hop_length": 160, "n_mels": 128,
+            "window_frames": 800, "window_tokens": 104,
+        ]
+        guard inventory.version == 1, meta.kind == "asr", language.fused_decode,
+            language.hidden_size == 2048, language.max_context_length == 1024,
+            language.vocab_size == 151936, language.argmax_block_size == 128,
+            !language.eos_token_ids.isEmpty,
+            required.allSatisfy({ meta.asr[$0.key] == $0.value }),
+            let start = meta.asr["audio_start_token_id"], let stop = meta.asr["audio_end_token_id"]
+        else {
+            throw AdaptiveError("unsupported speech model configuration")
+        }
+        self.root = root
+        self.identity = inventory.sha256
+        let tokenizer = try Vocabulary(root.appending(path: "tokenizer/tokenizer.json"))
+        try require(tokenizer.isByteLevel, "expected ByteLevel BPE speech output")
+        vocabulary = tokenizer
+        let open = try tokenizer.token("<|im_start|>")
+        let close = try tokenizer.token("<|im_end|>")
+        let newline = try tokenizer.token("Ċ")
+        prefix = try [
+            open, tokenizer.token("system"), newline, close, newline, open, tokenizer.token("user"), newline,
+            start,
+        ]
+        suffix = try [stop, close, newline, open, tokenizer.token("assistant"), newline]
+        end = Set(language.eos_token_ids)
+        context = language.max_context_length
+        width = language.hidden_size
+        vocabSize = language.vocab_size
+        stride = language.argmax_block_size
+        let file = try TensorFile(root.appending(path: "embed_tokens.safetensors"))
+        weightOffset = try file.offset("weight", [vocabSize, width], types: ["I8"])
+        scaleOffset = try file.offset("scale", [vocabSize], types: ["F16"])
+        embedding = file
+    }
+
+    func write(_ token: Int, at index: Int, into storage: inout [Float16]) throws {
+        try require(
+            (0..<vocabSize).contains(token) && (0..<context).contains(index),
+            "invalid embedding position or token")
+        try embedding.bytes.withUnsafeBytes { bytes in
+            let scale = Float(bytes.loadUnaligned(fromByteOffset: scaleOffset + token * 2, as: Float16.self))
+            try require(
+                scale.isFinite && abs(scale) <= Float(Float16.greatestFiniteMagnitude) / 128,
+                "invalid embedding scale")
+            let ptr = (bytes.baseAddress! + weightOffset + token * width).assumingMemoryBound(to: Int8.self)
+            for i in 0..<width { storage[index * width + i] = Float16(Float(ptr[i]) * scale) }
+        }
+    }
+}
+
+public enum Prefill: String, Sendable, Codable, CaseIterable {
+    case greedy, padded
+
+    public func blocks(length: Int, widths: [Int]) throws -> [(offset: Int, width: Int, take: Int)] {
+        let options = Set(widths).sorted(by: >)
+        guard let minimum = options.last, minimum > 0, length > 0,
+            options.allSatisfy({ $0.isMultiple(of: minimum) })
+        else { throw AdaptiveError("incompatible prefill sizes") }
+        var result: [(Int, Int, Int)] = []
+        var position = 0
+        while position < length {
+            let remaining = length - position
+            let width: Int
+            if self == .padded && remaining <= options[0] {
+                width = options.last(where: { $0 >= remaining }) ?? options[0]
+            } else {
+                width = options.first(where: { $0 <= remaining }) ?? minimum
+            }
+            let take = min(width, remaining)
+            result.append((position, width, take))
+            position += take
+        }
+        return result
+    }
+}
+
+public struct Transcript: Sendable {
+    public let text: String
+    public let tokens: [Int]
+    public let audioTokens: Int
+    public let prefillCalls: Int
+    public let featureMS, encoderMS, prefillMS, decodeMS: Double
+}
+
+public func milliseconds(_ time: Duration) -> Double {
+    let c = time.components
+    return Double(c.seconds) * 1000 + Double(c.attoseconds) * 1e-15
+}
+
+/// Direct execution is also the reference path. Routing is a separate layer.
+/// No transcription, embedding or mutable decoder state survives an utterance here.
+public struct SpeechRunner: Sendable {
+    public let package: QwenASR
+    public let decoderPreference: Preference
+    public let encoderPreferences: Set<Preference>
+    public let stateBudget: MemoryBudget?
+    public let stateBytes: Int
+    public let encoderFailures: [Preference: String]
+    public let decoderLoading: ProgramLoading?
+    public let encoderLoading: [Preference: ProgramLoading]
+    private let encoders: [Preference: Program]
+    private let decoder: Program
+    private let widths: [Int]
+
+    public init(
+        _ package: QwenASR, encoders preferences: Set<Preference> = [.system],
+        decoder preference: Preference = .system, optional: Set<Preference> = [],
+        store: ProgramStore? = nil, stateBudget: MemoryBudget? = nil
+    ) async throws {
+        try require(!preferences.isEmpty, "no encoder")
+        self.package = package
+        self.stateBudget = stateBudget
+        self.decoderPreference = preference
+        // Load the largest asset before the smaller encoders to bound peak memory.
+        let decoderURL = package.root.appending(path: "decoder.aimodel")
+        if let store {
+            let opened = try await store.open(
+                Artifact.open(decoderURL), preference: preference, required: ["extend_1024_8"])
+            decoder = opened.program
+            decoderLoading = opened.loading
+        } else {
+            decoder = try await Program(asset: decoderURL, preference: preference, required: ["extend_1024_8"])
+            decoderLoading = nil
+        }
+        stateBytes = try decoder.stateBytes(for: "extend_1024_8")
+        let encoderURL = package.root.appending(path: "audio_encoder.aimodel")
+        let artifact = try store == nil ? nil : Artifact.open(encoderURL)
+        var details = [Preference: ProgramLoading]()
+        var loaded = [Preference: Program]()
+        var failures = [Preference: String]()
+        for device in preferences.sorted(by: { $0.rawValue < $1.rawValue }) {
+            do {
+                if let store, let artifact {
+                    let opened = try await store.open(artifact, preference: device, required: ["main"])
+                    loaded[device] = opened.program
+                    details[device] = opened.loading
+                } else {
+                    loaded[device] = try await Program(
+                        asset: encoderURL, preference: device, required: ["main"])
+                }
+            } catch is CancellationError { throw CancellationError() } catch {
+                guard optional.contains(device) else { throw error }
+                failures[device] = String(describing: error)
+            }
+        }
+        try require(!loaded.isEmpty, "no usable encoder")
+        encoderPreferences = Set(loaded.keys)
+        encoderFailures = failures
+        encoderLoading = details
+        encoders = loaded
+        var valid = [Int]()
+        for n in [64, 16, 8] {
+            guard let d = decoder.descriptors["extend_1024_\(n)"] else { continue }
+            try require(
+                Set(d.stateNames) == ["key_cache", "value_cache"]
+                    && Set(d.inputNames) == ["position_ids", "in_step", "target_pos_f16", "transformer_input"]
+                    && d.outputNames.contains("next_token_pair"), "unsupported decoder ABI")
+            valid.append(n)
+        }
+        widths = valid
+    }
+
+    func encode(_ blocks: [MelBank.Block], on device: Preference) async throws -> [Float16] {
+        guard let encoder = encoders[device] else {
+            throw AdaptiveError("encoder \(device.rawValue) not resident")
+        }
+        var audio = [Float16]()
+        for block in blocks {
+            let inputs = try [
+                "mel_chunks": NDArray(block.chunks, [8, 1, 128, 100]),
+                "attention_mask": NDArray(block.mask, [1, 1, 1, 104]),
+            ]
+            let result = try await encoder.run("main", inputs: inputs)
+            let y = try result.tensor("audio_embeds").values(Float16.self, shape: [1, 104, 1, package.width])
+            try require(y.allSatisfy(\.isFinite), "non-finite encoder output")
+            audio.append(contentsOf: y.prefix(block.valid * package.width))
+        }
+        return audio
+    }
+
+    public func transcribe(
+        _ input: Waveform, encoder device: Preference = .system,
+        prefill: Prefill = .greedy, limit: Int = 256
+    ) async throws -> Transcript {
+        let started = ContinuousClock.now
+        // Reserve before encoding when an application shares a state budget.
+        // Leave the unbudgeted reference path's allocation timing unchanged.
+        let reserved = try stateBudget.map { try decoder.makeState(for: "extend_1024_8", budget: $0) }
+        let blocks = try MelBank.shared.blocks(input.samples)
+        let features = ContinuousClock.now
+        let audio = try await encode(blocks, on: device)
+        let encoded = ContinuousClock.now
+        let audioTokens = audio.count / package.width
+        let length = package.prefix.count + audioTokens + package.suffix.count
+        try require(limit > 0 && limit <= package.context - length, "speech request exceeds context")
+        var sequence = [Float16](repeating: 0, count: package.context * package.width)
+        for (i, t) in package.prefix.enumerated() { try package.write(t, at: i, into: &sequence) }
+        let first = package.prefix.count * package.width
+        sequence.replaceSubrange(first..<(first + audio.count), with: audio)
+        for (i, t) in package.suffix.enumerated() {
+            try package.write(t, at: length - package.suffix.count + i, into: &sequence)
+        }
+        let state = try reserved ?? decoder.makeState(for: "extend_1024_8")
+        let calls = try prefill.blocks(length: length, widths: widths)
+        var token = -1
+        for block in calls {
+            token = try await extend(sequence, state, offset: block.offset, n: block.width, count: block.take)
+        }
+        let prefilled = ContinuousClock.now
+        var generated = [Int]()
+        while !package.end.contains(token) {
+            try require(generated.count < limit, "no end of speech within token limit")
+            let position = length + generated.count
+            generated.append(token)
+            try package.write(token, at: position, into: &sequence)
+            // Recompute the aligned tail, including retained prompt rows, exactly once.
+            token = try await extend(sequence, state, offset: position / 8 * 8, n: 8, count: position % 8 + 1)
+        }
+        let output = try package.vocabulary.decode(generated)
+        guard let marker = output.range(of: "<asr_text>") else { throw AdaptiveError("missing ASR marker") }
+        let text = output[marker.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        try require(!text.isEmpty, "empty speech output")
+        return Transcript(
+            text: text, tokens: generated, audioTokens: audioTokens, prefillCalls: calls.count,
+            featureMS: milliseconds(features - started), encoderMS: milliseconds(encoded - features),
+            prefillMS: milliseconds(prefilled - encoded), decodeMS: milliseconds(.now - prefilled))
+    }
+
+    private func extend(
+        _ sequence: [Float16], _ state: ProgramState,
+        offset: Int, n: Int, count: Int
+    ) async throws -> Int {
+        let name = "extend_1024_\(n)"
+        try require(offset + n <= package.context, "invalid padded extent")
+        let rows = Array(sequence[(offset * package.width)..<((offset + n) * package.width)])
+        let inputs = try [
+            "transformer_input": NDArray(rows, [1, n, 1, package.width]),
+            "position_ids": NDArray((offset..<(offset + n)).map(UInt16.init), [1, n]),
+            "in_step": NDArray([Int32(offset)], [1]),
+            "target_pos_f16": NDArray([Float16(offset + count - 1)], [1, 1, 1, 1]),
+        ]
+        let result = try await decoder.run(name, inputs: inputs, state: state)
+        // The 64-token entry retains singleton spatial axes on some exports.
+        let output = try result.tensor("next_token_pair")
+        try require(output.shape == [1, 2] || output.shape == [1, 2, 1, 1], "expected two token coordinates")
+        let pair = try output.values(Float16.self)
+        try require(
+            pair.allSatisfy { $0.isFinite && $0 >= 0 && $0.rounded() == $0 } && Int(pair[1]) < package.stride,
+            "invalid token pair")
+        let id = Int(pair[0]) * package.stride + Int(pair[1])
+        try require(id < package.vocabSize, "token outside vocabulary")
+        return id
+    }
+}

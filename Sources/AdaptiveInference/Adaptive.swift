@@ -1,0 +1,188 @@
+import Foundation
+
+/// A workload supplies legal routes and owns all model-specific interpretation.
+/// A route is pinned from the first state write through the final output fence.
+public protocol Workload: Sendable {
+    associatedtype Input: Sendable
+    associatedtype Output: Sendable
+    var identity: PlanIdentity { get }
+    var baseline: String { get }
+    var resident: Set<String> { get async }
+    var availableRoutes: Set<String> { get async }
+    func available(for request: RequestClass) async -> Set<String>
+    /// Check readiness before any state writes. Only admission failures are retryable.
+    func admit(_ request: RequestClass, route: String, resources: Resources) async throws
+    /// A measured, repeatable part of an already completed request. The
+    /// scheduler never needs a future output length to make a decision.
+    func variableWork(_ output: Output) -> VariableWork?
+    func classify(_ input: Input) throws -> RequestClass
+    func execute(_ input: Input, route: String) async throws -> Output
+}
+
+public extension Workload {
+    func variableWork(_ output: Output) -> VariableWork? { nil }
+    var availableRoutes: Set<String> { Set(identity.routes.map(\.id)) }
+    func available(for request: RequestClass) async -> Set<String> { await availableRoutes }
+    func admit(_ request: RequestClass, route: String, resources: Resources) async throws {}
+}
+
+/// Work with approximately proportional service time, e.g. completed
+/// autoregressive steps. A zero-length run offers no per-unit observation.
+public struct VariableWork: Sendable {
+    public let units: Int
+    public let elapsedMS: Double
+    public init?(units: Int, elapsedMS: Double) {
+        guard units > 0, elapsedMS.isFinite, elapsedMS > 0 else { return nil }
+        self.units = units
+        self.elapsedMS = elapsedMS
+    }
+}
+
+/// Monotonic energy meter in millijoules, sampled around a completed execution.
+/// Report nil if the sensor cannot currently supply a reliable value.
+public typealias CumulativeEnergyMeter = @Sendable () -> Double?
+
+public enum ExecutionMode: Sendable {
+    case fixed(String)
+    case frozen
+    case dynamic
+}
+
+public struct Receipt: Codable, Sendable {
+    public let decision: Decision
+    public let request: RequestClass
+    public let elapsedMS: Double
+    public let schedulerMS: Double
+    public let resources: Resources
+    public let declined: [String: String]
+    public let energyMJ: Double?
+    /// Duration used by the online latency controller, if it consumed feedback.
+    public let feedbackMS: Double?
+}
+
+public struct Inference<Output: Sendable>: Sendable {
+    public let output: Output
+    public let receipt: Receipt
+}
+
+/// The same controller is used for model adapters and user-supplied graphs.
+public actor Engine<Model: Workload> {
+    public nonisolated let model: Model
+    public nonisolated let goal: Goal
+    private let mode: ExecutionMode
+    private var readingMeter = false
+    private var cooldown = [String: Int]()
+    private var scheduler: Scheduler
+    private let resources: @Sendable () -> Resources
+    private let meter: CumulativeEnergyMeter?
+
+    /// Optional meter returns a cumulative energy reading in mJ, or nil if unavailable.
+    public init(
+        _ model: Model, goal: Goal, mode: ExecutionMode = .dynamic, calibration: Calibration? = nil,
+        resources: @escaping @Sendable () -> Resources = { .current() },
+        meter: CumulativeEnergyMeter? = nil
+    ) throws {
+        self.model = model
+        self.goal = goal
+        self.mode = mode
+        self.resources = resources
+        self.meter = meter
+        let live: Bool
+        switch mode {
+        case .dynamic: live = true
+        case .frozen: live = false
+        case .fixed(let id):
+            try require(model.identity.routes.contains { $0.id == id }, "unknown explicit route")
+            live = false
+        }
+        scheduler = try Scheduler(
+            identity: model.identity, baseline: model.baseline,
+            calibration: calibration, adaptive: live)
+    }
+
+    /// A per-request objective reuses the loaded model and its measured plan.
+    /// It does not mutate the default or retarget another request in flight.
+    public func run(_ input: Model.Input, goal override: Goal? = nil) async throws -> Inference<Model.Output> {
+        let goal = override ?? self.goal
+        let start = ContinuousClock.now
+        let request = try model.classify(input)
+        let live = resources()
+        guard !readingMeter else { throw AdmissionFailure.busy }
+        readingMeter = meter != nil
+        defer { readingMeter = false }
+        let decision: Decision
+        var allowed = await model.available(for: request)
+        var declined = [String: String]()
+        switch mode {
+        case .fixed(let id):
+            try require(allowed.contains(id), "explicit route is unavailable")
+            try await model.admit(request, route: id, resources: live)
+            decision = Decision(
+                route: id, requested: goal, objective: goal, calibrated: false,
+                reason: "explicit route", switched: false, estimatedMS: nil, estimatedMJ: nil)
+        case .dynamic, .frozen:
+            for (id, remaining) in cooldown where remaining > 0 {
+                allowed.remove(id)
+                declined[id] = "temporary admission backoff"
+                cooldown[id] = remaining - 1
+            }
+            let resident = await model.resident
+            while true {
+                let candidate = try scheduler.choose(
+                    request, goal: goal, resources: live, resident: resident, allowed: allowed)
+                do {
+                    try await model.admit(request, route: candidate.route, resources: live)
+                    decision = candidate
+                    break
+                } catch let failure as AdmissionFailure {
+                    // With no matching evidence, the reference is the only
+                    // safe implementation. A later request can try it again.
+                    guard candidate.estimatedMS != nil else { throw failure }
+                    declined[candidate.route] = String(describing: failure)
+                    cooldown[candidate.route] = 3
+                    allowed.remove(candidate.route)
+                    guard !allowed.isEmpty else { throw failure }
+                }
+            }
+        }
+        try Task.checkCancellation()
+        let ready = ContinuousClock.now
+        let before = meter?()
+        let result: Model.Output
+        do {
+            result = try await model.execute(input, route: decision.route)
+        } catch {
+            // No replay of a partially submitted request. Resource failures can
+            // exclude a route for the next request, input errors cannot.
+            if error is ProgramFailure { scheduler.exclude(decision.route) }
+            throw error
+        }
+        let elapsed = milliseconds(.now - start)
+        let energy: Double?
+        if let before, let after = meter?(), before.isFinite, before >= 0, after.isFinite, after > before {
+            energy = after - before
+        } else {
+            energy = nil
+        }
+        let feedback = scheduler.observe(
+            decision, for: request, ms: elapsed, mj: energy,
+            work: model.variableWork(result))
+        return Inference(
+            output: result,
+            receipt: Receipt(
+                decision: decision, request: request,
+                elapsedMS: elapsed, schedulerMS: milliseconds(ready - start), resources: live,
+                declined: declined, energyMJ: energy, feedbackMS: feedback))
+    }
+}
+
+public enum Adaptive {
+    public static func load<W: Workload>(
+        model: W, goal: Goal = .performance,
+        mode: ExecutionMode = .dynamic,
+        calibration: Calibration? = nil,
+        meter: CumulativeEnergyMeter? = nil
+    ) throws -> Engine<W> {
+        try Engine(model, goal: goal, mode: mode, calibration: calibration, meter: meter)
+    }
+}

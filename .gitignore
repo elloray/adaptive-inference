@@ -11,3 +11,6 @@ __pycache__/
 *.aimodel
 *.so
 *.dylib
+/.build/
+/.swiftpm/
+*.xcuserstate

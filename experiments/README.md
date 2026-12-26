@@ -1,0 +1,560 @@
+# Reproduction guide
+
+The release library and CLI are Swift Package Manager products. The optional
+`SpeechLab` executable in [Measurement](Measurement) drives the same Swift
+model and engine for controlled experiments. Python in this folder constructs
+test assets, computes independent references, controls isolated processes and
+renders reports. Neither product imports these modules.
+
+The last complete implementation of the earlier research code is available
+in the parent history at `79b5c0cbfae1c9cdee49273a76ff4e9be92837b4`. Use
+`git archive 79b5c0c` to recover the historical reports, scripts and compiler
+bridge in isolation. [oracles](oracles) retains just the graph constructors,
+NumPy references and the version-checked mutation adapter needed here.
+
+## Prerequisites
+
+Use Apple silicon, macOS 27, a matching Swift toolchain and a local scratch
+directory with adequate free space. The native products need no Python or
+external frameworks. For the optional research suite, use Python 3.12 and
+the versions in [requirements.txt](requirements.txt). Run from the repository
+root with an empty scratch directory.
+
+```sh
+export RUN="$PWD/build/research"
+mkdir -p "$RUN"
+uv venv --python 3.12 "$RUN/venv"
+. "$RUN/venv/bin/activate"
+uv pip install -r experiments/requirements.txt
+export HF_HUB_OFFLINE=1 USE_OS_COREAI=1
+swift build -c release --build-tests -Xswiftc -enable-testing
+BIN="$(swift build -c release --show-bin-path)"
+python experiments/fixtures.py "$RUN/fixtures"
+export ADAPTIVE_FIXTURES="$RUN/fixtures"
+export ADAPTIVE_DENSE_UNITS=cpu,system,gpu,ane
+export ADAPTIVE_TEST_CLI="$BIN/adaptive-inference"
+swift test -c release --skip-build --no-parallel
+python experiments/check_cli.py "$BIN/adaptive-inference" "$RUN/cli" --fixtures "$ADAPTIVE_FIXTURES" --power --family
+```
+
+To reuse an existing compatible two-layer test checkpoint pass `--model PATH`
+to `fixtures.py`, set `ADAPTIVE_DENSE_MODEL=PATH` and pass `--text PATH` to
+`check_cli.py`. The default creates random local parameters without a download.
+The command-line integration check runs each invocation in a fresh process
+with the Python environment removed. It exercises asset inspection,
+specialization, explicit loading, calibration, plan import and independent calls.
+`--power` starts a dedicated macmon sampler during graph calibration. Omit
+that flag to exercise the latency fallback. The scheme for the executable
+itself is described in the [public API guide](../docs/API.md).
+
+Run the device-dependent tests alone on the host. The scripts that collect
+formal timing and power acquire `/tmp/ane-optimization-benchmark.lock`
+automatically. For other tasks, coordinate with other users of that lock.
+
+## Reopen an indexed text package
+
+Run this additional check on the **synthetic** fixtures above. Use the same
+`--model` argument as for `fixtures.py` if using the earlier miniature
+checkpoint. Only a temporary directory receives the index and the two small
+exported programs. The native CLI checks the separate parameter and index
+pins, evaluates four dense routes and four Core AI preferences for each of
+two prompt lengths, and writes a single plan. All 48 measured windows are
+calibration data. The separate comparison verifies correctness and actual
+plan loading, with no speedup claims based on calibration results.
+
+```sh
+python experiments/indexed_text.py "$RUN/indexed" --binary "$BIN/adaptive-inference" \
+  --fixtures "$RUN/fixtures" --work "$RUN"
+python experiments/indexed_text.py "$RUN/indexed" --audit
+```
+
+Each of the 22 reloads runs in a fresh process. Eight fixed routes and three
+objectives per length must reproduce the 16 greedy tokens obtained from an
+independent full-history reference. This check uses `--token-fingerprint`
+with synthetic text and does not store generated strings. Power validation
+recomputes every energy observation from recorded samples. An independent
+replay computes the three objectives, checks each candidate against the paired
+reference and validates the chosen route and both estimates in the receipt.
+Inputs include
+8 and 32 tokens, each followed by one prefill prediction and 15 decode calls.
+
+## Shape and state checks
+
+These are correctness and startup probes. Three calls in a probe do not
+establish steady-state speed. Use a new directory for each attempt.
+
+```sh
+python experiments/variants.py "$RUN/long" 1024 original heads fused
+python experiments/validate_variants.py "$RUN/long" 1024 "$RUN/reload" original:ane --repeat 3
+python experiments/validate_variants.py "$RUN/long" 1024 "$RUN/recovery" original:ane --prime "$BIN/adaptive-inference" --repeat 3
+python experiments/variants.py "$RUN/variants" 32 original heads fused dynamic multi full explicit gated slice split_channels split_heads
+python experiments/validate_variants.py "$RUN/variants" 32 "$RUN/check" original:gpu heads:ane fused:gpu dynamic:gpu multi:gpu full:gpu explicit:gpu gated:ane slice:gpu split_channels:gpu split_heads:gpu
+```
+
+The variant worker accepts `--build` for a non-default SwiftPM scratch path
+and `--cache` for the SwiftPM cache. Each case gets a separate process group,
+timeout, log, exit status, and a numerical result on success. A failure is
+retained and causes a nonzero final status. Never try the dynamic slice-update
+graph with an ANE preference. Authoring mutable buffers in this fixture uses
+an internal interface guarded by `coreai-core==1.0.0`. Shipping Swift only
+opens ready-made assets via public APIs.
+
+Encoder checks use independent FP32 full-key attention. Decoder checks use a
+full causal evaluation for each of two prompts followed by 16 distinct inputs.
+Every prefix is compared to the appropriate causal output, including prompt
+replacement and reset. Explicit KV adds checks on values and unused tails.
+Native KV remains opaque, so successive outputs are the externally observable
+test. The accuracy gate is finite values, matching shape and precision, and
+relative L2 below 0.005. Failed variants are never installed by these scripts.
+
+## Speech comparison
+
+The experiment requires an existing quantized ASR package, its independently
+supplied inventory SHA-256, 83 local 16 kHz mono PCM16 WAV files and a manifest
+keyed by basename with `sha256`, `seconds` and optional English `reference`.
+No audio, transcripts or weights are distributed here. The speaker split in
+[speech/protocol.py](speech/protocol.py) is specific to this corpus. To
+change data, preregister a new grouping before collecting observations.
+
+```sh
+swift build -c release --product SpeechLab
+python experiments/speech/run.py all --binary "$BIN/SpeechLab" \
+  --model "$ASR" --pin "$PIN" --audio "$WAV_DIR" --manifest "$MANIFEST" \
+  --decoder ane --output "$RUN/controlled"
+python experiments/speech/report.py "$RUN/controlled" "$RUN/report"
+python experiments/speech/audit.py "$RUN/controlled" "$RUN/report"
+python experiments/speech/check_browser.py "$RUN/report" --chromium "$CHROMIUM"
+```
+
+The phase argument can also be `probe`, `training` or `evaluation`. Use the same
+output directory for these three successive phases. Never overwrite an
+aborted worker. Preserve that attempt separately and reuse only its verified,
+completed predecessors. For a completely system-selected reference use
+`--decoder system` in a separate run. A guard termination is not a timed
+result. A different decoder changes the experiment and the plan identity.
+
+All timed arms transcribe from resident PCM to decoded text. They share the
+same verified weights, input sequence, decoder, stopping criterion and fresh
+state per request. Each paired round rotates both inputs and arms. The
+calibration and qualification splits determine eligibility. The fixed
+selection minimizes a median of frequency-weighted round totals. Automatic
+plans use matched data per request class. A class without development
+coverage uses the safe reference. The evaluation process independently
+loads the plan and verifies the actual file digest.
+
+[macmon](https://github.com/vladkens/macmon/blob/main/readme.md) supplies
+timestamped system readings. The report retains the original watts, trims
+300 ms and 100 ms at the two ends of each window, rejects sparse sampling
+and multiplies the window mean W by mean request ms. No idle subtraction.
+Identical power channels cannot establish per-operator placement. Use
+paired differences within each round. The report also exposes each arm's
+median, range and request-level P95. The independent audit replays the
+power stream and rechecks every pairing, request and exported summary.
+
+For a separate admission experiment run `SpeechLab replay MODEL PIN WAV_DIR
+MANIFEST OUT.json ane cpu,gpu,system PLAN.json CLIP_INDEX` under the same
+lock. This deliberately refuses one candidate before state mutation, then
+releases it. All transcriptions are real. Its data is excluded from the five
+timed arms.
+
+## Multiple encoder implementations in a single native package
+
+The CLI can also select among whole graphs and combinations of named
+functions. The following example makes a disposable application package
+from assets that passed the isolated checks. Keep the work directory
+separate from the results because it contains generated weights.
+
+```sh
+python experiments/validate_variants.py "$RUN/long" 1024 "$RUN/encoder-check" \
+  original:ane heads:ane fused:ane original:gpu heads:gpu fused:gpu
+python experiments/compare_graphs.py "$RUN/encoder-measure" \
+  --binary "$BIN/adaptive-inference" --assets "$RUN/long" --length 1024 \
+  --attempts "$RUN/encoder-check/attempts.jsonl" --work "$RUN/encoder-package"
+python experiments/compare_graphs.py "$RUN/encoder-measure" --audit
+```
+
+The gate binds the probe result to the fingerprint of each input asset.
+The test uses different seeds for the isolated probe, native calibration,
+qualification and final evaluation. It checks every forced route and both
+automatic goals on an independent FP32 reference. The recorded power
+windows measure Swift graph calls during calibration. The final CLI calls
+confirm selection and numerical equivalence. They do not measure throughput.
+
+## Length coverage supplement
+
+One long clip can expose a numerical disagreement invisible on shorter
+clips. Keep the original result intact. This separate experiment builds
+24 longer clips without crossing the existing speaker groups. It uses
+2–3 clips and a 200 ms silence between them. The 8 development, 8
+qualification and 8 evaluation examples each cover 3 and 4 encoder windows.
+Within a split, components can recur. These samples do not increase the
+number of independent speakers.
+
+Run the commands below only for the controlled cohort with a pinned neural
+engine decoder and the original six eligible encoder/prefill combinations.
+The program verifies the parent identity. The parent's short classes stay
+intact. New classes are calibrated only on candidates that match the
+reference on all 16 development and qualification inputs. Select a fresh
+manual comparator by the same matched totals as in the main study.
+
+```sh
+python experiments/speech/long_inputs.py all --binary "$BIN/SpeechLab" \
+  --model "$ASR" --pin "$PIN" --audio "$WAV_DIR" --manifest "$MANIFEST" \
+  --decoder ane --parent "$RUN/controlled" --private "$RUN/private-joined" \
+  --output "$RUN/long-speech"
+python experiments/speech/report.py "$RUN/controlled" "$RUN/report" --supplement
+python experiments/speech/report.py "$RUN/long-speech" "$RUN/report/long" --parent "$RUN/controlled"
+python experiments/speech/audit.py "$RUN/controlled" "$RUN/report"
+python experiments/speech/audit.py "$RUN/long-speech" "$RUN/report/long" --parent "$RUN/controlled"
+python experiments/speech/check_browser.py "$RUN/report" --chromium "$CHROMIUM"
+python experiments/speech/check_browser.py "$RUN/report/long" --chromium "$CHROMIUM"
+```
+
+The private directory contains WAV files. Exclude it and model packages
+from portable reports. The plan in `long-speech/plan.json` contains both
+the original short classes and the extension. The parent digest and the
+source clips for every composition are checked separately.
+
+## Current native speech plan
+
+The first two studies retain the original `speech-v1` identity and apply a
+token-only gate in `SpeechLab`. They cannot populate a production cache.
+The native CLI obtains a separate `speech-v2` plan on the same weights,
+using 36 calibration examples and 35 independent qualification utterances
+including the composed development data. Only the development groups can
+inform selection. The CLI writes to a new temporary plan directory. The
+harness preserves the resulting plan, reloads it in a different process and
+compares five arms on the same 28 previously held-out recordings.
+
+```sh
+python experiments/speech/deploy.py all "$RUN/strict" \
+  --model "$ASR" --pin "$PIN" --audio "$WAV_DIR" --manifest "$MANIFEST" \
+  --primary "$RUN/controlled" --extended "$RUN/long-speech" \
+  --private "$RUN" --joined "$RUN/private-joined" \
+  --cli "$BIN/adaptive-inference" --binary "$BIN/SpeechLab"
+python experiments/speech/deploy.py audit "$RUN/strict" \
+  --primary "$RUN/controlled" --extended "$RUN/long-speech"
+```
+
+To separate preparation from service, `costs.json` includes the first-to-last
+meter interval bracketing the CLI process. This contains setup, qualification,
+warming, timing, publication and short sampler margins. Integrate total chip
+power by the trapezoidal rule over that interval. Omit the estimate on a
+long sampling gap. Compute illustrative break-even requests by dividing
+that total time or energy by the median of the three paired absolute savings
+against the direct reference. If a round did not save cost, or the route never changed, do not project a break-even point.
+These are workload-dependent estimates. The individual formal window
+comparisons still use trimmed sample means. A per-shape latency summary
+does not assign per-shape energy from mixed windows.
+
+### Repeating an earlier comparison after a controller change
+
+The original controller first picked the lowest median and tested only
+that one choice against the paired reference. A noisy winner could hide
+a consistent runner-up. The revised controller screens every candidate
+against the same reference before choosing. Both the margin and the
+per-round costs remain identical. To repeat a study, point `--enrollment`
+at the original native output folder. The command checks byte equality
+of the plan, input assignment, schedule and fixed comparators. On an
+unchanged build this measures repeatability.
+
+```sh
+python experiments/speech/deploy.py evaluate "$RUN/corrected" \
+  --model "$ASR" --pin "$PIN" --audio "$WAV_DIR" --manifest "$MANIFEST" \
+  --primary "$RUN/controlled" --extended "$RUN/long-speech" \
+  --private "$RUN" --joined "$RUN/private-joined" --enrollment "$RUN/strict" \
+  --cli "$BIN/adaptive-inference" --binary "$BIN/SpeechLab"
+python experiments/speech/deploy.py audit "$RUN/corrected" \
+  --primary "$RUN/controlled" --extended "$RUN/long-speech" --enrollment "$RUN/strict"
+```
+
+## Transfer to new readers without refitting
+
+Use an existing [LibriSpeech dev-clean](https://www.openslr.org/12/) archive,
+published by V. Panayotov, G. Chen, D. Povey and S. Khudanpur under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The optional
+`librispeech.py` experiment verifies the release checksum and selects one
+1–30 s recording per reader by the smallest SHA-256 of the fixed string
+`adaptive-generalization-1/` followed by the utterance ID. It uses the local
+`flac` tool to decode lossless PCM16. Keep that folder private. Nothing from
+these speakers can change a plan, determine a fixed comparator or set a
+threshold. The probe checks the existing choices and records word errors.
+A discrepancy for an eligible choice aborts this comparison. Each timed
+window records warmup calls separately so decisions can be replayed.
+
+```sh
+python experiments/speech/librispeech.py "$LIBRISPEECH_DEV_CLEAN_TAR_GZ" \
+  --previous "$MANIFEST" --private "$RUN/private-transfer"
+python experiments/speech/transfer.py "$RUN/transfer" \
+  --primary "$RUN/controlled" --extended "$RUN/long-speech" --study "$RUN/strict" \
+  --audio "$RUN/private-transfer" --previous "$MANIFEST" \
+  --model "$ASR" --pin "$PIN" --binary "$BIN/SpeechLab"
+python experiments/speech/transfer.py "$RUN/transfer" --audit \
+  --primary "$RUN/controlled" --extended "$RUN/long-speech" --study "$RUN/strict"
+"$BIN/SpeechLab" decisions "$RUN/transfer/evaluation.json" "$RUN/transfer/plan.json"
+python experiments/speech/embeddings.py "$RUN/embeddings" \
+  --model "$ASR" --pin "$PIN" --audio "$WAV_DIR" --manifest "$MANIFEST" \
+  --primary "$RUN/controlled" --extended "$RUN/long-speech" --study "$RUN/strict" \
+  --private "$RUN" --joined "$RUN/private-joined" \
+  --transfer "$RUN/transfer" --new-audio "$RUN/private-transfer"
+```
+
+The Swift replay compares decisions, explanations and feedback values
+from all automatic requests with the original trace and plan. It does not
+rerun inference. The separate embedding check reloads the actual encoder
+on all four preferences, compares the rows consumed by the decoder and
+saves only numerical errors. Drop both `--transfer` and `--new-audio` to
+run the embedding check on the original and joined groups only.
+
+## A prospective follow-up on two-window requests
+
+The transfer comparison prompted a separate hypothesis. When all aligned
+pairs improve, require lower marginal cost and retain the original paired
+3% and dispersion tests. Compare that change with the unchanged controller
+and the manually fixed route. The two Swift workers use the same release
+flags and differ in a single comparison. The portable kit preserves both
+implementations in `measured/v10` and `measured/paired`. Build the workers
+in separate directories. The current directory also needs the release
+tests built with testing enabled, as for the independent embedding check.
+
+Use the same [OpenSLR release and license](https://www.openslr.org/12/)
+for `test-other`. The importer checks the published MD5, converts losslessly,
+and selects by the minimum hash of `adaptive-paired-1/` plus the utterance ID
+within each eligible reader. Only inputs in the two-window class qualify.
+The script refuses overlapping readers, repeated waveform digests or fewer
+than 20 speakers.
+
+```sh
+for VERSION in v10 paired; do
+  swift build --package-path "$KIT/measured/$VERSION" --scratch-path "$RUN/$VERSION" \
+    -c release --build-tests -Xswiftc -enable-testing
+done
+python experiments/speech/paired.py --archive "$LIBRISPEECH_TEST_OTHER_TAR_GZ" \
+  --transfer "$RUN/transfer" --audio "$RUN/private-paired"
+python experiments/speech/paired.py "$RUN/paired-study" \
+  --transfer "$RUN/transfer" --study "$RUN/strict" --model "$ASR" --pin "$PIN" \
+  --audio "$RUN/private-paired" --private "$RUN" --build .build \
+  --binary "$RUN/v10/release/SpeechLab" --candidate "$RUN/paired/release/SpeechLab"
+python experiments/speech/paired.py "$RUN/paired-study" --audit \
+  --transfer "$RUN/transfer" --study "$RUN/strict"
+```
+
+The six rounds use all permutations of the three workers. Each combination
+gets a separate process and checks both warmup and timed responses. The
+candidate needs at least five energy wins, median paired energy savings
+strictly above both 3% and the median absolute deviation, and at most
+3% median latency regression. Full token checks and embedding gates must
+also pass. A positive result would qualify for a new five-arm evaluation.
+This experiment alone cannot establish a fleet-wide gain.
+
+## Final check with a new five-arm cohort
+
+Record the outcome of the paired study and pin the release executable **before**
+extracting this cohort. Use the same [OpenSLR release](https://www.openslr.org/12/)
+for `dev-other`. The importer validates the published archive digest, then
+chooses the smallest SHA-256 of `adaptive-confirm-1/` plus the utterance ID
+for each reader with a 1–30 s recording. Every eligible reader must be
+represented, with at least 20 readers overall. The selection has no window
+count restriction. No additional fitting, power model or manual choice is
+allowed. Pass the original public set and both prior study directories to
+detect repeated readers or waveforms. The repeated comparison retains the
+earlier 48-window enrollment plan byte for byte.
+
+```sh
+python experiments/speech/librispeech.py "$LIBRISPEECH_DEV_OTHER_TAR_GZ" \
+  --confirm --previous "$MANIFEST" --private "$RUN/private-confirmation"
+python experiments/speech/transfer.py "$RUN/release" \
+  --primary "$RUN/controlled" --extended "$RUN/long-speech" --study "$RUN/strict" \
+  --history "$RUN/transfer" "$RUN/paired-study" --previous "$MANIFEST" \
+  --audio "$RUN/private-confirmation" --private "$RUN" --build .build \
+  --model "$ASR" --pin "$PIN" --binary "$BIN/SpeechLab"
+python experiments/speech/transfer.py "$RUN/release" --audit \
+  --primary "$RUN/controlled" --extended "$RUN/long-speech" --study "$RUN/strict" \
+  --history "$RUN/transfer" "$RUN/paired-study" --binary "$BIN/SpeechLab"
+```
+
+This separately checks the original embeddings for all four encoder
+preferences. Each eligible encoder needs relative L2 below 0.005. For every
+qualified route compare complete token digests with direct execution before
+timing, during warmup and during measurement. Keep the two objectives
+separate. Report the median of three matched savings and their range.
+The ratio of two independently reported medians can give a different sign.
+
+### Duplicate direct energy controls
+
+Run the following separately if you want to measure repeatability on the
+same cohort. Use the same binary as in your own preceding release study.
+The command checks its digest, model, input order, calibration, direct route
+and token oracle before comparing. Both copies of each control run through
+the same direct path. Only the host knows which is A or B. Adaptive sees
+the same calibrated plan and inputs. It receives no online power data here.
+
+```sh
+python experiments/speech/double_control.py "$RUN/duplicate" \
+  --model "$ASR" --pin "$PIN" --audio "$RUN/private-confirmation" \
+  --previous "$MANIFEST" --release "$RUN/release" --binary "$BIN/SpeechLab"
+python experiments/speech/double_control.py "$RUN/duplicate" --audit \
+  --release "$RUN/release" --binary "$BIN/SpeechLab"
+```
+
+Ten rounds balance the five positions and every ordered pair of adjacent
+submissions. Each round sees one copy of the input set in each window.
+Compare dynamic energy against the mean of the two direct replicas of
+each control. Measure the absolute difference between the replicas as a
+percentage of their mean. The descriptive threshold requires a median
+saving above 3%, above its median absolute deviation and above the median
+control discrepancy, at least eight energy wins and at most 3% median
+latency increase. Report all windows separately from the original three
+rounds. This comparison reuses the same speakers.
+
+## Native integration checks with an existing speech package
+
+Each process loads the actual Swift executable or test host. Choose two
+different utterances in the supported format. The tokenizer oracle reads
+the existing vocabulary and uses generated text only. It never writes a
+copy of the vocabulary or the audio.
+
+```sh
+export ADAPTIVE_BPE_TOKENIZER="$ASR/tokenizer/tokenizer.json"
+export ADAPTIVE_BPE_CASES="$RUN/bpe.json"
+python experiments/tokenizer_cases.py "$ADAPTIVE_BPE_TOKENIZER" "$ADAPTIVE_BPE_CASES"
+export ADAPTIVE_SPEECH_MODEL="$ASR" ADAPTIVE_SPEECH_PIN="$PIN"
+export ADAPTIVE_SPEECH_FIRST="$FIRST_WAV" ADAPTIVE_SPEECH_SECOND="$SECOND_WAV"
+swift test -c release --skip-build --no-parallel
+python experiments/check_cli.py "$BIN/adaptive-inference" "$RUN/recognize" \
+  --speech "$ASR" --pin "$PIN" --wav "$FIRST_WAV" \
+  --plan "$RUN/strict/plan.json" --legacy-plan "$RUN/controlled/plan.json" --install
+```
+
+`--install` verifies native plan discovery under isolated application preferences.
+Select a WAV covered by the plan. The native CLI can load a plan explicitly or
+use the installed entry. The test removes Python variables from the child
+environment, compares the emitted bytes in memory and checks private mode.
+Only timings, route decisions, test diagnostics and resource traces should be
+shared. Check diagnostics for paths before publication. Token fingerprints
+are linkable, even with text omitted. Only enable them for public fixtures.
+
+## Complete recurrent requests
+
+The same controller can compare recomputation, explicit state and multiple
+native implementations within one workload. The experimental Python host
+authors the test assets and computes independent FP32 outputs. The Swift
+worker uses public APIs only. No script is called by the worker.
+
+```sh
+swift build -c release --product SequenceLab
+python experiments/variants.py "$RUN/causal" 2048 full explicit gated slice shift reduce prefix pages
+python experiments/validate_variants.py "$RUN/causal" 2048 "$RUN/causal-check" \
+  full:gpu full:ane explicit:gpu gated:gpu gated:ane slice:gpu shift:ane reduce:ane prefix:ane pages:ane
+python experiments/sequence.py "$RUN/decoder" --assets "$RUN/causal" \
+  --length 2048 --work "$RUN/private-sequence" --cli "$BIN/adaptive-inference" \
+  --binary "$BIN/SequenceLab" --attempts "$RUN/causal-check/attempts.jsonl"
+python experiments/sequence.py "$RUN/decoder" --audit
+python experiments/sequence.py "$RUN/competition" --study "$RUN/decoder" \
+  --binary "$BIN/SequenceLab" --assets "$RUN/causal" --work "$RUN/private-sequence"
+python experiments/sequence.py "$RUN/competition" --audit
+python experiments/sequence.py "$RUN/confirm" --confirmation --assets "$RUN/causal" \
+  --length 2048 --work "$RUN/private-confirm" --cli "$BIN/adaptive-inference" \
+  --binary "$BIN/SequenceLab" --attempts "$RUN/causal-check/attempts.jsonl"
+```
+
+Each worker checks the final prompt query and every generated query before
+timing. Every timed call also checks the materialized final query afterwards.
+Full recomputation receives no future inputs. The prepared prompt and the
+per-step bindings are outside the measurement. The Swift engine runs the
+actual bindings, new session, state updates and output waits inside the
+measurement. Neither the prefill nor the first-step diagnostic gets a
+separate energy claim. Automatic choices come from measured full requests
+on training seeds. A fresh process reads the plan, verifies the identity
+and repeats the comparison on different seeds. Forced controls are chosen
+for each goal and preference using training measurements only. The optional competition test uses an actual second
+session and a shared state budget. The confirmation uses different seeds,
+five rounds and at least six seconds per window with the same candidates.
+Keep both sets of results, including any ranking reversals.
+
+### Live energy feedback with fixed-size batches
+
+Use separate seeds again to compare a frozen plan with one updated
+from a live chip power log. The two controllers begin with identical
+measurements and use independent histories for the one- and sixteen-step
+requests. The job repeats this experiment on both the initial three-round
+and confirmation five-round plans. Each arm rotates through twelve windows
+of at least five seconds. Each window uses the same class and route.
+The native worker waits for the readings, updates once using observed
+mJ per request, and only then makes another decision. The update cannot
+affect the window just measured. Warmup and meter flushing are excluded.
+The host checks every timed output, reconstructs the energy from raw samples
+and compares it with the online Swift observation.
+
+```sh
+python experiments/sequence_feedback.py "$RUN/live" --first "$RUN/decoder" \
+  --second "$RUN/confirm" --binary "$BIN/SequenceLab" --assets "$RUN/causal" \
+  --work "$RUN/private-live"
+python experiments/sequence_feedback.py "$RUN/live" --first "$RUN/decoder" \
+  --second "$RUN/confirm" --audit
+"$BIN/SequenceLab" replay "$RUN/live/result.json" \
+  "$RUN/decoder/plan.json" "$RUN/confirm/plan.json"
+```
+
+### Repeated frozen reference
+
+Run the following follow-up separately. In each round the Swift worker
+executes two identical frozen windows and one live window. The order covers
+all six permutations twice. Two fresh seeds keep it distinct from the first
+run. The offline analysis labels the frozen windows A and B. Scale both
+their absolute difference and the live reduction by their arithmetic mean
+within that round. This gives a control for run-to-run energy variation.
+A stable difference between identical routes cannot be taken as evidence
+that the online controller identified a better route.
+
+```sh
+python experiments/sequence_feedback.py "$RUN/repeat" --control \
+  --first "$RUN/decoder" --second "$RUN/confirm" --binary "$BIN/SequenceLab" \
+  --assets "$RUN/causal" --work "$RUN/private-repeat"
+python experiments/sequence_feedback.py "$RUN/repeat" --control --audit \
+  --first "$RUN/decoder" --second "$RUN/confirm"
+"$BIN/SequenceLab" replay "$RUN/repeat/result.json" \
+  "$RUN/decoder/plan.json" "$RUN/confirm/plan.json"
+```
+
+## Post-study checks on the same recordings
+
+These checks reuse the original split. Extended coverage uses the verified
+short and long plans together. The drift scenario changes input order and
+repetition, without simulating device load. Feedback compares raw and
+work-adjusted latency on the same executable. All three groups receive
+identical prompt order. The only extra metadata comes from the development
+set's completed counts. Do not treat repeats as independent new recordings.
+
+```sh
+for check in coverage drift feedback; do
+  python experiments/speech/recheck.py "$check" "$RUN/$check" \
+    --primary "$RUN/controlled" --extended "$RUN/long-speech" \
+    --model "$ASR" --pin "$PIN" --audio "$WAV_DIR" --manifest "$MANIFEST" \
+    --binary "$BIN/SpeechLab"
+done
+python experiments/speech/prepare.py "$RUN/native-speech" --binary "$BIN/adaptive-inference" \
+  --model "$ASR" --pin "$PIN" --audio "$WAV_DIR" --manifest "$MANIFEST" --private "$RUN"
+python experiments/speech/prepare.py "$RUN/native-speech" --audit
+python experiments/overview.py "$RUN/report" --encoder "$RUN/encoder-measure" \
+  --strict "$RUN/strict" --corrected "$RUN/corrected" --transfer "$RUN/transfer" --embeddings "$RUN/embeddings" \
+  --decoder "$RUN/decoder" --coverage "$RUN/coverage" --drift "$RUN/drift" \
+  --confirm "$RUN/confirm" --competition "$RUN/competition" \
+  --feedback "$RUN/feedback" --reloads "$RUN/reload" "$RUN/recovery" --chromium "$CHROMIUM"
+```
+
+The CLI preparation test uses all single-window development and qualification
+examples, then checks the same independent request under both goals. Plans
+are installed in a temporary directory. The overview reads previously audited
+outputs and embeds all graphics in `overview.html`. Re-run the overview command
+with `--verify` to check the page against the original data. The optional
+browser check switches all four baselines and compares each displayed saving
+with the individual rounds. Add
+`--paired "$RUN/paired-study" --live "$RUN/live" --release "$RUN/release"` to
+include the two-window comparison, live energy study and final five-arm run.
+Use `--duplicate "$RUN/duplicate"` to include the two repeated direct controls.
+Use `--repeat "$RUN/repeat" --text "$RUN/indexed"` for the repeated frozen
+control and text package. The optional `--client` flag accepts the raw
+external Swift consumer results from the portable kit. The portable kit also passes `--diagnostics` to
+include protected exits from the initial system decoder attempts. Browser checks
+are optional and use a local Chromium executable in offline mode.

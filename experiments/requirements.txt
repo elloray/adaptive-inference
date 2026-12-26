@@ -1,0 +1,9 @@
+# Optional experiments and integration tests on Apple silicon, Python 3.12
+coreai-core==1.0.0
+numpy==2.5.5
+psutil==7.2.2
+playwright==1.66.1
+torch==2.9.0
+transformers==5.12.1
+safetensors==0.7.0
+tokenizers==0.22.2

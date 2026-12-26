@@ -1,0 +1,236 @@
+# Native Swift API
+
+`AdaptiveInference` is a SwiftPM library for Apple silicon and macOS 27 or later. The package links the system Core AI, Metal, MPS, Accelerate, Core ML device discovery, CryptoKit and IOKit frameworks. Model discovery, verification, execution, dispatch and calibration run in Swift. No model or executable plugin is fetched.
+
+## Application entry
+
+```swift
+import AdaptiveInference
+import Foundation
+
+func recognize(model: URL, audio: URL) async throws -> String {
+    let recognizer = try await Adaptive.load(model: model, goal: .energy)
+    let result = try await recognizer.transcribe(Waveform(url: audio))
+    let decision = result.receipt.decision
+    print(decision.route, decision.calibrated, decision.reason)
+    return result.output.text
+}
+```
+
+Retain the returned `ModelHandle` across requests. It has typed operations for `call(FunctionInput)`, `generate(Prompt)` and `transcribe(Waveform)`. Calling the wrong operation throws. `Goal.performance` minimizes mean request time. `.energy` minimizes chip mJ per request. `.balanced` is an advanced objective using paired time × energy per round. An energy decision without usable measurement coverage is explicitly uncalibrated.
+
+Use `LoadOptions` to supply a trusted digest, choose a plan directory or a specific file, set an execution mode, or share a `ProgramStore` across model handles. A direct Core AI preference is `.system`, `.cpu` (CPU only), `.gpu` or `.ane`. The latter two express a preference. Core AI determines actual operation placement. An ordinary load never performs a hidden tuning sweep.
+
+| Mode | Dispatch |
+| --- | --- |
+| `.dynamic` | Use the matched plan, enforce admission and adapt to consistent degradation |
+| `.frozen` | Use the same plan and resource constraints without trial switches |
+| `.fixed(id)` | Select one explicitly registered route and report any failure |
+| CLI `transcribe --mode direct` | Call the speech runner directly without the engine, routing table or feedback |
+
+### Switching goals
+
+`Engine.run`, `ModelHandle.call`, `generate` and `transcribe` take an optional
+per-request `goal`. The original objective stays unchanged. Each goal has
+separate adaptation history for the same request class. A route that cannot
+start due to resource pressure can remain unavailable across goals. An
+override cannot move an active state, change the explicitly pinned route,
+or load a new plan. Reload explicitly to pick up a newly installed plan.
+
+## Package recognition
+
+| Source | Requirements | Initial uncalibrated execution |
+| --- | --- | --- |
+| `.aimodel` file or directory | Exposed function descriptions and compatible NDArrays | System default, or an explicit `preference` |
+| Directory with `adaptive-graph.json` | Named reference, equivalent stateless implementations, per-asset fingerprints | The manifest's reference |
+| Directory with `echo-model.json` | Verified ASR export, tokenizer, embedding scales, audio encoder and mutable decoder | System encoder, neural-engine decoder preference on hosts exposing one, greedy prefill |
+| Directory with `config.json` | Supported Qwen2 dense causal architecture, tokenizer and Safetensors file or shard index | Accelerate projections and paged CPU KV |
+
+The importer owns each architecture's semantics. An unsupported configuration throws. Treat model packages and calibration inputs as trusted application assets. Supply a separate digest pin to detect replacement. A checksum stored beside a file checks internal consistency only. The runtime checks paths, sizes and digests before loading. Keep the underlying files immutable throughout use.
+
+### A single program
+
+```swift
+let model = try await Adaptive.load(model: assetURL, goal: .performance)
+let call = try Evidence.read(FunctionCall.self, at: inputURL)
+let inference = try await model.call(call.materialize())
+let outputs = try inference.output.mapValues { try TensorValues($0) }
+```
+
+Applications with existing Core AI NDArrays should pass `FunctionInput("main", ["x": array])`. The optional JSON transport accepts `float16`, `float32`, `int32` and `uint16`. Shape and element count must agree. For a program taking a two-element vector named `x` a request looks like this.
+
+```json
+{"entry":"main","inputs":{"x":{"dtype":"float32","shape":[2],"values":[0.5,-1]}}}
+```
+
+`adaptive-inference inspect` reads public program summaries. `run MODEL CALL.json` returns named outputs. The automatic path accepts stateless functions. Use `Program` or `SequenceSession` for mutations.
+
+### A family of equivalent graphs
+
+An author can register prebuilt alternatives, including per-head attention, a static function derived from a dynamic graph, or a staged implementation of the same network. `adaptive-inference inspect FILE.aimodel` prints the fingerprint to use for each member. The family digest covers the exact manifest bytes. Example fields below use example digest names which must be replaced with actual digests.
+
+```json
+{
+  "version": 1,
+  "function": "classify",
+  "baseline": "whole",
+  "variants": [
+    {"id":"whole","asset":"model.aimodel","digest":"MODEL_DIGEST","entry":"whole","unit":"cpu"}
+  ],
+  "pipelines": [{
+    "id": "staged",
+    "stages": [
+      {"asset":"model.aimodel","digest":"MODEL_DIGEST","entry":"encode","units":["cpu","gpu","ane"]},
+      {"asset":"model.aimodel","digest":"MODEL_DIGEST","entry":"readout","units":["cpu","gpu"],
+       "bindings":{"features":"hidden"}}
+    ]
+  }]
+}
+```
+
+Each binding maps an input name in the next stage to an output of the preceding one. All boundaries must be complete, stateless and compatible in rank, type and dimensions. Each call waits for its result before handing NDArrays to the next function. Device-internal copying is opaque. The engine enumerates the allowed product, here six staged routes plus the whole graph. Pipeline length is bounded at 16, and the total family at 64 candidates. The reference is a single implementation. A family must have the same externally visible input and output contracts on each matching shape.
+
+Only a qualified function can compete for a particular request class. A broken optional function leaves a diagnostic in `FamilyWorkload.failures`. An invalid digest rejects the package. Explicit selection such as `--route staged/ane/cpu` does not substitute a different implementation. Use a dynamic reference if unseen lengths must remain executable.
+
+### An editable graph
+
+Use `TensorGraph` when the importer can supply the actual operations.
+For example, the following two projections can share a single product
+because they consume the same input. It takes no device directives to
+make the engine compare CPU projections, MPS projections, partial placements
+and one wider projection. Pass an initialized `MetalExecutor` to enable MPS.
+
+```swift
+func project(_ x: Matrix, left: Matrix, right: Matrix) async throws -> Matrix {
+    let graph = try TensorGraph(
+        inputWidth: x.columns,
+        steps: [
+            .init("lhs", .projection("a"), inputs: ["input"]),
+            .init("rhs", .projection("b"), inputs: ["input"]),
+            .init("sum", .add, inputs: ["lhs", "rhs"]),
+        ],
+        weights: ["a": left, "b": right],
+        metal: try? MetalExecutor())
+    let engine = try Adaptive.load(model: graph, goal: .performance)
+    return try await engine.run(x).output.tensor
+}
+```
+
+This example uses the uncalibrated `host` reference. Retain the graph, build
+a separate `CalibrationSet<Matrix>` for each shape, call `Calibrator.fit`
+with an output comparator such as `try $0.tensor.relativeError(to: $1.tensor) < 0.005`,
+then pass the plan to `Adaptive.load`. The [rewrite tests](../Tests/AdaptiveInferenceTests/RewriteTests.swift)
+exercise these calls and an independent FP64 attention reference. Short
+test windows check APIs only. Use full calibration windows for ranking.
+
+The planner identifies adjacent, unique projections sharing a source.
+Shared expressions take priority over packing duplicate weights.
+Projection fusion includes concatenating parameters and splitting the
+result in each measured request. `Output.fusedGroups` counts invoked groups.
+For attention the reference streams individual heads using up to 128
+queries per tile. The planner also considers all heads, two at a time,
+individual heads and 256- or 512-query tiles where they change the work.
+The last tile keeps every key. Causal visibility uses the global query
+offset. `maxScoreElements` bounds the temporary score array. A candidate
+that cannot fit does not enter calibration. Admission checks current
+available memory before submitting work. These are explicit storage checks.
+The OS may allocate additional buffers. `maxPlacements` limits the number
+of routes, including the host reference, to 16 by default.
+
+An importer can also supply `TensorGraph.Variant` for a prebuilt Core AI
+implementation, including an isolated region with one input and one output.
+A replacement must be contiguous and cannot hide an edge used elsewhere.
+The package does not synthesize Core AI assets from arbitrary Swift code.
+
+### Recurrent graphs
+
+A caller can register a family of recurrent graphs via `SequenceWorkload<Input,Value>`. Each `Variant` pairs an artifact and preference with a `SequenceSession.Contract`. The latter identifies the two entries, the maximum number of steps, native state names, recurrent ports and optional immutable prefill outputs. `begin` binds the prompt. `next` sees the completed outputs from the preceding step and returns the next bindings or `nil` for early termination. `finish` consumes the last outputs. The callbacks never need to export an opaque native state. Caller-supplied closures must not share mutable session data.
+
+Use a unique revision for the input adapter, classifier, and stop policy. The identity also covers program bytes, state contracts, entries and devices. Only enroll separately qualified artifacts. The generic recurrent loader blocks a mutable slice update with ANE or system selection before specialization. An optional candidate that fails to load is recorded in `failures`. Losing the reference aborts initialization. See the [non-language recurrence](../Tests/AdaptiveInferenceTests/SequenceTests.swift) and [causal layer](../experiments/Sequence/Inputs.swift).
+
+```swift
+let model = try await SequenceWorkload(
+    revision: "bindings-v1", baseline: referenceID, variants: implementations
+) { input in
+    RequestClass("iterative", shape: input.shape, expectedSteps: input.steps)
+}
+let plan = try await Calibrator.fit(model, sets: sets, power: meter,
+                                    excluded: model.failures) { value, reference in
+    equivalent(value.value, reference.value)
+}
+let engine = try Adaptive.load(model: model, goal: .energy, calibration: plan)
+let result = try await engine.run(input)
+```
+
+All choices are made before the first state write. The session, prefill, sequential waits and output conversion are part of the complete request cost. Per-stage timings are diagnostic. Only explicit portable state with a declared transition contract can cross devices.
+
+### Speech
+
+`Waveform` accepts non-empty finite samples or mono PCM16 WAV at 16 kHz. The current speech importer handles clips up to 30 seconds, with 800-frame encoder windows and immutable, quantized embedding weights. It recognizes the local Qwen3-ASR-1.7B export contract and its exposed decoder widths. Re-exporting the model with a different signature requires updating the importer.
+
+```sh
+"$BIN" transcribe "$MODEL" "$WAV" --mode direct --private --report default.json
+"$BIN" transcribe "$MODEL" "$WAV" --mode direct --decoder ane
+"$BIN" transcribe "$MODEL" "$WAV" --mode fixed --encoder cpu --decoder ane --prefill padded
+"$BIN" transcribe "$MODEL" "$WAV" --goal energy --mode dynamic --plan plan.json --private --report result.json
+```
+
+The first command asks for system defaults for both programs. Specializing a large decoder can exhaust memory on a small computer. Use the guarded experiment driver for new assets. The second explicitly pins the decoder preference. The scheduler can choose among encoder and prefill strategies within a compatible decoder family. It never relocates opaque decoder state. Each utterance allocates a fresh state from the real function descriptor. The CLI's `--private` suppresses output data. A receipt still contains timing, machine class, dimensions and route details. For public fixture verification with `transcribe` or `generate` only, `--token-fingerprint` includes a SHA-256 digest of all generated little-endian Int32 token IDs. It cannot be combined with `--private`. Treat a digest as linkable data.
+
+### Text
+
+`Prompt([1, 2, 3], maximum: 8)` operates on token IDs and returns `Generation` including tokens and prefill/decode times. The request class includes original prompt length and maximum decode steps after the first token. The engine has no access to the eventual stopping point. Dense implementations include `cpu/full`, `cpu/paged`, `cpu/fused` and `mps/paged`. MPS accelerates projections while attention and sampling stay on the host. Text generation accepts the supported tokenizer representation. Use token IDs when the tokenizer normalizer or text encoder is unsupported.
+
+Optional exported prefill/decode functions are listed in `programs/index.json` as objects with `name`, `preference` and `digest`. The latter binds the corresponding `programs/NAME/program.json`. Its model identity, prompt length, capacity, precision and asset fingerprint must match. A separately trusted weights pin also requires a trusted index pin. The graph owns its exact prompt class and maximum capacity. Only compatible classes enter comparison. The CLI accepts these pins through `--digest` and `--program-index-digest`. To check a specific exported route, pass its identifier from a qualified plan to `generate --route`. Supply no route to let the scheduler choose.
+
+## Calibration and failure handling
+
+```sh
+"$BIN" calibrate "$MODEL" sets.json --save plan.json
+"$BIN" plan measurements.json --save imported.json
+```
+
+Omit `--save` to install under the current identity. `plan` takes a plain `Calibration` measurement table. The on-disk plan adds a version and content checksum. Explicitly loading a bad or stale plan fails. An invalid automatic plan leaves the safe reference in use. `PlanDirectory` defaults to the current process's caches directory under `AdaptiveInference/plans`. For an isolated CLI test set `ADAPTIVE_PLAN_DIRECTORY`. This affects only the plan store. Library users pass a `PlanDirectory` in `LoadOptions`.
+
+Speech revision `speech-v2` adds a gate before timing. For each input class, compare the effective encoder rows to the system preference, excluding unused padding. Reject non-finite values, mismatched sizes and relative L2 of 0.005 or higher. Require exact agreement on generated token IDs too. Passing these tests qualifies a candidate on the supplied data. It cannot guarantee the same answer on every unseen utterance. Do not edit the revision on an old plan to migrate it. Repeat qualification with representative examples. `speech-v1` is only used in the experiments that reconstruct the earlier token-only study. `plan` can import a trusted measurement table. It validates consistency and cannot independently certify the provenance or numerical accuracy of external measurements.
+
+The calibration input is a JSON array with one object per request class. Each object supplies disjoint, representative `examples` and `qualification` arrays. Speech takes paths relative to the list file. Graphs take the request objects above. Text takes objects with `tokens` and `maximum`. Keep an additional independent group for final evaluation.
+
+```json
+[{"examples":["dev-a.wav","dev-b.wav"],"qualification":["check-c.wav"]}]
+```
+
+For energy, supply a live, trusted, timestamped log with `--power-file`. The CLI ignores earlier records, checks ordering and coverage, trims the first 300 and last 100 ms of each window and requires at least ten samples. The included experiment uses `macmon pipe -i 100` under an exclusive host lock. No meter is started by the library. Apps can supply a `Calibrator.Meter` instead. The framework times complete cycles in rotated order, with at least 12 warmups, 450 ms of warming and 2 s per timed window by default. Faster implementations can repeat more full cycles. Power is averaged per window, then multiplied by that window's mean ms. Scores use medians of matched rounds. When the measured reference is feasible, compare each candidate with that reference before minimizing cost. A replacement needs a cost median at least 3% lower (strictly below 97% of the reference), a majority of paired wins and a median paired reduction above both 3% and the median absolute deviation of the reductions. A noisy lowest median cannot hide a consistent alternative. If none pass, retain the reference.
+
+Calibration requires exact speech and generation token sequences. Native speech enrollment also compares the valid encoder embedding vectors with the reference at relative L2 below 0.005. Agreement on a few examples cannot certify a route for every utterance. Use a representative development set and keep an independent evaluation set. Graphs require matching keys, shapes, types and finite values, exact integers and relative L2 below 0.005 on floating outputs. Numerical mismatches are attached to a request class. Initialization and execution failures can exclude a whole route. A class with no measurements cannot inherit another class's result. The public calibration API runs trusted candidates in-process. Use the isolated qualification tools before registering experimental assets that could terminate the host.
+
+### When a power sample spans many requests
+
+The optional `ChipPowerLog` actor consumes an append-only, trusted JSONL file with UTC or offset-qualified fractional-second ISO 8601 `timestamp` and `chip_power` in watts. The client starts and stops its sampler independently. Existing records and a partial opening record are ignored. The log must stay open in place and the timestamps must increase. A measurement waits 220 ms for flushing, excludes 300 ms at the start and 100 ms at the end, and requires at least 2 seconds, ten observations and no gaps over 550 ms. If coverage is poor, discard the whole observation. Never substitute zero for missing energy.
+
+For ordinary calibration, pass `power: { try await reader.measure($0) }` to `Adaptive.calibrate`. To adjust a sequence of recurring, homogeneous batches, use a `Scheduler` and the same reader. Pick one qualified route and hold it through each window. Run complete independent requests, warm outside the window, count completed requests, wait for the last result and capture both the wall and monotonic clocks. This is the feedback step after one valid window.
+
+```swift
+let window = try Calibrator.Window(start: start, end: end, ms: elapsedMS, requests: count)
+let measured = try await reader.measure(window)
+controller.observe(decision, for: request, ms: window.meanMS, mj: measured.meanMJ(in: window))
+```
+
+This accounts for one observation. Await the reading before starting another window. Keep observations in submission order and keep power conditions, input mix, shape, state ownership and generation length consistent within a series. A system-wide power log cannot disambiguate concurrent users. A per-request `CumulativeEnergyMeter` is useful when a device supplies a reliable counter at request boundaries. Sparse wattage readings cannot replace such a counter. See `experiments/Sequence/Feedback.swift` for the measured window example and deterministic replay.
+
+## Extending the engine
+
+Implement `Workload` for a typed input and output. Declare an immutable `PlanIdentity` containing the content identity, implementation revision, current hardware profile and actual route definitions. Supply a safe baseline, `resident`, `classify`, `execute` and optionally `available(for:)` and `admit`. Assign each shape, phase and generation length a stable `RequestClass`. Do not include an expected answer in the decision key. The same `Adaptive.load(model:goal:mode:calibration:)` API works with application-defined workloads. `Calibrator.fit` accepts a task-specific equivalence check. The optional `screen` closure may reject a route for a specific request class before timing, for example on an intermediate-tensor error hidden by an unchanged label.
+
+A model may return `VariableWork` for a completed stage with approximately proportional per-unit time. Native calibration records the reference's mean actual units on examples, separately for each request class. A dynamic latency controller compares `elapsedMS - stageMS + stageMS * meanUnits / actualUnits` to the matched cost. The decision never depends on future output size. Invalid or missing observations for such a class are skipped. Older plans without this field use raw latency. The original duration remains in the receipt alongside optional `feedbackMS`. Unadjusted hardware energy measurements remain the only feedback for energy or EDP. Supply `LoadOptions.meter` or the generic overload's meter closure only for a trustworthy, cumulative reading in mJ.
+
+Use `Dataflow` for explicit dependencies, `TensorGraph` for editable projections and attention, and `RouteEstimate` for planning split costs. Include setup, transfers and temporary storage. A pure expression can be reused within a request on the same backend. A `CrossAttentionMemory` belongs to one source and set of weights. Replace it when either changes. `MemoryBudget` accounts for the live KV allocations, not the whole process.
+
+## Lifetime and recovery
+
+- `ProgramStore` deduplicates preparation, reports reuse and returns immutable handles. `specialize` requests the system specialization without loading a named function. `prime` resolves functions. Apple controls persistence of this cache. `ArtifactStore` publishes verified builder results separately under a content key. Only application-supplied closures build new artifacts.
+- Share a store explicitly to reuse handles across independent loads. A model handle keeps programs alive after LRU eviction. Calls on one program serialize across suspension points. A published asset, loaded function, route plan and mutable state have separate lifetimes.
+- An optional `MemoryBudget` can be shared across `LoadOptions.stateBudget`, `SequenceWorkload`, `SequenceSession` and explicit `Program.makeState(for:budget:)` calls. It covers retained state exposed by descriptors, logical text KV or allocated host pages. Framework-internal temporaries and the full process footprint are outside the budget. A replacement prefill reserves its state before releasing the previous prompt. Admission can fall back before dispatch. If a race consumes the last space afterwards, execution fails without replay.
+- Native states come from `Program.makeState(for:)`. A state can move between compatible functions of its owner. A failed submitted call poisons that state. Explicit KV can cross a declared compatible boundary. `SequenceSession` enforces prefill, reset and step limits.
+- Only a pre-dispatch `AdmissionFailure` can trigger immediate reselection. Explicit routes propagate the failure. A submitted inference is never replayed. A measured regression can trigger a trial after three consistent observations, with a noise margin and rollback. After a switch the controller waits for three consecutive usable observations. Three missing measurements during a trial end it without attributing a speedup. If a previously slow route recovers, it can be tried again after at least six valid observations on the replacement and a new sustained regression. A cumulative energy meter may be provided to the engine. Without one, energy mode uses the calibrated table and admission feedback.
+- Cache repair is opt-in. A matching cached ANE lookup failure across every entry is rechecked under a lock. A caller-supplied helper can prime in isolation, or an application can request targeted invalidation of an owned artifact. Active references may prevent deletion. Only one final reopen is attempted. The original error and action are retained. External assets, partial failures, resource errors and failed state writes never trigger an eviction.

@@ -1,0 +1,220 @@
+import CoreAI
+import Foundation
+
+public struct LoadOptions: Sendable {
+    public var digest: String?
+    public var programIndexDigest: String?
+    public var programStore: ProgramStore?
+    public var plan: URL?
+    public var plans: PlanDirectory
+    public var mode: ExecutionMode
+    public var preference: Preference?
+    public var budget: Int?
+    public var stateBudget: MemoryBudget?
+    public var meter: CumulativeEnergyMeter?
+
+    public init(
+        digest: String? = nil, programIndexDigest: String? = nil, programStore: ProgramStore? = nil,
+        plan: URL? = nil, plans: PlanDirectory = .init(),
+        mode: ExecutionMode = .dynamic, preference: Preference? = nil, budget: Int? = nil,
+        stateBudget: MemoryBudget? = nil, meter: CumulativeEnergyMeter? = nil
+    ) {
+        self.digest = digest
+        self.programIndexDigest = programIndexDigest
+        self.programStore = programStore
+        self.plan = plan
+        self.plans = plans
+        self.mode = mode
+        self.preference = preference
+        self.budget = budget
+        self.stateBudget = stateBudget
+        self.meter = meter
+    }
+}
+
+/// A prebuilt graph can expose one or more named functions. Stateful entries
+/// require an explicit ProgramState on the same Program and are never rerouted.
+public struct FunctionInput: Sendable {
+    public let entry: String
+    public let tensors: [String: NDArray]
+    func request(ordered names: [String]) throws -> RequestClass {
+        var shape = [Int]()
+        for name in names {
+            let value = try tensors.tensor(name)
+            shape.append(value.shape.count + 1)
+            shape += value.shape
+        }
+        return RequestClass("function/" + entry, shape: shape)
+    }
+
+    public init(_ entry: String, _ tensors: [String: NDArray]) {
+        self.entry = entry
+        self.tensors = tensors
+    }
+}
+
+public struct CoreWorkload: Workload {
+    public let identity: PlanIdentity
+    public let baseline = Preference.system.rawValue
+    public let resident: Set<String>
+    public var availableRoutes: Set<String> { resident }
+    public let summary: ProgramSummary
+    private let handles: [String: Program]
+    public let loadFailures: [String: String]
+    public let loading: [String: ProgramLoading]
+
+    public static func identity(for artifact: Artifact) throws -> PlanIdentity {
+        let variants = Preference.allCases.map { unit in
+            Route(unit.rawValue, stages: [.init("graph", on: .coreAI(unit))])
+        }
+        return try PlanIdentity(model: artifact.digest, revision: "program-1", routes: variants)
+    }
+
+    public init(
+        _ asset: Artifact, preferences: Set<Preference>, optional: Set<Preference> = [],
+        store: ProgramStore? = nil
+    ) async throws {
+        try asset.verify()
+        try require(!preferences.isEmpty, "no model preferences")
+        summary = asset.summary
+        try summary.checkStateless()
+        identity = try Self.identity(for: asset)
+        var programs = [String: Program]()
+        var failures = [String: String]()
+        var details = [String: ProgramLoading]()
+        let pool = try store ?? ProgramStore()
+        for unit in preferences.sorted(by: { $0.rawValue < $1.rawValue }) {
+            do {
+                let pair = try await pool.open(asset, preference: unit)
+                programs[unit.rawValue] = pair.program
+                details[unit.rawValue] = pair.loading
+            } catch is CancellationError { throw CancellationError() } catch {
+                guard optional.contains(unit) else { throw error }
+                failures[unit.rawValue] = String(describing: error)
+            }
+        }
+        try require(!programs.isEmpty, "no usable program")
+        loadFailures = failures
+        loading = details
+        handles = programs
+        resident = Set(handles.keys)
+    }
+
+    public func classify(_ input: FunctionInput) throws -> RequestClass {
+        guard let entry = summary.entries.first(where: { $0.name == input.entry }), entry.states.isEmpty,
+            Set(entry.inputs) == Set(input.tensors.keys)
+        else {
+            throw AdaptiveError("unknown entry, stateful entry or incorrect tensor names")
+        }
+        return try input.request(ordered: entry.inputs)
+    }
+
+    public func available(for request: RequestClass) async -> Set<String> {
+        let entry = String(request.phase.dropFirst("function/".count))
+        return resident.filter { handles[$0]?.descriptors[entry] != nil }
+    }
+
+    public func execute(_ input: FunctionInput, route: String) async throws -> [String: NDArray] {
+        guard let handle = handles[route] else { throw AdmissionFailure.unavailable }
+        return try await handle.run(input.entry, inputs: input.tensors)
+    }
+}
+
+public enum ModelHandle: Sendable {
+    case speech(Engine<SpeechWorkload>)
+    case text(Engine<TextWorkload>)
+    case graph(Engine<CoreWorkload>)
+    case family(Engine<FamilyWorkload>)
+
+    public func transcribe(_ waveform: Waveform, goal: Goal? = nil) async throws -> Inference<Transcript> {
+        guard case .speech(let engine) = self else { throw AdaptiveError("this model has no speech input") }
+        return try await engine.run(waveform, goal: goal)
+    }
+
+    public func generate(_ prompt: Prompt, goal: Goal? = nil) async throws -> Inference<Generation> {
+        guard case .text(let engine) = self else { throw AdaptiveError("this model has no token input") }
+        return try await engine.run(prompt, goal: goal)
+    }
+
+    public func call(_ function: FunctionInput, goal: Goal? = nil) async throws -> Inference<[String: NDArray]>
+    {
+        switch self {
+        case .graph(let engine): return try await engine.run(function, goal: goal)
+        case .family(let engine): return try await engine.run(function, goal: goal)
+        default: throw AdaptiveError("expected a Core AI function")
+        }
+    }
+}
+
+extension Adaptive {
+    /// Select a built-in importer by its public contract. External importers can
+    /// register arbitrary typed Workloads via the generic overload of load.
+    public static func load(
+        model directory: URL, goal: Goal = .performance,
+        options: LoadOptions = .init()
+    ) async throws -> ModelHandle {
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let files = FileManager.default
+        if root.pathExtension == "aimodel" {
+            let artifact = try Artifact.open(root, expectedDigest: options.digest)
+            let identity = try CoreWorkload.identity(for: artifact)
+            let plan = try options.plans.load(for: identity, explicit: options.plan)
+            let mode = options.preference.map { ExecutionMode.fixed($0.rawValue) } ?? options.mode
+            let units: Set<Preference>
+            if case .fixed(let id) = mode, let unit = Preference(rawValue: id) {
+                units = [unit]
+            } else {
+                units = Set(plan?.qualified.compactMap(Preference.init(rawValue:)) ?? [.system])
+            }
+            let optional = units.contains(.system) ? units.subtracting([.system]) : []
+            let model = try await CoreWorkload(
+                artifact, preferences: units, optional: optional, store: options.programStore)
+            return try .graph(
+                load(model: model, goal: goal, mode: mode, calibration: plan, meter: options.meter))
+        }
+        if files.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
+            return try await openFamily(root, goal: goal, options: options)
+        }
+        if files.fileExists(atPath: root.appending(path: "echo-model.json").path) {
+            let package = try QwenASR(at: root, trustedDigest: options.digest)
+            return try await .speech(loadSpeech(package, goal: goal, options: options))
+        }
+        if files.fileExists(atPath: root.appending(path: "config.json").path) {
+            try require(options.preference == nil, "select a registered text route")
+            let model = try await openText(at: root, options: options)
+            let plan = try options.plans.load(for: model.identity, explicit: options.plan)
+            return try .text(
+                load(model: model, goal: goal, mode: options.mode, calibration: plan, meter: options.meter))
+        }
+        throw AdaptiveError(
+            "unknown model package. Expected a registered workload, a supported configuration or an .aimodel")
+    }
+
+    public static func loadSpeech(_ package: QwenASR, goal: Goal, options: LoadOptions = .init()) async throws
+        -> Engine<SpeechWorkload>
+    {
+        let host = HardwareProfile.current()
+        // The large stateful asset has a single owner. Prefer the compact neural
+        // engine variant when available, unless an explicit decoder was requested.
+        let decoder = options.preference ?? (host.neuralEngines > 0 ? .ane : .system)
+        let baseline = SpeechRoute(encoder: .system, decoder: decoder)
+        let routes = SpeechRoute.candidates(decoder: decoder)
+        let identity = try SpeechWorkload.identity(for: package, routes: routes)
+        let plan = try options.plans.load(for: identity, explicit: options.plan)
+        let selected: Set<String>
+        if case .fixed(let fixed) = options.mode {
+            try require(routes.contains { $0.id == fixed }, "unknown speech route or wrong decoder")
+            selected = [fixed]
+        } else {
+            selected = plan?.qualified ?? [baseline.id]
+        }
+        let units = Set(routes.filter { selected.contains($0.id) }.map(\.encoder))
+        let optional = units.contains(.system) ? units.subtracting([.system]) : []
+        let runner = try await SpeechRunner(
+            package, encoders: units, decoder: decoder, optional: optional,
+            store: options.programStore, stateBudget: options.stateBudget)
+        let workload = try SpeechWorkload(runner: runner, candidates: routes, baseline: baseline)
+        return try load(
+            model: workload, goal: goal, mode: options.mode, calibration: plan, meter: options.meter)
+    }
+}

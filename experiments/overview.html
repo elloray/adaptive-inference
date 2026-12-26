@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline';style-src 'unsafe-inline'">
+<title>Adaptive · Apple 芯片上的推理与调度</title>
+<style>
+:root{color-scheme:light;--ocean:#005d50;--ink:#172e3b;--soft:#516674;--paper:#f8f8f5;--line:#cbd6d6;--rust:#994220}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.68 system-ui,-apple-system,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+header,main,footer{margin:auto;width:min(1160px,93%)}header{border-top:6px solid var(--ocean);padding-top:2rem}
+nav,.controls{display:flex;flex-wrap:wrap;gap:.7rem 1.4rem;align-items:end;margin:1.2rem 0}nav{justify-content:space-between}
+a{color:var(--ocean);text-underline-offset:.2rem}h1,h2,h3,p{margin:0 0 .7em}h1{font-size:clamp(1.85rem,3.8vw,3rem);line-height:1.2;letter-spacing:-.03em}h2{font-size:1.4rem}h3{font-size:1.05rem}
+section{margin:2rem 0;border-top:1px solid var(--line);padding-top:1.3rem}
+.sub,footer,small{font-size:.875rem;color:var(--soft)}.eyebrow{font:650 .83rem/1.6 ui-monospace,monospace;letter-spacing:.07em;color:var(--ocean)}
+label{display:grid;gap:.2rem;color:var(--soft);font-size:.86rem}select{font:inherit;font-weight:600;font-size:.95rem;background:white;border-radius:4px;padding:.42rem .7rem;border:1px solid #99aeaf;color:var(--ink);min-width:9rem}
+select:focus-visible,a:focus-visible{outline:3px solid #008574}
+.summary{display:grid;grid-template-columns:repeat(3,1fr);margin:1.5rem 0;gap:1.5rem}
+.summary small{display:block}.summary .higher{color:var(--rust)}
+.summary>div{border-top:2px solid var(--ocean);padding-top:.7rem}.number{font-size:2.05rem;font-weight:620;letter-spacing:-.04em}
+.note{padding:.75rem 1rem;margin:1rem 0;background:#e6f1ee;border-left:3px solid var(--ocean)}
+.warn{background:#f9eee8;border-left-color:var(--rust)}
+.grid{overflow:auto;margin:.65rem 0 1.15rem}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:.89rem;text-align:right}
+th,td{padding:.65rem .6rem;border-bottom:1px solid var(--line)}th{font-size:.8rem;color:var(--soft)}th:first-child,td:first-child{text-align:left}
+tbody tr[data-focus]{background:#e8f1ee}td small{font-size:.78rem}td:first-child{font-weight:550}
+.scale{height:11px;width:clamp(100px,13vw,162px);background:#e9eeee;position:relative}
+.bar,.range{position:absolute;left:0;top:0;height:100%;background:#76ada4}.range{background:var(--ink);height:3px;top:4px;min-width:1px}
+.compare{display:grid;grid-template-columns: minmax(0,2fr) minmax(235px,1fr);align-items:center;margin:1.55rem 0 1.15rem;gap:1.5rem}
+#frontier{width:100%;display:block;touch-action:pan-y}#frontier text{font:13px system-ui;fill:var(--soft)}
+#frontier .point{cursor:pointer;transition:opacity .15s}#frontier .point:hover{stroke-width:3}
+#pointInfo{font-size:1.25rem;font-weight:600;line-height:1.45;margin:.8rem 0 .45rem}
+.legend{display:flex;flex-wrap:wrap;gap:.45rem 1rem;margin-top:.7rem;font-size:.81rem}
+.legend span{font-weight:550}.curve{min-width:0}
+.trade select{max-width:100%;width:100%}.trade p{overflow-wrap:anywhere}
+@media(max-width:850px){.compare{grid-template-columns:1fr;gap:.9rem}.trade{grid-row:1}}
+.better{color:var(--ocean)}.worse{color:var(--rust)}
+details{margin:1rem 0}summary{cursor:pointer;color:var(--ocean)}pre,footer{overflow-wrap:anywhere;white-space:normal}pre{white-space:pre-wrap;font:13px/1.6 ui-monospace,monospace}
+footer{padding:1rem 0 3rem}footer a{margin-right:1rem}
+@media(max-width:670px){.eyebrow{font-size:.72rem;letter-spacing:.04em}h1{text-wrap:balance}.grid{scrollbar-width:thin}body{font-size:14px}.summary{grid-template-columns:1fr;gap:.6rem}.number{font-size:1.65rem;display:inline;margin-right:.8rem}.summary small{display:block}.controls,nav{gap:.65rem}header{padding-top:1.2rem}td,th{padding:.5rem}td:first-child,th:first-child{position:sticky;left:0;z-index:1;background:var(--paper)}tr[data-focus] td:first-child{background:#e8f1ee}}
+.mobile-hint{display:none} th:first-child,td:first-child{position:sticky;left:0;background:var(--paper);z-index:1}
+tr[data-focus] td:first-child{background:#e8f1ee}
+.grid:focus-visible{outline:2px solid var(--ocean);outline-offset:3px}
+@media(max-width:670px){.mobile-hint{display:block;color:var(--soft);font-size:.8rem}th:first-child,td:first-child{max-width:36vw;overflow-wrap:anywhere;white-space:normal;box-shadow:1px 0 var(--line);line-height:1.45}}
+</style>
+<header>
+<nav><div class="eyebrow">ADAPTIVE / APPLE SILICON &nbsp;·&nbsp; FIELD REPORT</div><div><a href="index.html">语音原始实验</a>　<a href="long/index.html">长录音补测</a></div></nav>
+<h1>自动调度能省多少？</h1>
+<p id="setup"></p>
+<div id="cards" class="summary"></div>
+<p class="note warn">全系统默认的解码器在设备特化阶段触发本机资源保护。下文语音直连参考采用系统默认编码器和 ANE 偏好解码器。没有全默认成绩，不能把差异归为相对全默认 Core AI 的提升。</p>
+<details id="failures" hidden><summary>查看全默认路径的资源保护记录</summary>
+<p>四次尝试在计时前中止。读数是从进程启动到中止的采样峰值，交换空间增长为全系统值。不能据此推算完成加载所需的确切内存。只做设备特化的一次也单列。</p>
+<div class="grid"><table id="stops"></table></div></details>
+</header>
+<main>
+<section>
+<h2>01　真实语音转写 · 五组对照</h2>
+<p class="sub">每次从内存中的 PCM 开始，到取得完整文本为止。以每轮平均耗时和每轮芯片能耗取三轮中位数。短线表示范围。节省百分比逐轮配对后再取中位数，正值表示减少。</p>
+<div class="controls">
+<label>复测集合<select id="dataset"><option value="release">最终复核 · dev-other</option><option value="transfer">独立验证 · dev-clean</option><option value="corrected">同计划 · 逐候选筛选复测</option><option value="strict">向量门槛 · 首次原生评估</option><option value="natural">初版 · 仅校验 token</option><option value="coverage">原始录音 · 扩充计划后</option><option value="longer">拼接长录音 · 单独复测</option></select></label>
+<label>优化目标<select id="goal"><option value="performance">性能优先</option><option value="energy">能耗优先</option></select></label>
+<label>计算节省时对照<select id="baseline"><option value="reference">直连参考</option><option value="manual">人工固定直连</option><option value="fixed">框架固定</option><option value="frozen">冻结自动</option></select></label>
+</div>
+<p id="scope" class="sub"></p>
+<p class="mobile-hint">左右滑动表格可查看全部指标。</p>
+<div class="grid"><table id="speech"></table></div>
+<p class="note" id="takeaway" aria-live="polite"></p>
+<div id="native"><p id="cost"></p>
+<details><summary>查看首次运行和转写各阶段</summary>
+<p id="opening" class="sub"></p>
+<div class="grid"><table id="stages"></table></div>
+<p class="sub">阶段值为每轮请求均值的中位数，单位 ms。特征包含分窗，解码包含取回文字。调度只对通过框架运行的组计时。各列有不同的计时边界，单独取中位数后相加可能与完整耗时有差异。</p>
+</details>
+<details><summary>按编码窗口数查看平均延迟和实际选择</summary>
+<div class="grid"><table id="shapes"></table></div>
+<p class="sub">列出这组录音各长度的三轮平均延迟中位数，路线统计覆盖三轮。混合长度的功率窗只提供整组能耗。准备成本用包住整个校准命令的采样区间，包含采样器的首尾余量。按时间积分芯片功率，再除以同轮配对的每请求绝对节省量中位数，估算能耗收回点。时间同理。</p></details></div>
+<details><summary>逐轮看延迟和能耗的配对差异</summary>
+<div class="grid"><table id="rounds"></table></div>
+<p class="sub">每个格子来自一次完整的计时窗口。对应轮次共用同一批输入和次序。以每一轮的对照值分别为分母计算节省，再取三轮中位数。与先分别取中位数再相除的结果可能方向相反。</p>
+</details>
+<details><summary>查看实际选择、功率和计划身份</summary><div class="grid"><table id="routes"></table></div><pre id="plans"></pre></details>
+<h3>正确性和泛化</h3>
+<p id="selection" class="note"></p>
+<div id="generalizations" hidden>
+<p>分别选取两组从未参与校准的说话人，每人一条录音。下表均用各组自己的直连参考和预先固定的直接路线。每项均为同轮节省的中位数，负值表示开销增加。</p>
+<div class="grid"><table id="generalization"></table></div>
+<p id="confirmation" class="sub"></p>
+<div id="duplicate-energy" hidden>
+<h3>重复同一条路线，能耗会差多少？</h3>
+<p id="duplicate-context"></p>
+<div class="grid"><table id="duplicate-summary"></table></div>
+<p class="sub">每轮对照取两次相同直连的平均能耗。重复差异用两次之差的绝对值除以均值。动态组至少要赢 8 轮，节省中位数要同时超过 3%、中位绝对偏差和对照的重复差异中位数，延迟中位损失还要小于等于 3%。</p>
+<div class="controls"><label>查看十轮重复实测<select id="duplicate-choice"><option value="reference">直连参考</option><option value="manual">人工固定直连</option></select></label></div>
+<div class="grid"><table id="duplicate-trace"></table></div>
+<p class="sub" id="duplicate-note" aria-live="polite"></p>
+</div>
+</div>
+<p id="validation"></p>
+<div class="grid"><table id="check"></table></div>
+<p class="sub">相对 L2 只检查解码器实际消费的向量。设备偏好列覆盖全部输入，未入选的路线也计入。系统偏好这一行是重复调用的一致性检查。资格按长度和路线分别判定，实测芯片功耗无法说明每个算子在哪块硬件运行。</p>
+<p>当前版本保留了早期实验出现的反例。早期只比较 token，有一条路线在小规模校准后输出的文字发生了变化。当前版本也检查编码器的中间数值。切换复测集合可以逐组比较。</p>
+<p>人工固定只使用校准集选定。框架固定运行相同路线。冻结组按输入形状查表，动态组还能根据资源和运行情况重新选择。所有候选共享同一份现有量化权重。比较完整 token 序列。能耗目标使用校准窗口的实测值，语音复测没有接入逐请求在线电表。</p>
+</section>
+<section>
+<div id="followup" hidden>
+<h2>追加验证 · 双窗口语音的节能判据</h2>
+<p id="paired-design" class="sub"></p>
+<p id="paired-result" class="note"></p>
+<div class="grid"><table id="paired-summary"></table></div>
+<details><summary>查看六轮次序和能耗</summary>
+<div class="grid"><table id="paired-rows"></table></div>
+<p class="sub">每轮使用同一批录音顺序，三种方式各启一个独立进程。取六轮逐轮配对的节省比例中位数。六轮至少五轮省电，中位节省须严格超过 3% 和中位绝对偏差，中位延迟退化不得超过 3%。</p>
+</details>
+<p id="paired-accuracy"></p>
+<p class="sub">这次对照专门检验双窗口的选择。其他长度、完整五组、冻结计划及上面的新说话人测量不受本次结果影响。录音来自 LibriSpeech，V. Panayotov 等，2015，OpenSLR 12，CC BY 4.0。只抽样和无损解码，报告不含音频。</p>
+</div>
+</section>
+<section>
+<h2>02　在线反馈 · 是设备变慢，还是工作量增加？</h2>
+<p>同一输入类别内，先处理较短的录音，再连续处理较长的录音，最后回到短录音。重复顺序只按输入时长确定。没有注入延时、修改系统时间或模拟设备负载。</p>
+<div class="grid"><table id="feedback"></table></div>
+<p class="note" id="observation"></p>
+<p class="sub">校正组仅在请求结束后，将实测解码时间按已完成步数换算到校准集平均步数。其余阶段保持原值。表中列出真实整次测量。原始组和校正组重用同一开销表。两者只差校准集平均步数这个字段。</p>
+<details><summary>查看实际切换轨迹和较早的复现实验</summary><pre id="timeline"></pre></details>
+</section>
+<section>
+<h2>03　因果 Transformer 单层 · 计划与独立复测</h2>
+<p id="context"></p>
+<div class="controls">
+<label>实验轮次<select id="run"><option value="decoder">首轮 · 3 轮各 2 秒以上</option><option value="confirm">复核 · 5 轮各 6 秒以上</option></select></label>
+<label>生成步数<select id="steps"><option value="16">16 步</option><option value="1">1 步</option></select></label>
+<label>优化目标<select id="target"><option value="energy">能耗优先</option><option value="performance">性能优先</option></select></label>
+<label>耗时拆分<select id="phase"><option value="ms">完整请求</option><option value="prefillMS">预填</option><option value="firstMS">第一次解码</option><option value="decodeMS">全部解码步</option><option value="estimateMS">按首步推算</option></select></label>
+</div>
+<p id="decisions" class="note"></p>
+<div class="compare">
+<div class="curve">
+<svg id="frontier" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="每条路线的完整请求延迟和能耗。左下方的点更快、更省电。数据也在下方表格。"></svg>
+<div class="legend"><span style="color:#005d50">● ANE 偏好</span><span style="color:#35619a">● GPU 偏好</span><span style="color:#744687">◆ 冻结</span><span style="color:#ac4315">■ 自动反馈</span></div>
+</div>
+<div class="trade"><label>选择路线或点选图中标记<select id="featured"></select></label>
+<p id="pointInfo" aria-live="polite"></p><p id="pointRange" class="sub"></p>
+<p class="sub">左侧延迟更小，下方能耗更低。两个轴均使用对数刻度。点表示完整请求两项指标各自的中位数，可能来自不同轮次。相同路线的多次测量也会有差异。</p>
+</div></div>
+<p id="frozen-cost" class="note"></p>
+<details><summary>逐轮对比冻结组和动态组</summary><div class="grid"><table id="compared"></table></div>
+<p class="sub">每轮输入与整组请求相同，执行顺序轮换。自动选择的计数表示每条路线实际完成的请求数。这里没有在线功率反馈，后文另测。</p></details>
+<div class="grid"><table id="layer"></table></div>
+<p class="sub">完整请求包含路由、输入绑定、创建会话、预填、每步等待、状态写入与读取最后一个查询。各图使用同一份提前生成的输入张量。拆分耗时是请求内部诊断值。能耗和 P95 均按完整请求报告。首步推算只用于比较，不能替代整个请求。</p>
+<details><summary>查看 CPU、GPU、ANE 通道均值和校准文件摘要</summary><div class="grid"><table id="watts"></table></div><pre id="seal"></pre></details>
+</section>
+<section>
+<div id="window-feedback" hidden>
+<h2>功率反馈 · 连续 12 轮与冻结计划对照</h2>
+<p id="live-text" class="sub"></p>
+<div class="grid"><table id="live-summary"></table></div>
+<details><summary>查看上方所选计划和步数的每轮独立决策</summary>
+<div class="grid"><table id="live-track"></table></div>
+<p class="sub">一次反馈对应至少 5 秒的同类请求。整窗固定路线，完成后由 Swift 读取日志，更新之后的选择。每次新请求有独立状态。对照组也等待采样，不修改选路。测量时间不含读表等待。结果单独报告，不计入语音五组或前面的逐请求试验。</p>
+</details>
+<div id="repeat" hidden>
+<h3>重复基线 · 同一方案再跑一次，差多少？</h3>
+<p id="repeat-memo" class="sub"></p>
+<div class="grid"><table id="repeat-summary"></table></div>
+<details><summary>核对当前计划和步数的 12 组三次读数</summary>
+<div class="grid"><table id="repeat-track"></table></div>
+<p class="sub">每轮用两次冻结读数的算术平均作基准，两者差值的绝对值除以该平均即为重复差。判为有明确选路收益，要求真实发生过换路，至少十轮节能，节能中位数大于 3%、中位绝对偏差和重复差的中位数，延迟中位损失不超过 3%。该筛选只适用于这项复核。</p>
+</details>
+</div>
+<div id="shared-power" hidden>
+<h3>增加用时核对，能避免多少次误切换？</h3>
+<p id="shared-memo" class="sub"></p>
+<div class="grid"><table id="shared-summary"></table></div>
+<details><summary>查看上方所选计划和步数的每轮功率反馈</summary>
+<div class="grid"><table id="shared-track"></table></div>
+<p class="sub">两次冻结、原反馈、加用时核对这四组按位置轮换。对原反馈和冻结均值分别计算同轮节省。无选路差异时，即使能耗读数下降也无法证明新方法有效。判断能否确认改善使用前一节同样的十轮、波动和延迟约束。</p>
+</details>
+</div>
+</div>
+</section>
+<section>
+<h2>04　两个真实会话共享状态预算</h2>
+<p id="competition"></p><div class="grid"><table id="memory"></table></div>
+<p class="sub">这组只验证系统行为。计入显式保留的历史、原生状态的描述符大小与填充。临时工作区、编译缓存、权重和系统内部开销不计入这项应用预算。</p>
+</section>
+<section>
+<h2>05　1024 token 编码 · 特化重载与变体</h2>
+<p>同一原图在独立进程中重新打开。系统特化命中和框架句柄重用分别记录。损坏命中的恢复路径通过额外故障注入验证。</p>
+<div class="grid"><table id="cache"></table></div>
+<p id="outcome" class="note"></p>
+<div class="grid"><table id="encoder"></table></div>
+<p class="sub">编码图的时间和能耗来自校准窗口。另用独立输入、独立进程检查强制图与自动选择的输出。此表没有测量 Qwen3-ASR 的编码器。</p>
+</section>
+<section>
+<div id="integration" hidden>
+<h2>06　从应用入口验证</h2>
+<div id="external" hidden>
+<h3>独立 Swift 客户端</h3>
+<p>以外部应用身份导入 Swift 包。每个新进程先按参考配置调用，再在临时目录安装已校准的计划，按目标重新加载并共享解码器。删除临时计划后，同一个句柄仍能逐请求切换目标并保持完整 token 一致。另有一次非语言图的独立输出检查。</p>
+<div class="grid"><table id="client-trace"></table></div>
+<p class="sub">这组用来检查应用调用和复用。每次只有一个请求，不能作为稳态性能对照。内存命中时，特化来源描述首次打开该句柄的情况。</p></div>
+<div id="text-entry" hidden>
+<h3>独立语言模型 · 复用同一调度器</h3>
+<p>两层微型 Qwen2，使用同一份参数。通过命令行校准 CPU、MPS 和四种 Core AI 偏好。下表均为校准结果，保留输入只检查实际选路和正确性。微型模型计时受调用开销影响，不能外推到语音模型或大型语言模型。</p>
+<div class="controls"><label>提示长度<select id="indexed-length"><option>8</option><option>32</option></select></label></div>
+<p class="note" id="indexed-notes"></p>
+<div class="grid"><table id="indexed"></table></div><p class="sub" id="text-proof"></p>
+</div></div>
+</section>
+<section>
+<h2>复核方法</h2>
+<p>每组预热至少 12 次且至少 450 ms，正式窗口至少 2 秒。主实验三轮，单层解码另做五轮复核。串行执行并轮换组次。macmon 每 100 ms 记录一次。去掉每窗头 300 ms 和尾 100 ms，至少保留 10 个采样。每轮芯片均功率 W 乘以同一轮平均耗时 ms 得 mJ / 次。未扣空闲功耗。功率包含后台活动。各通道只能辅助判断硬件活动。</p>
+<p>新说话人验证使用 LibriSpeech dev-clean、test-other 和 dev-other（V. Panayotov、G. Chen、D. Povey、S. Khudanpur，2015，CC BY 4.0，OpenSLR 12）。用固定编号哈希抽取每位说话人的一个片段，解码为单声道 PCM。原始语音研究用 LibriSpeech test-clean 和三个公开中文片段。未在报告中嵌入内容。详细来源见实验说明。</p>
+<p>结果仅适用于本机、对应系统软件、输入分布和候选集合。偏好允许系统回退。单层图结果不能推算为完整模型成绩。最小与最大值描述实际波动，不能解释成统计置信区间。扩充计划与反馈测试为事后复核，复用了留出录音。</p>
+</section>
+</main>
+<footer><a href="overview.json">总览 JSON</a><a href="index.html">语音主实验与逐轮读数</a><a href="long/index.html">长录音与逐轮读数</a></footer>
+<script>
+"use strict";
+const d=/*DATA*/null, $=id=>document.getElementById(id), txt=(id,t)=>{$(id).textContent=t};
+const fmt=(n,dec=2)=>Number(n).toFixed(dec), pct=n=>(n>0?"+":"")+fmt(n)+"%", range=v=>fmt(v.min)+" – "+fmt(v.max);
+const el=(tag,content)=>{const a=document.createElement(tag);if(content!=null)a.textContent=content;return a};
+const note=(value,caption,small)=>{const a=el("div"),v=el("div",fmt(Math.abs(value))+"%");v.className="number"+(value<0?" higher":"");a.append(v,el("strong",caption+(value<0?"增加":"减少")),el("small",small));return a};
+const style=n=>{const v=el("span",pct(n));v.className=n>=0?"better":"worse";return v};
+function chart(v,max){
+ const box=el("div");box.className="scale";
+ const bar=el("div"),line=el("div");bar.className="bar";line.className="range";
+ bar.style.width=v.median/max*100+"%";line.style.left=v.min/max*100+"%";line.style.width=(v.max-v.min)/max*100+"%";
+ box.append(bar,line);return box;
+}
+function table(id,head,rows){
+ const t=$(id),h=el("thead"),tr=el("tr"),b=el("tbody");
+ for(const label of head)tr.append(el("th",label));h.append(tr);
+ for(const [active,...values] of rows){
+   const line=el("tr");if(active)line.dataset.focus="true";
+   for(const v of values){const td=el("td");td.append(v);line.append(td)}b.append(line);
+ }
+ t.replaceChildren(h,b);
+}
+const arms=["reference","manual","fixed","frozen","dynamic"];
+const names={reference:"直连参考",manual:"人工固定直连",fixed:"框架固定",frozen:"冻结自动",dynamic:"动态自动",raw:"按原始耗时"};
+const entry=(s,a,g)=>s.groups.find(r=>r.arm===a&&r.goal===g),counts=x=>Object.entries(x).map(([k,v])=>k+" × "+v).join("　");
+const N=d.natural;
+if(!d.release)$("dataset").querySelector('option[value="release"]').remove();
+if(!d.corrected)$("dataset").querySelector('option[value="corrected"]').remove();
+function qualification(){
+ const all=d.checks, s=d.transfer, ref=s.accuracy.routes[s.accuracy.reference];
+ if(d.release){
+  const final=d.release;
+  $("generalizations").hidden=false;
+  table("generalization",["公开语料","人数","正式请求","词错率","对直连耗时","对直连能耗","对固定耗时","对固定能耗"],[s,final].map((r,i)=>{
+   const p=entry(r,"dynamic","performance"),e=entry(r,"dynamic","energy"),a=r.accuracy.routes[r.accuracy.reference];
+   return [i===1,i?"dev-other":"dev-clean",r.speakers,r.calls,fmt(100*a.errors/a.words)+"%",style(p.gains.reference.ms.median),style(e.gains.reference.mj.median),style(p.gains.manual.ms.median),style(e.gains.manual.mj.median)];
+  }));
+  txt("confirmation","最终复核使用 dev-other 的 "+fmt(final.seconds,1)+" 秒英文朗读，校准文件未变。"+(final.unanimous?"根据双窗口独立对照结果启用新的配对判据。":"保留原有控制器。")+"新一轮所有预热、正式请求与直接参考的完整 token 均一致。系统和 GPU 偏好编码向量通过独立复核。");
+ }
+ if(d.corrected){
+   const first=entry(d.strict,"dynamic","energy"), now=entry(d.corrected,"dynamic","energy");
+   txt("selection","在相同原保留集和计划下，初次节能决策为 "+counts(first.routes)+"，相对同轮直连节省 "+pct(first.gains.reference.mj.median)+"。逐候选筛选复测为 "+counts(now.routes)+"，相对同轮直连节省 "+pct(now.gains.reference.mj.median)+"。两次使用独立计时窗口。");
+ }else $("selection").hidden=true;
+ txt("validation","下方编码向量表覆盖较早的三组数据。dev-clean 有 "+s.speakers+" 位新说话人的 "+fmt(s.seconds,1)+" 秒英文朗读，沿用同一份校准计划和人工选择。"+s.calls+" 次正式转写与直接参考的完整 token 一致。参考词错率 "+fmt(100*ref.errors/ref.words)+"%（"+ref.errors+" / "+ref.words+"）。有效向量复核覆盖 "+all.rows+" 条原始、拼接和新录音，入选偏好通过 "+all.checked+" 次检查。");
+ table("check",["编码偏好","复核次数","最大相对 L2","达到或超过 0.005","新说话人超限"],["system","cpu","gpu","ane"].map(unit=>{
+  const by=all.summary.filter(x=>x.unit===unit),count=rows=>rows.reduce((n,r)=>n+r.above,0);
+  return [false,unit,by.reduce((n,r)=>n+r.count,0),fmt(Math.max(...by.map(x=>x.maximum)),6),count(by),count(by.filter(x=>x.collection==="transfer"))]
+ }))
+}
+function duplicateEnergy(){
+ const study=d.duplicate;if(!study)return;
+ $("duplicate-energy").hidden=false;
+ const selector=$("duplicate-choice"), g=entry(d.release,"dynamic","energy").gains.reference.mj;
+ txt("duplicate-context","dev-other 首次复核的节能比例从 "+pct(g.min)+" 到 "+pct(g.max)+"。为区分选路差异和系统波动，保持语料、计划和程序不变，每轮两次直连参考、两次人工固定直连和一次动态执行。另测 "+study.windows+" 窗，共 "+study.calls+" 次请求和 "+study.samples+" 个有效功率读数。原五组数据全部保留。");
+ function update(){
+  const base=selector.value,result=study.controls[base];
+  table("duplicate-summary",["对照","重复差异","动态节省","轮间范围","节能轮次","延迟节省","通过门槛"],["reference","manual"].map(k=>{
+    const v=study.controls[k];
+    return [k===base,names[k],fmt(v.noise)+"%",style(v.saving),pct(v.minimum)+" 至 "+pct(v.maximum),v.wins+" / 10",style(v.latency),v.clearGain?"是":"否"];
+  }));
+  table("duplicate-trace",["轮","对照 A mJ","对照 B mJ","动态 mJ","重复差异","动态节省","延迟节省"],result.pairs.map(row=>[false,row.round+1,fmt(row.a),fmt(row.b),fmt(row.actual),fmt(row.noise)+"%",style(row.saving),style(row.latency)]));
+  txt("duplicate-note","十轮相对"+names[base]+"，中位绝对偏差 "+fmt(result.mad)+"%。"+(result.clearGain?"本批次达到了事先约定的节能要求。":"这批数据不足以确认稳定节能。")+"语音的节能目标仍使用校准表，功率读数用于比较，没有进入逐请求决策。");
+ }
+ selector.onchange=update;update();
+}
+function costs(s,goal,base){
+ $("native").hidden=!s.costs;if(!s.costs)return;
+ const q=s.costs.preparation,v=s.costs.breakEven[goal].dynamic,open=s.opening;
+ txt("opening","新进程验证模型 "+fmt(open.verificationMS)+" ms，共享候选加载 "+fmt(open.loadMS)+" ms。"+(open.firstMS?"第一次预热转写 "+fmt(open.firstMS)+" ms。":"")+"系统特化缓存可能已存在。评估进程采样峰值 "+fmt(open.peakMiB,1)+" MiB，系统交换增长峰值 "+fmt(open.maxSwapGrowthMiB,1)+" MiB。窗口边界的系统负载 "+fmt(open.load[0])+" – "+fmt(open.load[1])+"，供电 "+open.supply.join(" / ")+"。");
+ table("stages",["执行组","特征","编码","预填","解码","调度"],arms.map(a=>{
+   const r=entry(s,a,goal).stages;
+   return [a==="dynamic",names[a],...["featureMS","encoderMS","prefillMS","decodeMS"].map(k=>fmt(r[k])),r.schedulerMS?fmt(r.schedulerMS,3):"—"];
+ }));
+ const estimate=v.requests?"按这组输入估计约 "+v.requests.toLocaleString("zh-CN")+" 次请求可收回"+(goal==="energy"?"能耗":"时间")+"成本"+(v.allPositive?"。":"，但有轮次未节省，波动明显。"):v.changedRoute?"各轮未一致节省，无法稳健估算收回点。":"两组路线相同，不估算收回点。";
+ txt("cost","一次原生校准的整段采样覆盖 "+fmt(q.bracketMS/60000,1)+" 分钟，"+(q.bracketMJ?"约 "+fmt(q.bracketMJ/1e6,1)+" kJ":"有采样缺口")+"。以直连参考和动态组比较，"+estimate);
+ const data=s.costs.classes.filter(r=>r.goal===goal);
+ const groups=[...new Set(data.map(r=>r.windows))].sort((a,b)=>a-b);
+ table("shapes",["编码窗口","录音数",names[base]+" ms","冻结 ms","动态 ms","动态实际路线 × 请求"],groups.map(n=>{
+   const cells=a=>data.filter(r=>r.windows===n&&r.arm===a),time=a=>fmt(cells(a).map(r=>r.ms).sort((a,b)=>a-b)[1]);
+   const tally={};for(const row of cells("dynamic"))for(const [id,count] of Object.entries(row.routes))tally[id]=(tally[id]||0)+count;
+   return [false,n,cells(base)[0].requests,time(base),time("frozen"),time("dynamic"),counts(tally)];
+ }));
+}
+
+function speech(){
+ const name=$("dataset").value,s=d[name],g=$("goal").value,k=g==="performance"?"ms":"mj",unit=k==="ms"?"ms":"mJ",base=$("baseline").value;
+ const rows=arms.map(a=>entry(s,a,g)),max=Math.max(...rows.map(r=>r[k].max)),dyn=rows.at(-1),delta=dyn.gains[base][k];
+ const perf=entry(s,"dynamic","performance"), energy=entry(s,"dynamic","energy");
+ $("cards").replaceChildren(note(perf.gains.reference.ms.median,"性能优先 · 耗时","与直连参考逐轮配对"),note(energy.gains.reference.mj.median,"能耗优先 · 芯片能耗","相对直连参考，未扣空闲功率"),note(energy.gains.manual.mj.median,"能耗优先 · 芯片能耗","相对校准选出的固定直连"));
+ const byArm=a=>s.rounds.filter(r=>r.arm===a&&r.goal===g).sort((a,b)=>a.round-b.round), ref=byArm(base);
+ table("rounds",["执行组","一轮 "+unit,"二轮 "+unit,"三轮 "+unit,"一轮节省","二轮节省","三轮节省","中位节省"],rows.map(r=>{
+  const numbers=byArm(r.arm).map(v=>v[k]),compare=r.arm===base;
+  return [r===dyn,names[r.arm],...numbers.map(x=>fmt(x)),...numbers.map((x,i)=>compare?"对照":style((1-x/ref[i][k])*100)),compare?"—":style(r.gains[base][k].median)]
+ }));
+ txt("setup",N.environment.chip+" · macOS "+N.environment.system+" · "+N.environment.memory/2**30+" GiB　/　Qwen3-ASR-1.7B · "+(s.speakers||s.heldOut||N.heldOut)+" 条评估录音 · 每个目标各三轮");
+ costs(s,g,base);
+ const scopes={release:"在独立的 dev-other 读者上验证最终控制器。三组新语料之间的读者和音频摘要均无重叠。",corrected:"完全沿用首次原生评估的计划、人工选择与输入顺序。每条候选分别与基线做配对比较。各批次单独测量，不能跨场次拼接加速比。",transfer:"在新说话人上验证已经冻结的选择。没有重新拟合路线、门槛或固定对照。",strict:"当前版使用原生 CLI 重新校准，先核对有效编码向量相对 L2 小于 0.005，再核对完整 token。复测沿用原有录音。",natural:"主实验按说话人分离。两种较长输入没有合格计划，按直连参考执行。",coverage:"复用主实验留出录音。增加 3 和 4 窗口的校准记录，固定方案也要求覆盖所有长度。",longer:"按原分组拼接的 17–29 秒语音。没有新增说话人。"};
+ txt("scope",scopes[name]+" 当前人工固定为 "+s.fixed[g]+"。");
+ table("speech",["执行组","平均 ms","P95 ms","次 / 秒","mJ / 次",unit+" 范围","三轮实测","节省"],rows.map(r=>[r===dyn,names[r.arm],fmt(r.ms.median),fmt(r.p95.median),fmt(1000/r.ms.median),fmt(r.mj.median),range(r[k]),chart(r[k],max),r.arm===base?"对照":style(r.gains[base][k].median)]));
+ txt("takeaway","动态组相对"+names[base]+"，"+(k==="ms"?"耗时":"能耗")+(delta.median<0?"增加 ":"减少 ")+fmt(Math.abs(delta.median))+"%"+"，三轮范围 "+pct(delta.min)+" 至 "+pct(delta.max)+"。"+dyn.calibrated+" / "+dyn.requests+" 次正式请求命中相符计划。");
+ table("routes",["执行组","路线 × 请求","芯片 W","CPU W","GPU W","ANE W","同类切换"],rows.map(r=>[r===dyn,names[r.arm],counts(r.routes),...["chip","cpu","gpu","ane"].map(k=>fmt(r[k].median)),r.switched]));
+ txt("plans","model  "+N.model+"\nplan   "+s.plan+(s.qualification?"\n\n校准与资格门槛\n"+JSON.stringify(s.qualification,null,2):""));
+}
+function followup(){
+ const p=d.paired;
+ if(!p)return;
+ $("followup").hidden=false;
+ const labels={current:"原规则",candidate:"候选规则",manual:"固定直连"},g=p.comparisons.current, e=g.mj;
+ txt("paired-design","全部配对轮次都支持新路线，但两组能耗中位数差不到 3% 时，应不应该换路？固定原校准计划，用 LibriSpeech test-other 的 "+p.readers+" 位新说话人、"+fmt(p.seconds,1)+" 秒双窗口录音，比较两版规则和直接指定。");
+ txt("paired-result","六轮中候选规则有 "+e.wins+" 轮节能。相对原规则的能耗节省 "+pct(e.median*100)+"，耗时节省 "+pct(g.ms.median*100)+"。"+(p.meetsDecisionRule?"通过预设门槛，可进入下一轮五组验证。":"未通过预设门槛，保留原规则。"));
+ table("paired-summary",["方式","实际路线","平均 ms","P95 ms","mJ / 请求","芯片 W","CPU W","GPU W","ANE W"],Object.keys(labels).map(k=>[k==="candidate",labels[k],p.routes[k],...["ms","p95","mj","chip","cpu","gpu","ane"].map(f=>fmt(p.medians[k][f]))]));
+ table("paired-rows",["轮次","运行顺序","原规则 mJ","候选 mJ","固定 mJ","相对原规则节省"],p.order.map((order,i)=>[false,i+1,order.map(k=>labels[k]).join(" → "),...Object.keys(labels).map(k=>fmt(p.rounds[i][k].mj)),style(e.reductions[i]*100)]));
+ const r=p.accuracy.routes[p.accuracy.reference];
+ txt("paired-accuracy",p.requests+" 次正式请求、"+p.warmup+" 次预热均与直接参考的完整 token 一致。"+p.samples+" 个有效功率样本。独立标注词错率 "+fmt(100*r.errors/r.words)+"%（"+r.errors+" / "+r.words+"）。编码向量通过独立复核。");
+}
+function feedback(){
+ const study=d.feedback, rows=["frozen","raw","dynamic"].map(a=>entry(study,a,"performance"));
+ table("feedback",["调整方式","同类切换","平均 ms","三轮 ms","P95 ms","mJ / 次","相对冻结节时"],rows.map((r,i)=>[i===2,["冻结","原始耗时","校正工作量"][i],r.switched,fmt(r.ms.median),range(r.ms),fmt(r.p95.median),fmt(r.mj.median),i?style(r.gains.frozen.ms.median):"对照"]));
+ txt("observation","同一版本下，原始耗时组切换 "+rows[1].switched+" 次，校正组切换 "+rows[2].switched+" 次。相对原始耗时组，校正组耗时节省 "+pct(rows[2].gains.raw.ms.median)+"。共核验 "+study.calls+" 次完整输出。");
+ txt("timeline","较早的两组复测共 "+d.drift.calls+" 次请求，发生 "+d.drift.transitions.length+" 次切换。\n本次三组复测\n"+study.transitions.map(r=>"第 "+(r.round+1)+" 轮 · "+r.arm+" · 第 "+(r.step+1)+" 次　"+r.route+"　"+r.reason).join("\n"));
+}
+function failures(){
+ if(!d.stopped.length)return;
+ $("failures").hidden=false;
+ const notes=["系统报告内存压力","交换增长超过 4200 MiB","交换增长超过 4200 MiB","驻留超过 7550 MiB"];
+ table("stops",["入口","停止原因","经过 s","驻留峰值 MiB","交换增长 MiB"],d.stopped.map((r,i)=>[false,["初次加载","重试","仅特化","CLI 直接执行"][i],notes[i],fmt(r.seconds),fmt(r.peak,1),fmt(r.swap,1)]));
+}
+function windowFeedback(source,steps){
+ const s=d.live;if(!s)return;
+ $("window-feedback").hidden=false;
+ repeated(source,steps);
+ sharedFeedback(source,steps);
+ txt("live-text",s.windows+" 个新窗口，每种输入使用独立随机种子，"+s.requests+" 次正式请求，"+s.samples+" 个有效功率读数，最大相对 L2 误差 "+fmt(s.relativeL2,6)+"。每组第一窗选择一致。节省百分比以冻结组为基线。");
+ table("live-summary",["校准计划","步数","冻结 mJ","在线 mJ","节省中位数","能耗胜出轮数","切换次数","路线 × 窗口"],s.comparisons.map(r=>[r.source===source&&r.steps===steps,r.source?"复核":"首轮",r.steps,fmt(r.frozen.mj.median),fmt(r.live.mj.median),style(r.gains.mj.median),r.wins+" / "+s.pairedRounds,r.live.switches,counts(r.live.counts)]));
+ const cases=s.cases.filter(r=>Number(r.source)===source&&Number(r.steps)===steps),select=a=>cases.filter(r=>r.arm===a);
+ const prior=select("frozen");
+ table("live-track",["轮次","冻结路线","在线选择","预测 mJ","冻结 mJ","在线 mJ","选择原因"],select("live").map((r,i)=>[r.switched==="True",i+1,prior[i].route,r.route,fmt(r.estimate),fmt(prior[i].mj),fmt(r.mj),r.reason]));
+}
+function repeated(source,steps){
+ if(!d.repeat)return;
+ $("repeat").hidden=false;
+ const s=d.repeat,active=r=>r.source===source&&r.steps===steps;
+ txt("repeat-memo",s.windows+" 个新窗口，每轮两次冻结方案 A、B 和一次在线方案。三者的运行顺序轮换，同轮共用输入，所有轮次均按原始读数重新计算。共 "+s.requests+" 次正式请求、"+s.samples+" 个有效功率读数，最大相对 L2 误差 "+fmt(s.relativeL2,6)+"。");
+ table("repeat-summary",["校准计划","步数","基线重复差","在线节能","节能轮数","切换次数","选路收益"],s.comparisons.map(r=>{
+   const a=r.repeat;
+   return [active(r),r.source?"复核":"初测",r.steps,fmt(a.noise)+"%",style(a.saving),a.wins+" / 12",r.live.switches,a.clearGain?"通过":a.changed?"未通过":"未换路"];
+ }));
+ const group=s.comparisons.find(active);
+ table("repeat-track",["轮次","冻结 A mJ","冻结 B mJ","重复差","在线 mJ","对应节能","在线路线"],group.repeat.pairs.map(r=>[r.route!==group.initial,r.round+1,fmt(r.a),fmt(r.b),fmt(r.gap)+"%",fmt(r.live),style(r.saving),r.route]));
+}
+function sharedFeedback(source,steps){
+ const s=d.shared;if(!s)return;
+ $("shared-power").hidden=false;
+ const active=x=>x.source===source&&x.steps===steps;
+ txt("shared-memo","对芯片总功率，只有单次请求能耗和耗时在同一窗口都比校准值高出 12% 以上，才累计一次退化。每个条件仍连续观察 12 轮。"+s.windows+" 个新窗口，共 "+s.requests+" 次正式请求和 "+s.samples+" 个有效功率读数，最大相对 L2 "+fmt(s.relativeL2,6)+"。");
+ table("shared-summary",["校准计划","步数","原换路次数","新换路次数","路线不同轮次","重复差","对原方案节能","对冻结节能","对原方案节时","对原方案收益"],s.comparisons.map(row=>{
+   const g=row.shared;
+   return [active(row),row.source?"复核":"初测",row.steps,row.live.switches,g.switches,g.different+" / 12",fmt(g.vsFrozen.noise)+"%",style(g.saving),style(g.vsFrozen.saving),style(g.latency),g.clearGain?"通过":g.different?"未通过":"路线相同"];
+ }));
+ const selected=s.comparisons.find(active);
+ table("shared-track",["轮","冻结均值 mJ","原反馈 mJ","新反馈 mJ","原路线","新路线","新反馈处理","对原反馈节能"],selected.shared.pairs.map((r,i)=>{
+   const a=selected.repeat.pairs[i],b=selected.shared.vsFrozen.pairs[i];
+   return [r.current!==r.candidate,i+1,fmt((a.a+a.b)/2),fmt(a.live),fmt(b.live),r.current,r.candidate,r.feedback==="uncorroborated"?"排除单项上升":"计入观测",style(r.saving)];
+ }));
+}
+function plot(rows,initial){
+ const svg=$("frontier"),pick=$("featured"),W=innerWidth<580?400:720,H=innerWidth<580?292:328;
+ const left=59,top=34,bottom=H-49,right=W-22;
+ svg.setAttribute("viewBox","0 0 "+W+" "+H);svg.replaceChildren();
+ const draw=(tag,attrs,label)=>{
+  const e=document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);
+  if(label!=null)e.textContent=label;svg.append(e);return e;
+ };
+ function scale(key,a,b){
+  const values=rows.map(r=>Math.log(r[key].median)),m=Math.min(...values),M=Math.max(...values);
+  const gap=Math.max(.025,(M-m)*.065);
+  return x=>a+(b-a)*(Math.log(x)-m+gap)/(M-m+2*gap);
+ }
+ const x=scale("ms",left,right),y=scale("mj",bottom,top);
+ const grid={stroke:"#cbd6d6","stroke-width":1,"stroke-dasharray":"4 4"};
+ const ticks=key=>{
+  const lo=Math.min(...rows.map(r=>r[key].median)),hi=Math.max(...rows.map(r=>r[key].median));
+  const arr=[],step=Math.pow(hi/lo,1/4);
+  for(let i=0;i<5;i++)arr.push(lo*Math.pow(step,i));return arr;
+ };
+ for(const v of ticks("ms")){
+  draw("line",{...grid,x1:x(v),x2:x(v),y1:top,y2:bottom});
+  draw("text",{x:x(v),y:bottom+20,"text-anchor":"middle"},fmt(v,1));
+ }
+ for(const v of ticks("mj")){
+  draw("line",{...grid,x1:left,x2:right,y1:y(v),y2:y(v)});
+  draw("text",{x:left-9,y:y(v)+4,"text-anchor":"end"},fmt(v,0));
+ }
+ draw("path",{d:"M"+left+" "+top+" V"+bottom+" H"+right,stroke:"#789091",fill:"none"});
+ draw("text",{x:left,y:15},"芯片能耗 · mJ / 次");
+ draw("text",{x:(left+right)/2,y:H-4,"text-anchor":"middle"},"延迟 · ms / 次");
+ pick.replaceChildren(...rows.map(r=>{const o=el("option",r.label);o.value=r.label;return o}));
+ function mark(r){
+  pick.value=r.label;
+  const cx=x(r.ms.median),cy=y(r.mj.median);
+  ring.setAttribute("cx",cx);ring.setAttribute("cy",cy);
+  txt("pointInfo",fmt(r.ms.median)+" ms　"+fmt(r.mj.median)+" mJ");
+  txt("pointRange","平均延迟范围 "+range(r.ms)+" ms，能耗范围 "+range(r.mj)+" mJ。");
+ }
+ const order=r=>r.label.startsWith("dynamic")?2:r.label.startsWith("frozen")?1:0;
+ for(const r of [...rows].sort((a,b)=>order(a)-order(b))){
+  const cx=x(r.ms.median),cy=y(r.mj.median),style={class:"point",stroke:"#fff","stroke-width":1.5};
+  const item=order(r)===0?draw("circle",{...style,cx,cy,r:6.6,fill:r.label.endsWith("/ane")?"#005d50":"#35619a"}):
+   draw("rect",{...style,x:cx-6,y:cy-6,width:12,height:12,fill:order(r)===2?"#ac4315":"#744687",transform:"rotate("+(order(r)===2?0:45)+" "+cx+" "+cy+")"});
+  item.onclick=()=>mark(r);
+  const title=document.createElementNS("http://www.w3.org/2000/svg","title");
+  title.textContent=r.label+" · "+fmt(r.ms.median)+" ms · "+fmt(r.mj.median)+" mJ";item.append(title);
+ }
+ const ring=draw("circle",{r:11.5,stroke:"#142e3d",fill:"none","stroke-width":1.5,"pointer-events":"none"});
+ pick.onchange=()=>mark(rows.find(r=>r.label===pick.value));
+ mark(initial);
+}
+function layer(){
+ const D=d[$('run').value],n=Number($("steps").value),goal=$("target").value,k=goal==="performance"?"ms":"mj",p=$("phase").value;
+ windowFeedback(D===d.decoder?0:1,n);
+ const visible=D.groups.filter(r=>r.steps===n&&(!/^(dynamic|frozen)\//.test(r.label)||r.label.endsWith("/"+goal))).sort((a,b)=>a[k].median-b[k].median);
+ const dyn=visible.find(r=>r.label==="dynamic/"+goal),ane=dyn.forced[goal+"/ane"],gpu=dyn.forced[goal+"/gpu"];
+ plot(visible,dyn);
+ const paired=dyn.paired,values=paired.map(r=>r.gains[k]).sort((a,b)=>a-b),mid=values[Math.floor(values.length/2)];
+ txt("frozen-cost","与同一计划的冻结组相比，动态组"+(k==="ms"?"耗时":"能耗")+(mid<0?"增加 ":"减少 ")+fmt(Math.abs(mid))+"%。逐轮节省范围 "+pct(values[0])+" 至 "+pct(values.at(-1))+"。同路线的差异不能推断为调度收益。");
+ table("compared",["轮次","冻结 ms","动态 ms","冻结 mJ","动态 mJ","动态实际路线 × 请求","配对节省"],paired.map(r=>[false,r.round+1,fmt(r.frozen.ms),fmt(r.dynamic.ms),fmt(r.frozen.mj),fmt(r.dynamic.mj),counts(r.choices),style(r.gains[k])]));
+ txt("context","固定 "+D.length+" token 提示。独立输入检查 "+D.perStepChecks+" 个查询，正式请求 "+D.calls+" 次，最大相对 L2 误差 "+fmt(D.relativeL2,6)+"。");
+ txt("decisions","动态选择 "+counts(dyn.choices)+"。按校准集分别选出每种偏好下的最佳固定路线。复测时相对 "+ane+" 节省 "+pct(dyn.gains[ane][k].median)+"，相对 "+gpu+" 节省 "+pct(dyn.gains[gpu][k].median)+"。");
+ table("layer",["路线","所选阶段 ms","阶段范围 ms","完整 P95 ms","完整 mJ","完整 mJ 范围","相对基线节省"],visible.map(r=>[r===dyn,r.label,fmt(r[p].median,3),range(r[p]),fmt(r.p95.median),fmt(r.mj.median),range(r.mj),r.label===D.baseline?"对照":style(r.gains[D.baseline][k].median)]));
+ table("watts",["路线","请求 / 秒","芯片 W","CPU W","GPU W","ANE W"],visible.map(r=>[r===dyn,r.label,...["throughput","chip","cpu","gpu","ane"].map(k=>fmt(r[k].median))]));
+ txt("seal","plan   "+D.plan+"\n对照   "+D.baseline+"　窗口 "+D.windows+"　有效功率采样 "+D.samples);
+}
+function competition(){
+ const s=d.session;
+ txt("competition","第一个会话在 "+s.owner+" 完成预填，持有 "+s.budget.toLocaleString("zh-CN")+" 字节。第二个会话执行 16 步，随后第一个会话重置。两者各自持有独立状态。强制选择在超预算时明确失败。");
+ table("memory",["请求","其他会话占用 B","实际选择","该路线状态 B","拒绝或退避数","最大相对 L2"],s.results.map((r,i)=>[r.reserved>0,i+1,r.reserved,r.route,s.slots[r.route],Object.keys(r.declined).length,fmt(r.worst,6)]));
+}
+function encoder(){
+ const E=d.encoder;
+ table("cache",["批次","恢复策略","进程序号","来源","加载 ms","已修复","相对 L2"],E.cache.map(r=>[false,r.batch,r.repair?"隔离恢复":"关闭",r.attempt+1,r.source,fmt(r.loadMS,3),r.recovered?"是":"否",fmt(r.worst,6)]));
+ const choices=E.heldOut.filter(r=>["performance","energy"].includes(r.id));
+ txt("outcome",E.cache.length+" 次真实加载中触发恢复 "+E.cache.filter(r=>r.recovered).length+" 次。独立复测自动选择 "+choices.map(r=>r.id+" → "+r.route).join("，")+"。");
+ table("encoder",["图与偏好","平均 ms","三轮 ms","mJ / 次","三轮 mJ","芯片 W"],Object.entries(E.groups).sort((a,b)=>a[1].ms.median-b[1].ms.median).map(([id,r])=>[choices.some(c=>c.route===id),id,fmt(r.ms.median,3),range(r.ms),fmt(r.mj.median),range(r.mj),fmt(r.chip.median)]));
+}
+function integration(){
+ if(!d.client&&!d.text)return;
+ $("integration").hidden=false;
+ if(d.client){
+   $("external").hidden=false;
+   const modes={uncalibrated:"未校准",performance:"性能",energy:"能耗"};
+   table("client-trace",["进程","目标","实际路线","解码器句柄","特化来源","打开 ms","推理 ms"],d.client.map(x=>[x.reuse==="prepared",x.run,modes[x.goal],x.route,x.reuse,x.source,fmt(x.openMS),fmt(x.requestMS)]));
+ }
+ if(!d.text)return;
+ $("text-entry").hidden=false;
+ const all=d.text;
+ function update(){
+   const n=$("indexed-length").value,r=all.choices[n],goals={performance:"性能",energy:"能耗",balanced:"均衡"};
+   txt("indexed-notes","重新加载后，"+Object.entries(goals).map(([k,v])=>v+"优先选 "+r[k]).join("，")+"。");
+   table("indexed",["路线","ms / 请求","mJ / 请求","重新加载后的目标"],Object.entries(all.medians[n]).sort((a,b)=>a[1].ms-b[1].ms).map(([name,y])=>{
+     const list=Object.keys(goals).filter(k=>r[k]===name);
+     return [list.length>0,name,fmt(y.ms,4),fmt(y.mj,3),list.map(k=>goals[k]).join("、")||"—"];
+   }));
+ }
+ $("indexed-length").onchange=update;
+ update();
+ txt("text-proof",all.windows+" 个校准窗口，"+all.calibration+" 个请求，"+all.samples+" 个有效功率读数。"+all.checks+" 次独立重载，用全量历史重新计算的参考答案逐一核对每次生成的 16 个 token。");
+}
+for(const id of ["dataset","goal","baseline"])$(id).onchange=speech;
+for(const id of ["run","target","steps","phase"])$(id).onchange=layer;
+qualification();duplicateEnergy();failures();speech();followup();feedback();layer();competition();encoder();integration();
+</script>
+</html>

@@ -1,0 +1,217 @@
+import Foundation
+
+/// A scheduler never sees tensors, prompts, model names or future output tokens.
+/// Make one decision per request or at an explicitly compatible state boundary.
+public struct Scheduler: Sendable {
+    private struct Key: Hashable, Sendable {
+        let request: RequestClass
+        let goal: Goal
+    }
+
+    private struct History: Sendable {
+        var route: String
+        var recent = [Double]()
+        var previous = Set<String>()
+        var trial: Trial?
+        var dwell = 0
+        var missing = 0
+        // A failed alternative can recover. Require two complete observation
+        // windows before reconsidering it, and only on a fresh regression.
+        func canRetry(_ candidate: String) -> Bool {
+            !previous.contains(candidate) || dwell >= 6
+        }
+
+        struct Trial: Sendable {
+            let from: String
+            let observed: Double
+        }
+    }
+
+    public let identity: PlanIdentity
+    public let baseline: String
+    public let adaptive: Bool
+    private var measurements: [RequestClass: [String: [RequestMeasurement]]] = [:]
+    private var blocked = Set<String>()
+    private var history: [Key: History] = [:]
+    private let fallbackReason: String
+
+    public init(
+        identity: PlanIdentity, baseline: String, calibration: Calibration? = nil,
+        adaptive: Bool = true, fallbackReason: String = "no matching calibration"
+    ) throws {
+        try identity.validate()
+        try require(identity.routes.contains { $0.id == baseline }, "unknown baseline")
+        self.identity = identity
+        self.baseline = baseline
+        self.adaptive = adaptive
+        self.fallbackReason = fallbackReason
+        if let plan = calibration {
+            try plan.validate()
+            try require(plan.identity == identity && plan.baseline == baseline, "stale calibration")
+            blocked = Set(plan.failures.keys)
+            measurements = plan.matched
+        }
+    }
+
+    public mutating func exclude(_ route: String) { blocked.insert(route) }
+
+    public mutating func choose(
+        _ request: RequestClass, goal: Goal,
+        resources: Resources = .current(), resident: Set<String> = [],
+        allowed: Set<String>? = nil, expectedUses: Int = 1
+    ) throws -> Decision {
+        try require(expectedUses > 0, "invalid reuse estimate")
+        let hw = identity.hardware
+        let key = Key(request: request, goal: goal)
+        let old = history[key]
+        let feasible = identity.routes.filter { route in
+            !blocked.contains(route.id) && allowed?.contains(route.id) != false
+                && (resident.contains(route.id) || route.additionalBytes == 0
+                    || (route.additionalBytes <= resources.available && resources.pressure == 1
+                        && resources.thermal < 2))
+        }
+        let powerChanged = hw.powerSource != resources.powerSource || hw.lowPower != resources.lowPower
+        guard let groups = measurements[request], !powerChanged else {
+            guard feasible.contains(where: { $0.id == baseline }) else {
+                throw AdaptiveError("no safe fallback")
+            }
+            // Unseen shapes may be unbounded. Only retain feedback for known classes.
+            if measurements[request] != nil { history[key] = History(route: baseline) }
+            return Decision(
+                route: baseline, requested: goal, objective: goal, calibrated: false,
+                reason: powerChanged ? "power conditions changed" : fallbackReason,
+                switched: old.map { $0.route != baseline } ?? false, estimatedMS: nil, estimatedMJ: nil)
+        }
+
+        func scores(_ objective: Goal) -> [Series] {
+            feasible.compactMap { route in
+                guard let rows = groups[route.id] else { return nil }
+                return Series(
+                    route.id, rows: rows, goal: objective, resident: resident.contains(route.id),
+                    uses: expectedUses)
+            }
+        }
+
+        var objective = goal
+        var options = scores(goal)
+        if goal != .performance
+            && (options.isEmpty
+                || (!options.contains(where: { $0.name == baseline })
+                    && feasible.contains(where: { $0.id == baseline })))
+        {
+            objective = .performance
+            options = scores(.performance)
+        }
+        guard let best = options.min(by: { $0.score < $1.score }) else {
+            throw AdaptiveError("no qualified route fits")
+        }
+        var pick = best
+        var reason = "minimum matched request cost"
+        var trial: History.Trial?
+        var rolledBack = false
+        // A low median may be explained by one lucky round. Screen *each*
+        // contender against the paired reference before deciding to stay put.
+        if let base = options.first(where: { $0.name == baseline }) {
+            if let stable = options.filter({ $0.beats(base) }).min(by: { $0.score < $1.score }) {
+                pick = stable
+                if stable.name != best.name { reason = "lowest cost passing paired comparison" }
+            } else {
+                pick = base
+                reason = best.name == base.name ? "baseline leads" : "retained baseline within noise margin"
+            }
+        }
+        if adaptive, objective == goal, let old, let active = options.first(where: { $0.name == old.route }) {
+            // Require three consistent observations, a margin over the new cost and
+            // a minimum residence. Do not infer measured joules from latency.
+            let recent = old.recent
+            if let trial = old.trial,
+                old.missing >= 3 || (recent.count == 3 && median(recent) >= trial.observed * 0.97)
+            {
+                if let original = options.first(where: { $0.name == trial.from }) {
+                    pick = original
+                }
+                rolledBack = true
+                reason =
+                    old.missing >= 3
+                    ? "trial feedback unavailable, returned to qualified route"
+                    : "trial failed to improve observed cost, rolled back"
+            } else if old.trial != nil && recent.count < 3 {
+                pick = active
+                reason = "measuring trial route"
+            } else if recent.count == 3, old.dwell >= 3, recent.allSatisfy({ $0 > active.score * 1.12 }),
+                let next = options.filter({ $0.name != active.name && old.canRetry($0.name) })
+                    .min(by: { $0.score < $1.score }), next.score * 1.08 < median(recent)
+            {
+                pick = next
+                trial = .init(from: active.name, observed: median(recent))
+                reason = "sustained regression, switched at request boundary"
+            } else if previousUsable(old, active: active, best: pick) {
+                pick = active
+                reason = "retained resident route"
+            }
+        }
+
+        let switched = old.map { $0.route != pick.name } ?? false
+        if objective != goal {
+            // Do not mix observed joules or EDP with a latency-only fallback.
+            history[key] = History(route: pick.name)
+        } else if old == nil || switched {
+            var next = History(route: pick.name)
+            next.trial = trial
+            if let old, trial != nil || rolledBack {
+                next.previous = old.previous.union([old.route]).subtracting([pick.name])
+            }
+            history[key] = next
+        } else if let old, old.trial != nil, rolledBack || old.recent.count == 3 {
+            history[key]?.trial = nil
+            history[key]?.missing = 0
+        }
+        return Decision(
+            route: pick.name, requested: goal, objective: objective,
+            calibrated: goal == objective,
+            reason: (goal == objective ? "" : "power uncalibrated, latency fallback. ") + reason,
+            switched: switched, estimatedMS: pick.ms, estimatedMJ: pick.mj)
+    }
+
+    private func previousUsable(_ old: History, active: Series, best: Series) -> Bool {
+        old.previous.contains(best.name) || !best.beats(active)
+    }
+
+    /// Compare like amounts of work. For a known repeatable stage, rescale
+    /// just that stage to the calibration mix. Ranking, receipts, and actual
+    /// power measurements always refer to the unmodified complete request.
+    @discardableResult
+    public mutating func observe(
+        _ decision: Decision, for request: RequestClass, ms: Double,
+        mj: Double? = nil, valid: Bool = true, work: VariableWork? = nil
+    ) -> Double? {
+        guard valid else { exclude(decision.route); return nil }
+        guard adaptive && decision.calibrated else { return nil }
+        let key = Key(request: request, goal: decision.requested)
+        guard var entry = history[key], entry.route == decision.route else { return nil }
+        func interrupted(_ source: History) -> History {
+            var updated = source
+            updated.recent.removeAll(keepingCapacity: true)
+            if source.trial != nil { updated.missing = min(3, source.missing + 1) }
+            return updated
+        }
+        var duration = ms
+        if decision.objective == .performance,
+            let typical = measurements[request]?[decision.route]?.first?.meanUnits
+        {
+            guard let work, work.elapsedMS <= ms else {
+                history[key] = interrupted(entry)
+                return nil
+            }
+            duration = (ms - work.elapsedMS) + work.elapsedMS * (typical / Double(work.units))
+        }
+        guard let value = decision.objective.cost(duration, mj) else {
+            if entry.trial != nil || !entry.recent.isEmpty { history[key] = interrupted(entry) }
+            return nil
+        }
+        entry.dwell = min(entry.dwell + 1, 1000)
+        entry.recent = Array((entry.recent + [value]).suffix(3))
+        history[key] = entry
+        return decision.objective == .performance ? duration : nil
+    }
+}

@@ -1,101 +1,108 @@
 # Adaptive Inference
 
-Adaptive runs local dense Qwen2 checkpoints on CPU, PyTorch MPS and Apple
-Core AI. The same [Engine](adaptive_inference/engine.py) owns tokenization,
-greedy generation, request state and memory limits. The optional Apple path
-uses the bundled [adaptive_apple](docs/APPLE.md) modules for graph construction,
-caching and native execution. [Run the offline comparison](docs/QWEN2.md) with the
-existing two-layer checkpoint. No model download is needed.
+Adaptive is a native Swift package for running local models on Apple silicon.
+Give the engine a supported model and a goal, then supply ordinary inputs.
+The engine checks which routes fit the request and current hardware, uses a
+matching local plan if one exists, and returns both the output and a decision
+receipt. Model interpretation stays in the importer. The planner never sees
+the input text, expected output or file name.
 
-For real speech, [transcribe a WAV](docs/QWEN3_ASR.md) with an existing
-Qwen3-ASR-1.7B Core AI export. This path shares the native loader and keeps
-each utterance's interleaved decoder state separate.
+```swift
+import AdaptiveInference
+import Foundation
 
-## Try it locally
+let model = try await Adaptive.load(model: packageURL, goal: .energy)
+let result = try await model.transcribe(Waveform(url: wavURL))
+print(result.output.text)
+print(result.receipt.decision.route, result.receipt.decision.reason)
+```
 
-From a source checkout with Python 3.11 or later, inventory and the archived
-report work with the standard library. The following commands do not fetch models.
+Use `model.transcribe(waveform, goal: .performance)` for an occasional
+latency-sensitive request. This reuses the loaded model and in-memory plan.
+The next ordinary request still uses the original objective.
+
+## What runs
+
+| Input | Public operation | Scheduling boundary |
+| --- | --- | --- |
+| Stateless `.aimodel` | `call(FunctionInput)` | Named function, shape, available Core AI preferences |
+| Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
+| Recurrent programs | `SequenceWorkload`, `SequenceSession` | Choose by shape and step count, pin native state, explicit tensor links or recomputation for the session |
+| Editable `TensorGraph` | `Engine.run(Matrix)` | CPU operations, MPS projections, verified Core AI regions and whole functions |
+| Dense Qwen2 package | `generate(Prompt)` | Full recomputation, paged CPU, fused projections, MPS and supplied static programs |
+| Supported quantized Qwen3-ASR export | `transcribe(Waveform)` | Accelerate features, encoder preference, prefill strategy, pinned stateful decoder |
+| Custom model | `Workload` and `Engine.run` | Application-defined operations with a common qualification and scheduling protocol |
+
+The library inspects exposed function signatures and declared data dependencies.
+It cannot recover private operators from an opaque compiled program. A new
+weights-only architecture needs an importer. A Core AI device preference can
+allow fallback. A decision receipt describes the requested placement.
+
+If you use the earlier Python package, see [the migration guide](docs/MIGRATION.md)
+for CLI changes, state ownership, existing asset reuse and plan compatibility.
+
+## Build and run
+
+The package targets Apple silicon on macOS 27 with the Core AI SDK and Swift
+6.2 or newer. The release library and CLI use the system frameworks directly.
+They require no external Swift packages, DeepJIT, Python, PyTorch or daemon.
 
 ```sh
-python -m adaptive_inference --help
-python -m adaptive_inference profile --cache-dir build/profile --output build/inventory.json
-python -m unittest discover -s tests -v
-python -m experiments.check_evidence
-python -m experiments.report --out build/report
+swift build -c release --product adaptive-inference
+swift test --no-parallel
+BIN="$(swift build -c release --show-bin-path)/adaptive-inference"
+"$BIN" profile
+"$BIN" inspect "$MODEL"
+"$BIN" transcribe "$MODEL" "$WAV" --goal performance
+"$BIN" transcribe "$MODEL" "$WAV" --goal energy --private --report receipt.json
 ```
 
-Install the model extras in an isolated environment to enable the full CPU
-tests and the synthetic, two-layer correctness fixture. A compatible existing
-environment can also run the commands directly.
+Use an existing, trusted model. Nothing is downloaded by the library.
+`--digest` checks an external trust pin. `--private` suppresses text or tensor
+output. A receipt still contains timing, shape, route and machine class.
+`--token-fingerprint` is a separate, explicit opt-in for public fixture comparisons.
+
+## Choosing a route
+
+1. At load, verify the package, inspect the host and available operations,
+   then look up a plan keyed by the model, implementation revision, hardware,
+   OS build, power conditions and route definitions.
+2. On each call, classify the input without reading future results. Match
+   phase, dimensions and requested generation length. Use only a complete,
+   qualified set of paired measurements. A close result keeps the baseline.
+3. Choose `.performance` for mean latency or `.energy` for chip energy per
+   request. `.balanced` minimizes per-round latency × energy. Missing energy
+   is explicit in the decision. Unseen inputs use a reference route.
+4. In dynamic mode the scheduler can respond to resource changes, admission
+   failures and sustained observed regressions. A stateful sequence stays
+   on its owner. An explicit device failure is surfaced to the caller.
+   Workload adapters can separate extra completed work from slower service.
+   Live energy feedback requires a cumulative energy sensor.
+
+The first run uses a conservative baseline. An application can supply its own
+calibration, or run the native, one-time preparation command on representative
+inputs. No inference call secretly benchmarks every backend.
 
 ```sh
-uv venv --python 3.12 .venv
-. .venv/bin/activate
-uv pip install '.[model]'
-export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
-python -m unittest discover -s tests -v
-python -m experiments.validate --output build/boundaries.json
+"$BIN" calibrate "$MODEL" samples.json --save plan.json
+"$BIN" transcribe "$MODEL" "$WAV" --goal performance --plan plan.json
 ```
 
-The wheel includes the CLI, `adaptive_inference`, `adaptive_apple` and the
-Swift/C++ sources. Build the optional native extension on the target Mac.
-Tests, experiments and archived evidence stay in the checkout. The optional
-`probe` extra enables separate Core AI profiling on supported Macs. Running
-the engine does not require that extra.
+For speech, the native calibrator checks both the encoder values consumed
+by the decoder and the complete generated token sequence. Recalibrate
+after upgrading from token-only plans. Old plans remain on disk and cannot
+be selected by the current speech importer.
 
-For Core AI, follow the [three-path setup](docs/QWEN2.md) or run the
-[standalone graph checks](docs/README.md) with `./run.sh --check-only`.
-The engine, model programs, router, recovery helpers and benchmarks are all
-in this checkout. CPU-only use never imports the Apple SDK.
+Omit `--save` to install under the current identity. `ADAPTIVE_PLAN_DIRECTORY`
+is a CLI-only override for the plan directory. Without a trusted power
+source calibration collects latency. See the [API guide](docs/API.md) for
+the input formats, energy measurements, cache and concurrency contracts.
 
-## Use local weights
+## Validation
 
-Set `MODEL` to a complete local, unquantized Qwen2 directory with its tokenizer
-and Safetensors files. Inspection reads metadata. Generation is greedy.
+- [Swift capabilities and limits](docs/CAPABILITIES.zh.md) maps the 40 research items to code and tests.
+- [Local results](docs/RESULTS.zh.md) separates accuracy, latency, energy and negative results.
+- [Experiment guide](experiments/README.md) covers independent numerical references, isolated specialization, power recording, raw data audits and offline reports.
 
-```sh
-python -m adaptive_inference inspect "$MODEL"
-python -m adaptive_inference generate "$MODEL" "Hello" --device cpu --max-new-tokens 8
-```
-
-```python
-from adaptive_inference import Engine
-
-with Engine(model=local_path, devices=["cpu"]) as engine:
-    for fragment in engine.generate("Hello", max_new_tokens=8):
-        print(fragment, end="")
-```
-
-Without a compatible calibration plan, auto starts on CPU. `--device mps`
-and its alias `gpu` select PyTorch MPS. `coreai`, `coreai-gpu`, `coreai-ane`
-and `coreai-cpu` select Core AI with the requested preference. The OS may
-distribute work across compute units. `--jit` is the optional CPU FP32
-attention specialization. For text generation, quantized models, MoE and live cross-device
-migration are out of scope. Tiny synthetic inputs cannot establish real-model
-quality or throughput.
-
-## Transcribe local speech
-
-After building the device extension, set `ASR` to a supported model package
-and `PIN` to its trusted inventory digest. The command writes the text to stdout.
-
-```sh
-python -m adaptive_inference transcribe "$ASR" "$WAV" --digest "$PIN" --encoder ane
-```
-
-The decoder always prefers ANE. The encoder supports CPU-only, GPU-preferred
-and ANE-preferred Core AI specializations. The [speech experiment](docs/QWEN3_ASR.md)
-reports word errors, differences in generated tokens and energy separately.
-
-## Project scope and history
-
-* [Architecture](docs/ARCHITECTURE.md) and [roadmap](docs/ROADMAP.md)
-* [Reproduction and reporting](docs/BENCHMARKS.md) and [hardware contracts](docs/HARDWARE.md)
-* [Historical observations](docs/FINDINGS.md) and [status](docs/PROGRESS.md)
-
-This project was extracted by path from the DeepJIT fork at `2da3d13`.
-The graph runtime and Apple experiments now live in this repository.
-Building, testing and running them requires no external DeepJIT checkout,
-headers, Python modules, shared libraries or cache.
-The [MIT license](LICENSE) is preserved. Earlier commits have new IDs in
-this repository. Original IDs in historical records refer to the fork.
+The production entry points live in `Sources/`. The support code in
+`experiments/` and `Tests/` can be left out of applications.

@@ -1,0 +1,113 @@
+# Adaptive 的 40 项能力与验收边界
+
+应用只传入支持的模型、目标和请求。框架能做多细的调度，取决于它能看到哪些数据依赖和合法执行边界。原生层在 `Sources/AdaptiveInference/`，校验用的模型生成器和外部功率计在 `experiments/`。通过正确性验收的能力仍需由目标工作负载独立证明收益。
+
+- **入口**表示 `Adaptive.load`、`Adaptive.calibrate` 或 CLI 已接通。
+- **组件**表示公开 Swift API 可供导入器或应用组合。它不会被强行用于不兼容的模型。
+- **实验**表示有真实独立运行和校验工具，发布的运行时只接收已经生成和合格的资产。
+- 最右栏按测试函数名或可复现的实验列出证据。下文的“GPU / ANE 偏好”只代表提交给系统的偏好。CPU 算子、MPS 和 Metal 着色器是独立的原生实现。
+
+## 一次请求怎样执行
+
+```text
+应用 / CLI  ──→  Adaptive.load(模型, 目标) ──→  ModelHandle
+                         │                        │
+                   导入器检查模型                 接受输入
+                         │                        │
+               可见数据流、合法路线     ┌──→  Engine.run
+                         │              │         │
+                 设备画像、实测计划 ────┘      资源准入
+                                                  │
+                              选择整条路线，建立本次请求的状态
+                                                  │
+                         Accelerate / Metal、MPS / Core AI
+                                                  │
+                             等待完成，交付输出与决策记录
+                                                  │
+                                      反馈给后续同类请求
+```
+
+设备自动选择有三个前提。先由模型导入器列出**语义等价**的计算方案，再按输入形状和实机资源判断方案是否能运行，最后用配对的完整请求测量决定是否值得切换。首次运行缺少证据时只走参考路线。`Adaptive.calibrate` 是一次明确的准备操作，不能凭设备型号给一个陌生模型承诺最优解。
+
+| 模型提供的信息 | 框架实际能做的事 | 仍需模型提供方处理的事 |
+| --- | --- | --- |
+| 单个不透明 `.aimodel` | 检查入口、输入输出和状态描述，按入口及输入类别选择设备偏好 | 开放中间激活或导出另一份等价程序，才能改变图内边界 |
+| 等价程序包 | 选择静态或动态函数，比较整图与已声明的分段路径 | 说明哪些程序计算相同的结果，给出兼容的张量接口 |
+| 原生可编辑的 `TensorGraph` | 按依赖和形状检查投影、残差、激活和注意力，比较宿主、MPS 和已提供的 Core AI 区域，记录跨区交接 | 为新算子声明可执行语义，提供需要近似改写时的容差与独立参考 |
+| 带状态的序列 | 按提示形状和生成步数选计算图与缓存方案，准入时检查预算，运行期间固定状态所有者 | 要跨设备迁移，必须提供显式、可验证的状态变换 |
+| 现有量化语音包 | 识别原生入口和状态，选择编码偏好与预填策略，用完成的实际解码工作量校正后续反馈 | 只发布整体解码器时，框架无法逐层重新放置它的内部算子 |
+
+### 迁移与依赖
+
+从旧实现迁移时，使用 SwiftPM 库 `AdaptiveInference` 代替两个历史 Python 包。`Models` 解释模型语义，`Graph` 处理可见依赖和布局，`Runtime` 管理执行与特化，`State` 管理会话，`Scheduling` 处理测量和选择。`Optimization` 提供可组合的量化和专家组件。`Adaptive.swift` 是调用入口。它们只依赖系统框架。Metal 后端的 DeepJIT 分支可单独使用。
+
+旧模型资产保持原位，依照格式和摘要重新核对。不要直接搬用历史路由表。程序文件、系统特化、内存中的函数句柄、校准计划和每会话可变状态各有独立的所有者。两个会话可以共享只读程序，不能共享可写 KV。Python 只在研究和独立校验中用来建造测试资产、核对答案及整理读数。
+
+## 模型和可见边界
+
+| # | 能力 | 实现位置 | 验证和限制 |
+| --- | --- | --- | --- |
+| 01 | 入口 · 硬件发现 | `Scheduling/Hardware` | `profile` 枚举 CPU 特性、物理内存、Metal 工作集与 ANE。输出不含唯一设备 ID |
+| 02 | 组件 · 可用性探测 | `Scheduling/Profiling` | `modelURLAndBindings` 校验复制、Accelerate、MPS、四种 Core AI 偏好的小图，记录准备、首次与预热耗时。不能预测真实模型胜者 |
+| 03 | 入口 · 画像与实时资源 | `Hardware`、`Profiling`、`PlanDirectory` | 画像绑定系统、框架、芯片和供电模式。请求时另采样可用页、压力、热状态与负载。可用内存是估值 |
+| 04 | 入口 · 资产清单、权重分片、预算 | `Support/Assets`、`Models/Text/Parameters` | 原生验证摘要、成员、路径与张量边界。外部信任锚由应用提供。大语音模型继续引用本地已有资产 |
+| 05 | 入口 · 多种导入器 | `Models/Import`、`Models/Speech`、`Models/Text` | 同一入口处理通用程序、等价图包、Qwen2、已有 ASR 导出。新的纯权重架构仍需要语义导入器 |
+| 06 | 组件 · 依赖、形状、状态、分割 | `Graph/Dataflow`、`Models/Graphs`、`Models/GraphPipeline` | `graphEdgesCostAndState`、`textGraphOwnership` 检查拓扑、形状、生命周期和状态归属。系统封装图只允许在公开函数间切分 |
+
+## 图执行
+
+| # | 能力 | 实现位置 | 验证和限制 |
+| --- | --- | --- | --- |
+| 07 | 组件及实验 · BC1S、1×1 投影、QKV 融合 | `Runtime/Projection`、`Graph/TensorGraph`、`experiments/oracles/graphs.py` | `projectionBackends` 与单层独立 FP32 参考。Swift 可选择预先生成的卷积图。`Rewrites` 另从可编辑图推导共享输入的投影组合，不能改写系统封装图内部权重 |
+| 08 | 组件 · 批量头、逐头、分组、GQA、交叉及因果注意力 | `Graph/Attention` | `attentionAxesAndTiles` 用独立 FP64 参考校验多个 batch、因果偏移、有效长度和四维 key 轴归一化 |
+| 09 | 组件及实验 · 查询分块 | `Attention.Strategy`、`experiments/oracles/attention.py` | `inferredRewritesMatchIndependentReference` 与 `pruneScratchBeforeExecution` 验证自动生成的 128 / 256 / 512 分块保留全部 K/V，去掉相同尾块并限制分数缓冲。独立图生成另限制静态展开规模 |
+| 10 | 入口 · 静态、动态、多形状、局部失败 | `Models/GraphFamily`、`Runtime/Program` | `familyDispatch` 在同一资产中选静态入口，未见长度走动态参考。缺失函数和错误结果分别排除 |
+| 11 | 入口及组件 · 跨层整图与分段 | `GraphPipeline`、`TensorGraph` | `enumerateCutsAndRejectBrokenEdges` 用同一双投影模型验证整图及 CPU / GPU / ANE 偏好组合。计入函数交接和等待。不能假设融合后更快 |
+| 12 | 组件 · 布局、步长、补齐和分窗 | `Graph/Layout`、`Graph/WindowLayout` | `denseAndWindowViews` 验证负步长、五维分窗及逆变换。对齐字节数是逻辑估计 |
+| 13 | 组件 · 绑定与内存交接 | `Runtime/Bindings` | `modelURLAndBindings` 验证实际可写的 NDArray、Bytes、Metal 和 IOSurface，区分显式重排与宿主暂存。系统内部复制不可见 |
+| 14 | 组件 · 有限精度 | `Runtime/Projection` | `finiteRewrites` 校验 RMSNorm、SiLU、半精度缩放残差和溢出拒绝。低精度图仍需逐个比较 |
+| 15 | 组件 · 表达式与交叉注意力复用 | `TensorGraph`、`Graph/CrossAttention` | `pureComputationIsLocal`、`requestScopedCrossAttention`。纯表达式按后端隔离。静态 K/V 按一次请求的输入与权重建立，新输入必须换对象 |
+
+## 编译、特化和故障
+
+| # | 能力 | 实现位置 | 验证和限制 |
+| --- | --- | --- | --- |
+| 16 | 组件 · 图身份与不可变权重 | `Runtime/Artifact` | `recipeIdentityAndRepairPolicy` 覆盖图内容、依赖、权重字节、布局、形状、精度、入口、状态、重写和附加签名。应用构建器负责声明依赖 |
+| 17 | 组件 · 资产复用 | `ArtifactStore`、`PreparationPool` | `artifactPublicationAndSpecialization`、`preparationDeduplicatesAndUnpins`。文件锁、临时发布、摘要复核、并发去重。文件复用与系统特化命中分开记录 |
+| 18 | 入口及组件 · 预特化、打开、执行与状态 | `Runtime/ProgramStore`、`Runtime/Program` | `specialize` 不解析函数，`prime` 按名打开。`sharedNativeHandle` 校验共享和偏好隔离。系统决定特化驻留时长 |
+| 19 | 组件 · ANE 重载恢复 | `ProgramStore.recover` | `recoveryTransaction` 注入全入口查找错误，真实子进程预热、定向失效和输出校验。默认关闭，仅对命中后且全入口匹配的失败重试一次。正在使用的特化可能无法删除 |
+| 20 | 实验及组件 · 隔离和失败留痕 | `IsolatedProbe`、`experiments/validate_variants.py` | `workerOutcomes` 区分超时、信号和非零退出。每个高风险实例独立进程。保护性终止不能归因于 SDK 崩溃 |
+
+## KV 与会话
+
+| # | 能力 | 实现位置 | 验证和限制 |
+| --- | --- | --- | --- |
+| 21 | 组件及实验 · 因果预填、解码和重算 | `State/SequenceSession`、`Models/Text` | `isolatedVariant` 在完整重算、显式和原生 KV 上交错两个会话，比较完整历史、每步输出、重置和替换提示 |
+| 22 | 组件及实验 · 三种 KV 布局和槽更新 | `State/PortableKV`、`experiments/oracles/graphs.py` | 合并、分通道、逐头，比较有效区和未写尾部。注意力读取旧前缀并单独加入当前一次。已知不安全的同次写后读取图不注册 |
+| 23 | 实验及组件 · 切片、门控和单查询归约 | `PortableKV`、`experiments/oracles/state_compat.py` | 动态切片更新仅在 GPU 偏好隔离验证，ANE 路径使用门控。构图兼容层仅在实验中。未默认引入页间移位、前后缀分割 |
+| 24 | 组件 · 分页、分组查询、在线 softmax | `State/PagedKV`、`SoftmaxPartial` | `pageBoundariesAndLatePreparation` 等检查跨页、分块归并、多 token 和全局偏移。分页正确性不意味着必然加速 |
+| 25 | 组件 · 预算与写入失败 | `MemoryBudget`、`ProgramState` | `budgetAndStateIsolation`、`noReplayAfterSubmission`。共享预算只覆盖被管理的缓冲。失败的可变状态须重新建立 |
+| 26 | 组件 · 预编译和淘汰 | `Runtime/Preparation`、`Lookahead` | 有界队列、并发限制、使用中保护、缓存去重和准备提前量。未就绪时可走已知可用的通用路径 |
+| 27 | 组件 · 容量切图 | `State/ProgramPages` | `realCapacityHandoff` 验证 3→4→5 图切换、NDArray 页地址及全局位置，使用实机程序和同一独立参考 |
+| 28 | 入口 · 原生状态布局 | `Program.makeState`、`SpeechRunner` | 按函数描述符创建状态。`interleavedSpeechRequests` 对照独立请求。没有迁移契约的解码器保持固定 |
+| 29 | 组件 · 显式迁移、并行计算与归并 | `PortableKV`、`SplitProjection` | `crossesDevicesWithoutDroppingHistory`、`projectionBackends` 使用 Metal 私有缓冲和真实 CPU / GPU 工作。不能从该结果推断可迁移 Core AI 私有状态 |
+
+## 调度和验证
+
+| # | 能力 | 实现位置 | 验证和限制 |
+| --- | --- | --- | --- |
+| 30 | 入口 · 设备选择与强制指定 | `Adaptive`、`Models/Import` | CPU、MPS、Core AI 系统默认、仅 CPU 和两种加速器偏好。同一模型句柄可逐请求选择目标，显式选择失败直接报告 |
+| 31 | 入口 · 延迟、芯片能耗和 EDP | `Scheduling/Calibration`、`Scheduler` | `pairedObjectivesAndSafety` 检查配对轮次、跨轮中位数、噪声、数值失败和功率缺失。无实测能耗的决策标为未校准 |
+| 32 | 组件 · 预计步骤和完整请求 | `RequestMeasurement.estimate`、`TextWorkload` | 预填成本加预计步数乘单步成本只作候选估算。计划使用完整请求。语音长度由可见输入确定，不读取未来 token |
+| 33 | 入口 · 计划持久化和失效 | `PlanDirectory`、`Calibration.matched` | `coldAndWarmAndPlanReload`、`independentShapeQualification` 检查硬件、堆栈、模型、供电、形状和输入次序。独立复测重读计划并核验 SHA |
+| 34 | 入口 · 资源准入与退避 | `Engine.run` | 只重试提交前拒绝。`SpeechLab replay` 在真实转写前注入一次准入拒绝，检查替代、退避、恢复和强制指定失败 |
+| 35 | 入口 · 在线反馈 | `Scheduler.observe` | `feedbackSwitchesRollsBackAndNeverGuessesJoules`、`feedbackCanRecoverAfterBothDevicesChangeSpeed` 和 `interruptedEnergyFeedbackDoesNotPinATrial` 验证持续退化、试用、最短驻留、设备恢复和读数中断。正常语音测试未接入在线能量计，能耗决策使用校准表。`ChipPowerLog` 与 `SequenceLab feedback` 单独验证按窗口读数 |
+| 36 | 组件 · 冷热成本和跨阶段选择 | `Graph/Dataflow`、`Series`、`GraphPipeline` | 估算包含准备、传输、同步、峰值和复用次数。自动模式按有测量的完整路线决策。没有公开中间张量时保留整图 |
+| 37 | 入口 · 量化语音模型 | `Models/Speech`、`Models/Tokenizer` | 只读映射 I8 嵌入、原生音频特征、分块预填、状态解码和字节级输出。校准分别检查有效编码向量与完整 token，旧版计划隔离 |
+| 38 | 实验 · 对照和审计 | `experiments/Measurement`、`experiments/speech` | 五组、轮换、独占锁、原始 JSONL、CSV、离线 HTML 和独立重算。主实验的完整默认路径受资源保护限制 |
+| 39 | 入口及组件 · 迁移 | `Workload`、`Calibrator`、`experiments/check_cli.py` | 非语言图、双层语言模型、语音共用调度器。分别验证首用、加载、选择、回退和独立输入 |
+| 40 | 组件 · 低比特、专家和分块 | `Optimization/Quantization`、`Optimization/Experts` | `lowBitLinear`、`expertDispatchAndPrefetch` 验证 Metal 内 I4/I8 解包与归约、专家热度预取和异构归并。没有完整 MoE 模型加速证据 |
+
+## 如何解释
+
+实验资产的生成、实机探测、自动资格登记和生产请求是四个独立步骤。可编辑计算图能显式构造投影和注意力候选。封装的语音资产只暴露两个模型之间、解码器各函数之间的边界。语音测量无法证明全部 40 项组件对该模型都有收益。详见[结果和适用范围](RESULTS.zh.md)、[接口说明](API.md)和[实验复现](../experiments/README.md)。

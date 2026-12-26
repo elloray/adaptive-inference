@@ -1,0 +1,313 @@
+import AdaptiveInference
+import CoreAI
+import Foundation
+
+private let help = """
+    adaptive-inference profile [--save FILE]
+    adaptive-inference inspect MODEL [--digest SHA256]
+    adaptive-inference run MODEL CALL.json [--goal performance|energy|balanced] [--plan FILE]
+        [--unit UNIT | --route ID] [--digest SHA256] [--report FILE] [--private]
+    adaptive-inference calibrate MODEL SETS.json [--digest SHA256] [--save FILE] [--power-file JSONL]
+        [--decoder UNIT] [--program-index-digest SHA256]
+    adaptive-inference transcribe MODEL AUDIO.wav [--goal performance|energy|balanced]
+        [--plan FILE] [--mode dynamic|frozen|fixed|direct] [--encoder UNIT]
+        [--decoder UNIT] [--prefill greedy|padded] [--digest SHA256] [--report FILE] [--private | --token-fingerprint]
+    adaptive-inference generate MODEL PROMPT [--max N] [--route ID]
+        [--goal performance|energy|balanced] [--plan FILE] [--digest SHA256] [--program-index-digest SHA256]
+        [--report FILE] [--private | --token-fingerprint]
+    adaptive-inference plan MEASUREMENTS.json [--save FILE]
+    adaptive-inference specialize MODEL.aimodel [--unit UNIT] [--digest SHA256]
+    adaptive-inference prime MODEL.aimodel [--unit UNIT] [--digest SHA256]
+
+    UNIT is system, cpu, gpu or ane. Direct uses system defaults unless explicitly overridden.
+    Automatic speech loading prefers a single ANE decoder on compatible hosts.
+    Explicit plan errors are fatal. Without a matching plan, automatic execution uses a safe baseline.
+    Use ADAPTIVE_PLAN_DIRECTORY to isolate CLI plans from the system model cache.
+    Use --token-fingerprint only for public fixtures. The digest can reveal repeated outputs.
+    Use --private to suppress text. Reports contain timings and decisions, without recordings or text.
+    """
+
+private struct Arguments {
+    let command: String
+    var names = [String]()
+    var flags = [String: String]()
+    var quiet = false
+    var fingerprint = false
+    init(_ args: [String]) throws {
+        command = args.first ?? "help"
+        var next = 1
+        while next < args.count {
+            let item = args[next]
+            next += 1
+            if item == "--private" {
+                quiet = true
+            } else if item == "--token-fingerprint" {
+                guard ["generate", "transcribe"].contains(command), !fingerprint else {
+                    throw AdaptiveError(help)
+                }
+                fingerprint = true
+            } else if item.hasPrefix("--") {
+                let key = String(item.dropFirst(2))
+                guard flags[key] == nil, next < args.count else {
+                    throw AdaptiveError("duplicate or incomplete option \(key)")
+                }
+                flags[key] = args[next]
+                next += 1
+            } else {
+                names.append(item)
+            }
+        }
+    }
+
+    func tokenDigest(_ ids: [Int]) throws -> String? {
+        guard fingerprint else { return nil }
+        let words = try ids.map { value -> Int32 in
+            guard let word = Int32(exactly: value) else { throw AdaptiveError("token outside Int32 range") }
+            return word.littleEndian
+        }
+        return words.withUnsafeBytes { Evidence.digest(Data($0)) }
+    }
+
+    func validate(_ count: Int, _ options: Set<String>) throws {
+        guard !(fingerprint && quiet), names.count == count, Set(flags.keys).isSubset(of: options) else {
+            throw AdaptiveError(help)
+        }
+    }
+    func option<T: RawRepresentable>(_ name: String, _ fallback: T) throws -> T where T.RawValue == String {
+        guard let value = flags[name] else { return fallback }
+        guard let result = T(rawValue: value) else { throw AdaptiveError("invalid \(name)") }
+        return result
+    }
+    func url(_ option: String) -> URL? { flags[option].map { URL(fileURLWithPath: $0) } }
+}
+
+private struct Performance: Encodable {
+    let model: String
+    let route: String
+    let receipt: Receipt?
+    let loadMS, requestMS: Double
+    let tokens: Int
+    let featuresMS, encoderMS: Double?
+    let prefillMS, decodeMS: Double
+    var tokenDigest: String? = nil
+}
+
+private struct Inspection: Encodable {
+    let kind, digest: String
+    let programs: [ProgramSummary]
+    let parameterBytes: Int?
+}
+
+@main
+struct CLI {
+    static func main() async {
+        do { try await run(Arguments(Array(CommandLine.arguments.dropFirst()))) } catch {
+            FileHandle.standardError.write(Data("adaptive-inference: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+
+    /// Applications pass a PlanDirectory explicitly. Only this executable
+    /// honors an environment override, leaving Core AI caches untouched.
+    private static var plans: PlanDirectory {
+        guard let path = ProcessInfo.processInfo.environment["ADAPTIVE_PLAN_DIRECTORY"], !path.isEmpty
+        else { return PlanDirectory() }
+        return PlanDirectory(URL(fileURLWithPath: path, isDirectory: true))
+    }
+
+    private static func write<T: Encodable>(_ value: T, file: URL? = nil, diagnostic: Bool = false) throws {
+        if let file { try Evidence.save(value, at: file) }
+        let handle = diagnostic ? FileHandle.standardError : .standardOutput
+        handle.write(try Evidence.data(value, readable: !diagnostic))
+        handle.write(Data([10]))
+    }
+
+    private static func run(_ args: Arguments) async throws {
+        if ["help", "--help", "-h"].contains(args.command) { print(help); return }
+        if args.command == "profile" {
+            try args.validate(0, ["save"])
+            try write(HardwareProfile.current(), file: args.url("save"))
+            return
+        }
+        guard let first = args.names.first else { throw AdaptiveError(help) }
+        let root = URL(fileURLWithPath: first)
+        let digest = args.flags["digest"]
+        switch args.command {
+        case "inspect":
+            try args.validate(1, ["digest"])
+            if root.pathExtension == "aimodel" {
+                let model = try Artifact.open(root, expectedDigest: digest)
+                try write(
+                    Inspection(
+                        kind: "program", digest: model.digest, programs: [model.summary], parameterBytes: nil))
+            } else if FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
+                let model = try GraphFamily(at: root, trustedDigest: digest)
+                try write(
+                    Inspection(
+                        kind: "family", digest: model.identity.model, programs: model.summaries,
+                        parameterBytes: nil))
+            } else if FileManager.default.fileExists(atPath: root.appending(path: "echo-model.json").path) {
+                let model = try QwenASR(at: root, trustedDigest: digest)
+                let summaries = try ["audio_encoder.aimodel", "decoder.aimodel"].map {
+                    try ProgramSummary(asset: root.appending(path: $0))
+                }
+                try write(
+                    Inspection(kind: "speech", digest: model.identity, programs: summaries, parameterBytes: nil)
+                )
+            } else {
+                let model = try Qwen2(at: root, trustedDigest: digest)
+                try write(
+                    Inspection(
+                        kind: "text", digest: model.identity, programs: [], parameterBytes: model.parameterBytes
+                    ))
+            }
+        case "run":
+            try args.validate(2, ["digest", "plan", "goal", "report", "unit", "route"])
+            let explicit = try args.flags["unit"].map { _ in try args.option("unit", Preference.system) }
+            if explicit != nil && args.flags["route"] != nil { throw AdaptiveError("choose a unit or route") }
+            let mode = args.flags["route"].map { ExecutionMode.fixed($0) } ?? .dynamic
+            let options = LoadOptions(
+                digest: digest, plan: args.url("plan"), plans: plans, mode: mode, preference: explicit)
+            let call = try Evidence.read(FunctionCall.self, at: URL(fileURLWithPath: args.names[1]))
+            let goal = try args.option("goal", Goal.performance)
+            let handle = try await Adaptive.load(model: root, goal: goal, options: options)
+            let item = try await handle.call(call.materialize())
+            if !args.quiet { try write(item.output.mapValues { try TensorValues($0) }) }
+            try write(item.receipt, file: args.url("report"), diagnostic: true)
+        case "calibrate":
+            try args.validate(2, ["digest", "program-index-digest", "decoder", "save", "power-file"])
+            let sets = try CalibrationInput.samples(at: URL(fileURLWithPath: args.names[1]), for: root)
+            let decoder = try args.flags["decoder"].map { _ in try args.option("decoder", Preference.system) }
+            let options = LoadOptions(
+                digest: digest, programIndexDigest: args.flags["program-index-digest"], preference: decoder)
+            let meter: Calibrator.Meter?
+            if let log = args.url("power-file") {
+                let reader = try ChipPowerLog(log)
+                meter = { try await reader.measure($0) }
+            } else {
+                meter = nil
+            }
+            let plan = try await Adaptive.calibrate(model: root, samples: sets, options: options, power: meter)
+            if let dest = args.url("save") { try plan.save(at: dest) } else { _ = try plans.install(plan) }
+            print("Qualified routes:", plan.qualified.sorted().joined(separator: ", "))
+            print("Excluded routes:", plan.failures.keys.sorted().joined(separator: ", "))
+            for item in plan.rejections ?? [] {
+                print("Class rejection", item.route, item.request.phase, item.request.shape, item.reason)
+            }
+            print(
+                "Energy measurements:", plan.observations.filter { $0.mj != nil }.count, "of",
+                plan.observations.count)
+        case "plan":
+            try args.validate(1, ["save"])
+            let table = try Calibration.importMeasurements(root)
+            if let url = args.url("save") {
+                try table.save(at: url)
+                _ = try Calibration.load(from: url, identity: table.identity)
+                print("Verified plan file")
+            } else {
+                _ = try plans.install(table)
+                print("Installed matching measurements in the local plan directory")
+            }
+        case "specialize", "prime":
+            try args.validate(1, ["unit", "digest"])
+            let unit = try args.option("unit", Preference.system)
+            let asset = try Artifact.open(root, expectedDigest: digest)
+            try asset.summary.checkRecurrent(on: unit)
+            let start = ContinuousClock.now
+            if args.command == "specialize" {
+                let source = try await ProgramStore.specialize(asset, preference: unit)
+                print(source.rawValue, milliseconds(.now - start))
+            } else {
+                let handle = try await Program(asset: asset.url, preference: unit, required: Set(asset.entries))
+                print("Loaded", handle.descriptors.count, "entries", milliseconds(.now - start))
+            }
+        case "transcribe":
+            try args.validate(2, ["digest", "plan", "goal", "mode", "encoder", "decoder", "prefill", "report"])
+            try await speech(root, args)
+        case "generate":
+            try args.validate(2, ["digest", "program-index-digest", "max", "goal", "plan", "route", "report"])
+            let maximum = Int(args.flags["max"] ?? "16") ?? 0
+            let goal = try args.option("goal", Goal.performance)
+            let settings = LoadOptions(
+                digest: digest, programIndexDigest: args.flags["program-index-digest"], plan: args.url("plan"),
+                plans: plans,
+                mode: args.flags["route"].map { .fixed($0) } ?? .dynamic)
+            let opened = ContinuousClock.now
+            let handle = try await Adaptive.load(model: root, goal: goal, options: settings)
+            guard case .text(let engine) = handle else { throw AdaptiveError("expected text model") }
+            let start = ContinuousClock.now
+            let tokens = try engine.model.model.tokenize(args.names[1])
+            let item = try await handle.generate(Prompt(tokens, maximum: maximum))
+            let elapsed = milliseconds(.now - start)
+            if !args.quiet { print(item.output.text) }
+            try write(
+                Performance(
+                    model: engine.model.identity.model, route: item.receipt.decision.route,
+                    receipt: item.receipt, loadMS: milliseconds(start - opened), requestMS: elapsed,
+                    tokens: item.output.tokens.count, featuresMS: nil, encoderMS: nil,
+                    prefillMS: item.output.prefillMS, decodeMS: item.output.decodeMS.reduce(0, +),
+                    tokenDigest: args.tokenDigest(item.output.tokens)),
+                file: args.url("report"), diagnostic: true)
+        default: throw AdaptiveError(help)
+        }
+    }
+
+    private static func speech(_ root: URL, _ args: Arguments) async throws {
+        let waveform = try Waveform(url: URL(fileURLWithPath: args.names[1]))
+        let goal = try args.option("goal", Goal.performance)
+        let mode = args.flags["mode"] ?? "dynamic"
+        let encoder = try args.option("encoder", Preference.system)
+        let decoder = try args.option(
+            "decoder",
+            mode == "direct"
+                ? Preference.system : (HardwareProfile.current().neuralEngines > 0 ? .ane : .system))
+        let fixed = try SpeechRoute(
+            encoder: encoder, decoder: decoder, prefill: args.option("prefill", Prefill.greedy))
+        let plan = args.url("plan")
+        let requested: ExecutionMode
+        switch mode {
+        case "dynamic", "frozen":
+            guard args.flags["encoder"] == nil && args.flags["prefill"] == nil else {
+                throw AdaptiveError("use --mode fixed to select a route")
+            }
+            requested = mode == "dynamic" ? .dynamic : .frozen
+        case "direct", "fixed":
+            guard plan == nil else {
+                throw AdaptiveError("direct and fixed modes do not consume a routing plan")
+            }
+            requested = .fixed(fixed.id)
+        default: throw AdaptiveError("invalid speech mode")
+        }
+        let opened = ContinuousClock.now
+        let result: Transcript, receipt: Receipt?, model: String
+        let start: ContinuousClock.Instant
+        if mode == "direct" {
+            let package = try QwenASR(at: root, trustedDigest: args.flags["digest"])
+            let runner = try await SpeechRunner(package, encoders: [encoder], decoder: decoder)
+            model = package.identity
+            start = .now
+            result = try await runner.transcribe(waveform, encoder: encoder, prefill: fixed.prefill)
+            receipt = nil
+        } else {
+            let options = LoadOptions(
+                digest: args.flags["digest"], plan: plan, plans: plans, mode: requested, preference: decoder)
+            let handle = try await Adaptive.load(model: root, goal: goal, options: options)
+            guard case .speech(let engine) = handle else { throw AdaptiveError("expected speech model") }
+            model = engine.model.identity.model
+            start = .now
+            let item = try await handle.transcribe(waveform)
+            result = item.output
+            receipt = item.receipt
+        }
+        let elapsed = milliseconds(.now - start)
+        let tokenDigest = try args.tokenDigest(result.tokens)
+        if !args.quiet { print(result.text) }
+        try write(
+            Performance(
+                model: model, route: receipt?.decision.route ?? fixed.id, receipt: receipt,
+                loadMS: milliseconds(start - opened), requestMS: elapsed, tokens: result.tokens.count,
+                featuresMS: result.featureMS, encoderMS: result.encoderMS, prefillMS: result.prefillMS,
+                decodeMS: result.decodeMS, tokenDigest: tokenDigest), file: args.url("report"), diagnostic: true
+        )
+    }
+}
