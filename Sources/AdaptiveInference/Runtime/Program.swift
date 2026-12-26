@@ -119,6 +119,13 @@ public final class ProgramState: Sendable {
 public enum ProgramFailure: Error, CustomStringConvertible {
     case entry(String)
     case lookup([String: String])
+
+    // The Swift bridge can describe distinct native errors as just "nilError".
+    // Keep the dynamic type for diagnostics and the opt-in cache repair gate.
+    static func detail(_ error: Error) -> String {
+        "\(String(reflecting: type(of: error))): \(error)"
+    }
+
     public var description: String {
         switch self {
         case .entry(let reason): return "function unavailable: " + reason
@@ -153,7 +160,7 @@ public actor Program {
             do {
                 guard let fn = try loaded.loadFunction(named: name) else { throw ProgramFailure.entry(name) }
                 entries[name] = fn
-            } catch { errors[name] = String(describing: error) }
+            } catch { errors[name] = ProgramFailure.detail(error) }
         }
         if entries.isEmpty && !errors.isEmpty { throw ProgramFailure.lookup(errors) }
         guard !entries.isEmpty, required.isSubset(of: entries.keys) else {

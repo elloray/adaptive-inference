@@ -19,7 +19,8 @@ private actor FaultyLookup {
 }
 
 private func injected(_ asset: Artifact) -> ProgramFailure {
-    .lookup(Dictionary(uniqueKeysWithValues: asset.entries.map { ($0, "Foundation._GenericObjCError") }))
+    .lookup(
+        Dictionary(uniqueKeysWithValues: asset.entries.map { ($0, "Foundation._GenericObjCError: nilError") }))
 }
 
 @Test(.enabled(if: hasFixtures)) func recoveryTransaction() async throws {
@@ -48,6 +49,14 @@ private func injected(_ asset: Artifact) -> ProgramFailure {
             asset, preference: .ane, wasCached: false,
             failure: injected(asset), started: .now
         ) { try await conflict.open() }
+    }
+    for level in [0, 2, 4] {
+        await #expect(throws: ProgramFailure.self) {
+            try await protected.recover(
+                asset, preference: .ane, wasCached: true,
+                failure: injected(asset), started: .now, pressure: { level }
+            ) { try await conflict.open() }
+        }
     }
     #expect(await conflict.calls == 1)
     // Only invalidate the newly created and verified test-owned entry.

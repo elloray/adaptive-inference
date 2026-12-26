@@ -32,6 +32,19 @@ func recipe(_ data: Data, layout: String = "row", revision: String = "v1") throw
     #expect(try key != recipe(first, layout: "bchw").key)
     let marker = "Foundation._GenericObjCError"
     let failure = ProgramFailure.lookup(["a": marker])
+    let actual = ProgramFailure.lookup(["a": marker + ": nilError", "b": marker + ": nilError"])
+    #expect(ProgramStore.canRepair(actual, entries: ["a", "b"], preference: .ane))
+    struct OtherError: Error, CustomStringConvertible {
+        let description: String
+    }
+    for message in ["nilError", marker + ": nilError", marker + ": capacity", "wrapped " + marker] {
+        let detail = ProgramFailure.detail(OtherError(description: message))
+        #expect(detail.contains("OtherError"))
+        #expect(detail.hasSuffix(": " + message))
+        #expect(!ProgramStore.canRepair(ProgramFailure.lookup(["a": detail]), entries: ["a"], preference: .ane))
+    }
+    let partial = ProgramFailure.lookup(["a": marker + ": nilError", "b": "nilError"])
+    #expect(!ProgramStore.canRepair(partial, entries: ["a", "b"], preference: .ane))
     #expect(ProgramStore.canRepair(failure, entries: ["a"], preference: .ane))
     #expect(!ProgramStore.canRepair(failure, entries: ["a", "b"], preference: .ane))
     #expect(!ProgramStore.canRepair(failure, entries: ["a"], preference: .gpu))
@@ -46,6 +59,13 @@ func recipe(_ data: Data, layout: String = "row", revision: String = "v1") throw
     defer { try? FileManager.default.removeItem(at: root) }
     for (binary, args, expected) in [
         ("/usr/bin/true", [], ProbeResult.Status.passed),
+        (
+            "/bin/sh",
+            [
+                "-c",
+                #"test "$HOME" = "$CFFIXED_USER_HOME" && test "${COREAI_JIT_CACHE_DIR:-$HOME/Library/Caches}" = "$HOME/Library/Caches""#,
+            ], .passed
+        ),
         ("/usr/bin/false", [], .failed), ("/bin/sleep", ["2"], .timeout),
     ] {
         let response = try await IsolatedProbe.run(

@@ -77,6 +77,9 @@ public enum IsolatedProbe {
                 at: home.appending(path: "Library/Caches"), withIntermediateDirectories: true)
             var env = ProcessInfo.processInfo.environment
             for name in ["HOME", "CFFIXED_USER_HOME", "TMPDIR", "XDG_CACHE_HOME"] { env[name] = home.path }
+            if env["COREAI_JIT_CACHE_DIR"] != nil {
+                env["COREAI_JIT_CACHE_DIR"] = home.appending(path: "Library/Caches").path
+            }
             child.environment = env
         }
         child.standardInput = FileHandle.nullDevice
@@ -188,12 +191,10 @@ public struct ProgramStore: Sendable {
         guard preference == .ane, case ProgramFailure.lookup(let issues) = error,
             !entries.isEmpty, Set(issues.keys) == Set(entries)
         else { return false }
-        return issues.values.allSatisfy {
-            let lower = $0.lowercased()
-            return $0.contains("Foundation._GenericObjCError")
-                && !["oom", "memory", "resource", "capacity", "timeout", "cancel"].contains(
-                    where: lower.contains)
-        }
+        // A bare description or a nested mention is not sufficient evidence.
+        // Match only the known complete type and the observed nil-error case.
+        let kind = "Foundation._GenericObjCError"
+        return issues.values.allSatisfy { $0 == kind || $0 == kind + ": nilError" }
     }
 
     private func load(_ asset: Artifact, _ preference: Preference, _ required: Set<String>) async throws
@@ -236,10 +237,13 @@ public struct ProgramStore: Sendable {
     func recover(
         _ asset: Artifact, preference: Preference, wasCached: Bool, failure: Error,
         started: ContinuousClock.Instant,
+        pressure: @Sendable () -> Int = { Resources.current().pressure },
         reopen: @Sendable () async throws -> Program
     ) async throws -> LoadedProgram {
         if case .disabled = recovery { throw failure }
-        guard wasCached, Self.canRepair(failure, entries: asset.entries, preference: preference) else {
+        guard wasCached, Self.canRepair(failure, entries: asset.entries, preference: preference),
+            pressure() == 1
+        else {
             throw failure
         }
         let lockURL: URL
@@ -257,6 +261,8 @@ public struct ProgramStore: Sendable {
         var action = "recheck"
         do {
             try asset.verify()
+            // FileLock.acquire may have waited for a repair by another process.
+            try require(pressure() == 1, "cache repair requires normal memory pressure")
             // Recheck the whole family. A partially usable family is never evicted.
             do {
                 let again = try await reopen()
@@ -266,6 +272,9 @@ public struct ProgramStore: Sendable {
             } catch {
                 guard Self.canRepair(error, entries: asset.entries, preference: preference) else { throw error }
             }
+            // Under pressure even a valid asset may report an empty lookup.
+            // Avoid starting a second process or evicting a usable entry.
+            try require(pressure() == 1, "cache repair requires normal memory pressure")
             let source: Specialization
             switch recovery {
             case .disabled: throw failure
