@@ -332,13 +332,16 @@ def training_room(table, classes, registered):
     return summary
 
 
-def evaluate(root, vectors, training, table, index, binary):
+def evaluate(root, vectors, training, table, index, binary, *, registered_worker=None):
     panel = load(root / "panel.json")
     check_panel(panel)
     plan_file = root / "plan.json"
     require(digest(plan_file) == digest(training / "plan.json"), "changed plan")
     registered = load(root / "design.json")
-    require(registered == {**design(plan_file, panel), "binary": index["binary"]}, "changed design")
+    # A separately pinned follow-up may test new code with the unchanged training table.
+    require((registered_worker is not None) == (panel["cohort"] == "transfer"), "worker scope")
+    worker = index["binary"] if registered_worker is None else registered_worker
+    require(registered == {**design(plan_file, panel), "binary": worker}, "changed design")
     truths, accuracy = reference(root, panel, index["pin"])
     logs = defaultdict(lambda: defaultdict(list))
     traces = defaultdict(lambda: defaultdict(list))

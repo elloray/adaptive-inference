@@ -50,7 +50,42 @@ def choose(pool, exclusions):
     return result
 
 
-def gather(root, prior, excluded):
+def transfer_selection(pool, exclusions):
+    """Reserve one final speaker-disjoint panel after both original allocations."""
+    initial = choose(pool, exclusions)
+    seen = set(exclusions)
+    seen.update(k.split("-")[0] for group in initial.values() for _, k, _ in group)
+    chosen = []
+    # Each source contributes at least one utterance in each shape. Match
+    # readers globally so a rare long input is not lost to a shorter bucket.
+    for source in ARCHIVES:
+        slots = [4, 3, 2, 1, 1] if source != "dev-clean" else [4, 4, 4, 3, 3, 3, 2, 2, 2, 1]
+        candidates = {}
+        for key in sorted(pool[source], key=lambda k: fingerprint(SEED + "transfer/" + k)):
+            reader = key.split("-")[0]
+            if reader not in seen:
+                candidates.setdefault(bucket(pool[source][key]), {}).setdefault(reader, key)
+
+        def match(i, slots=slots, candidates=candidates, source=source):
+            if i == len(slots):
+                return True
+            for reader, key in candidates.get(slots[i], {}).items():
+                if reader in seen:
+                    continue
+                seen.add(reader)
+                chosen.append((source, key, pool[source][key]))
+                if match(i + 1):
+                    return True
+                chosen.pop()
+                seen.remove(reader)
+            return False
+
+        if not match(0):
+            raise ValueError("insufficient remaining readers")
+    return {"transfer": chosen}
+
+
+def gather(root, prior, excluded, *, transfer=False):
     # The publisher supplies these MD5 digests. Pin input files with SHA-256 too.
     pool = {}
     releases = {}
@@ -79,17 +114,18 @@ def gather(root, prior, excluded):
                 if 16000 <= count <= 480000:
                     available[key] = count
         pool[source] = available
-    return choose(pool, excluded), releases
+    select = transfer_selection if transfer else choose
+    return select(pool, excluded), releases
 
 
-def run(root, training, history, output, private):
+def run(root, training, history, output, private, *, transfer=False):
     original = load(training)
     excluded = {k.split("-")[1] for k in original if k.startswith("EN-")}
     prior = dict(original)
     for path in history:
         prior.update(load(path))
     consumed = {row["sha256"] for row in prior.values()}
-    selection, releases = gather(root, prior, excluded)
+    selection, releases = gather(root, prior, excluded, transfer=transfer)
     audio = {}
     texts = {}
     for source in ARCHIVES:
@@ -152,5 +188,6 @@ if __name__ == "__main__":
     parser.add_argument("--history", type=Path, nargs="+", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--private", type=Path, required=True)
+    parser.add_argument("--transfer", action="store_true", help="Reserve a separate mixed-shape panel")
     args = parser.parse_args()
-    run(args.public, args.training, args.history, args.output, args.private)
+    run(args.public, args.training, args.history, args.output, args.private, transfer=args.transfer)

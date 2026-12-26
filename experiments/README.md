@@ -627,6 +627,43 @@ only and cannot establish how either policy generalizes. The report verifies
 that this repeat started after both evaluations. Omit the repeat and the
 `--sensitivity` option for just the held-out comparison.
 
+## Cross-request placement follow-up
+
+Use an independent release with placement tracking and the original frozen
+training table. Keep the two original result directories. Use a different
+Swift scratch path for the new version. See [the placement protocol](speech/PLACEMENT.md).
+Register the new binary and speaker panel **before** running any model on
+the new inputs. Keep the resulting registration and a digest of it.
+
+```bash
+NEXT="$WORK/next-swift"
+swift build -c release --build-tests -Xswiftc -enable-testing --scratch-path "$NEXT"
+NEW="$(swift build -c release --scratch-path "$NEXT" --show-bin-path)/SpeechLab"
+python "$LAB/routing_inputs.py" --transfer --public "$SLR12" --training "$MANIFEST" \
+  --history "$HISTORY1" "$HISTORY2" "$HISTORY3" --output "$DATA/followup" --private "$PRIVATE"
+META=(--registration "$DATA/contract.json" --training "$DATA/training")
+FRESH=(--panel "$DATA/followup/transfer.json" --pin "$PIN" --binary "$NEW")
+PREVIOUS=(--earlier "$DATA/panels/primary.json" "$DATA/panels/replication.json")
+python "$LAB/routing_placement.py" register "${META[@]}" "${PREVIOUS[@]}" "${FRESH[@]}"
+shasum -a 256 "$DATA/contract.json" > "$DATA/contract.sha256"
+python "$LAB/routing_native.py" "${FRESH[@]}" --model "$ASR" --build "$NEXT" \
+  --audio "$PRIVATE/transfer" --private "$PRIVATE/vectors" --output "$DATA/vectors"
+shasum -a 256 -c "$DATA/contract.sha256"
+python "$LAB/routing_placement.py" run "${META[@]}" "${PREVIOUS[@]}" "${FRESH[@]}" \
+  --audio "$PRIVATE/transfer" --model "$ASR" --private "$PRIVATE" --output "$DATA/transfer"
+python "$LAB/routing_placement.py" report "${META[@]}" --earlier "$DATA/primary" "$DATA/replication" \
+  --results "$DATA/transfer" --gates "$DATA/gates" --vectors "$DATA/vectors" \
+  --output "$DATA/placement" --replay "$NEW"
+python "$LAB/routing_browser.py" "$DATA/placement"
+```
+
+The transfer report compares all arms within the second binary. The
+`transitions.csv` table includes both original panels for context only.
+Changes between consecutive requests and feedback changes within a request
+class have separate counters. The new panel has its own accuracy check,
+fixed control, results and exclusions. It cannot provide a second independent
+replication for the new policy.
+
 ## Native integration checks with an existing speech package
 
 Each process loads the actual Swift executable or test host. Choose two

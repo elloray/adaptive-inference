@@ -11,6 +11,7 @@ from host import ResourceLimit, load, store, system_reserve
 from routing_calibration import refilter, trials, verify_outputs
 from routing_host import Interference, attempt, check_background
 from routing_native import BASELINE, TILES, UNITS, validate
+from routing_placement import contract, transitions
 from routing_report import (
     check_schedule,
     energy_factors,
@@ -119,6 +120,50 @@ class AuditTests(unittest.TestCase):
             check_schedule(windows, [{**repeat, "start": 12}])
         with self.assertRaises(ValueError):
             check_schedule(windows[::-1], [repeat])
+
+    def test_adjacent_preference_counts_do_not_relabel_feedback_switches(self):
+        def row(name, duration, **decision):
+            return {"route": name, "encoderMS": duration, "decision": decision}
+
+        window = {
+            "warmResults": [row("gpu/ane/greedy", 1), row(BASELINE, 2000)],
+            "results": [
+                row("gpu/ane/overlap", 1001),
+                row("gpu/ane/greedy", 1042, switched=True),
+                row("gpu/ane/padded", 3, reason="retained placement across request classes"),
+                row(BASELINE, 1000),
+            ],
+        }
+        self.assertEqual(
+            transitions(window),
+            {
+                "requests": 4,
+                "changes": 2,
+                "unchanged": 2,
+                "longAfter": 1,
+                "longSame": 1,
+                "retained": 1,
+                "withinClass": 1,
+                "maxEncoderMS": 1042,
+            },
+        )
+
+    def test_transfer_requires_a_new_worker_and_frozen_costs(self):
+        from unittest.mock import patch
+
+        table = {"observations": []}
+        store(self.root / "plan.json", {"table": table})
+        store(self.root / "sources.json", {"binary": "a" * 64, "pin": "model"})
+        store(self.root / "selection.json", {})
+        store(self.root / "observations.json", table)
+        with patch("routing_placement.combine", return_value=table):
+            with self.assertRaisesRegex(ValueError, "distinct release"):
+                contract(self.root, {}, [], "a" * 64)
+            with self.assertRaisesRegex(ValueError, "original panels"):
+                contract(self.root, {}, [], "b" * 64)
+            store(self.root / "observations.json", {"observations": [1]})
+            with self.assertRaisesRegex(ValueError, "calibration changed"):
+                contract(self.root, {}, [], "b" * 64)
 
     def test_paired_stability(self):
         self.assertEqual(gains([100, 50], [105, 45]), [-5, 10])
