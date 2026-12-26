@@ -57,18 +57,24 @@ python experiments/check_learning.py "$RUN/learning" --verify
 ADAPTIVE_TEST_LEARNING=1 swift test -c release --skip-build --no-parallel --filter automaticEnrollment
 ```
 
-To test a **single asset with no sidecars**, create two synthetic exports
-and launch the same native CLI for both. The public metadata contains
+To test a **single asset with no sidecars**, create three synthetic exports
+and launch the same native CLI for each. The third has two branches,
+two differently shaped inputs and a residual that bypasses both stages.
+The public metadata contains
 independent sample splits and an unordered list of pure functions. The
 test requires macmon, checks a third input against NumPy, attempts a
 deliberately incorrect function, reloads both goals in fresh processes and
-checks the refusal of an unqualified mixed route. Use an empty model
+checks the refusal of an unqualified mixed route. The separate `--recheck`
+pass runs every measured route on the third synthetic input and preserves
+its generated outputs for independent review. Use an empty model
 directory and a new output directory. The offline check needs neither the
 models nor the power meter.
 
 ```sh
 python experiments/check_topology.py "$RUN/topology" --binary "$BIN/adaptive-inference" \
     --fixtures "$RUN/composable"
+python experiments/check_topology.py "$RUN/topology" --binary "$BIN/adaptive-inference" \
+    --fixtures "$RUN/composable" --recheck
 python experiments/check_topology.py "$RUN/topology" --verify
 ```
 

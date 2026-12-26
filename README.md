@@ -36,7 +36,7 @@ The next ordinary request still uses the original objective.
 The library inspects exposed function signatures and declared data dependencies.
 A [single asset](docs/API.md#discovering-paths-in-one-program) can include
 samples and an unordered set of equivalent parts. Adaptive derives chains
-and tests placements using their named interfaces.
+and branched graphs from named interfaces, then tests device preferences.
 It cannot recover private operators from an opaque compiled program. A new
 weights-only architecture needs an importer. A Core AI device preference can
 allow fallback. A decision receipt describes the requested placement.

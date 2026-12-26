@@ -232,10 +232,41 @@ def validate(directory):
     }
 
 
+def validate_outputs(root, file):
+    """Use only the third, synthetic fixture output. Never infer a route from its name."""
+    plan, _, groups = audit_windows(root)
+    record = load(file)
+    require(record["plan"] == hashlib.sha256(plan.read_bytes()).hexdigest(), "plan changed")
+    require(record["cases"].keys() == groups.keys(), "not every measured candidate was checked")
+    errors = {}
+    for route, row in record["cases"].items():
+        receipt = row["receipt"]
+        require(
+            receipt["planSource"] == "explicit" and receipt["decision"]["route"] == route,
+            "forced route changed",
+        )
+        errors[route] = relative(row["output"], record["expected"])
+        require(errors[route] < 0.005, f"independent output mismatch for {route}")
+    return {"checked": len(errors), "maximumRelativeL2": max(errors.values())}
+
+
+def relative(y, expected):
+    [output] = expected
+    matrix = expected[output][0]
+    shape = [1, len(matrix), len(matrix[0])]
+    values = [x for row in matrix for x in row]
+    require(
+        list(y) == [output] and y[output]["shape"] == shape and y[output]["dtype"] == "float32",
+        "output contract",
+    )
+    return math.dist(y[output]["values"], values) / max(math.hypot(*values), 1e-12)
+
+
 def exercise(args, name):
     out = args.output / name
     bank = out / "bank"
-    bank.mkdir(parents=True, exist_ok=False)
+    if not args.recheck:
+        bank.mkdir(parents=True, exist_ok=False)
     env = {
         k: os.environ[k]
         for k in ("HOME", "CFFIXED_USER_HOME", "TMPDIR", "XDG_CACHE_HOME", "COREAI_JIT_CACHE_DIR")
@@ -244,17 +275,12 @@ def exercise(args, name):
     env.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", ADAPTIVE_PLAN_DIRECTORY=str(bank.resolve()))
     folder = args.fixtures / name
     model = folder / "model" / "network.aimodel"
-    if not folder.exists():
+    if not folder.exists() and not args.recheck:
         make_asset(args.fixtures, name)
     require(list(model.parent.iterdir()) == [model], "sidecar present")
     expected = load(folder / "expected.json")
-    [output] = expected
-    matrix = expected[output][0]
-    shape = [1, len(matrix), len(matrix[0])]
-    values = [x for row in matrix for x in row]
     source = folder / "call.json"
     contract = load(folder / "contract.json")
-    store(out / "contract.json", contract)
     calls = {}
 
     def invoke(*cmd, fail=None):
@@ -269,6 +295,21 @@ def exercise(args, name):
         return p.stdout
 
     inspect = json.loads(invoke("inspect", model))
+    if args.recheck:
+        # Keep the original timing bank immutable. Save only generated fixture outputs.
+        require(validate(out) == load(out / "verified.json"), "timing data changed")
+        require(inspect == load(out / "inspection.json"), "resolved a different model")
+        plan, _, groups = audit_windows(out)
+        target = out / "independent.json"
+        require(not target.exists(), "would replace a previous audit")
+        audit = {"plan": hashlib.sha256(plan.read_bytes()).hexdigest(), "expected": expected, "cases": {}}
+        for index, route in enumerate(sorted(groups)):
+            report = folder / f"report-{index}.json"
+            reply = invoke("run", model, source, "--route", route, "--plan", plan, "--report", report)
+            audit["cases"][route] = {"output": json.loads(reply), "receipt": load(report)}
+        store(target, audit)
+        return
+    store(out / "contract.json", contract)
     store(out / "inspection.json", inspect)
 
     def call(label, *flags, request=source, previous=None):
@@ -301,12 +342,7 @@ def exercise(args, name):
         if previous is not None:
             item["matchesReference"] = json.loads(reply) == json.loads(previous)
         else:
-            y = json.loads(reply)
-            require(
-                list(y) == [output] and y[output]["shape"] == shape and y[output]["dtype"] == "float32",
-                "output contract",
-            )
-            item["relativeL2"] = math.dist(y[output]["values"], values) / max(math.hypot(*values), 1e-12)
+            item["relativeL2"] = relative(json.loads(reply), expected)
         files = list(bank.glob("*.json"))
         if files:
             [plan] = files
@@ -353,7 +389,9 @@ if __name__ == "__main__":
     cli.add_argument("output", type=Path)
     cli.add_argument("--binary", type=Path)
     cli.add_argument("--fixtures", type=Path)
-    cli.add_argument("--verify", action="store_true")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true")
+    mode.add_argument("--recheck", action="store_true", help="Run each qualified route on a held-out input")
     cli.add_argument("--group", nargs="+", choices=["nonlinear", "features", "branched"])
     args = cli.parse_args()
     if not args.verify:
@@ -366,4 +404,7 @@ if __name__ == "__main__":
                 exercise(args, name)
         result = validate(args.output / name)
         require(load(args.output / name / "verified.json") == result, "unexpected summary")
+        extra = args.output / name / "independent.json"
+        if extra.exists():
+            result["independent"] = validate_outputs(args.output / name, extra)
         print(name, json.dumps(result, sort_keys=True), flush=True)

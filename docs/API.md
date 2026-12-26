@@ -189,20 +189,26 @@ unordered. No stage order, transfer table, devices or costs are supplied.
 Public Core AI summaries expose function interfaces and operation counts.
 They do not expose enough data dependencies to reconstruct an opaque graph.
 
-Adaptive connects identical sets of tensor names. It checks dtypes and
-shapes using the actual loaded function descriptors. All ports in a
-boundary must be consumed at the next stage. A path cannot mutate state,
-reuse a previous output name or split a branch across stages. For at most
-16 declared parts it admits up to 256 search states, four paths of two to
-eight calls and 16 derived placements. The planner tries uniform and
-mixed preferences on available devices alongside the original function.
+Adaptive works backwards from the named outputs, checks every public
+input and intermediate value has a consumer, and orders the selected
+functions by dependency. A tensor can have several readers and only
+one producer. For example, `gate(x) → scale` and `project(x,bias) → value`
+can feed `join(x,value,scale) → result`. The two branches share `x` with
+the residual. The executor awaits each function in dependency order and
+retains a tensor only through its last reader. It checks types and shapes
+using actual function descriptors and intersects the shape requirements
+of shared inputs. Writable state and cycles are excluded.
+
+For at most 16 declared parts the search admits up to 256 states, four
+subgraphs of two to eight calls and 16 derived placements. The planner
+tries uniform and mixed preferences alongside the original function.
 The ordinary device candidates remain available without this declaration.
 An invalid composition declaration fails import.
 
 Use `inspect` to list candidates. Names and compatible shapes alone cannot
 qualify a path. Calibration compares outputs against the original function
 on separate development and qualification inputs, then times complete
-chains, including their boundaries. Only matching entry and shape classes
+executions, including their boundaries. Only matching entry and shape classes
 can use a measured path. A fixed composed route requires the corresponding
 explicit `--plan`. An explicit `--unit` runs the original function. Unseen
 entries and shapes continue on the reference. To use several assets or
