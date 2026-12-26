@@ -59,6 +59,10 @@ public struct PackedWeights: Sendable {
     }
 
     public func project(_ input: Matrix, on executor: MetalExecutor) throws -> Matrix {
+        try autoreleasepool { try submit(input, on: executor) }
+    }
+
+    private func submit(_ input: Matrix, on executor: MetalExecutor) throws -> Matrix {
         try require(input.columns == columns, "packed projection dimensions")
         let count = try product([input.rows, rows])
         try require(max(count, rows * columns, input.elements.count) <= Int(UInt32.max), "Metal index overflow")
@@ -78,7 +82,7 @@ public struct PackedWeights: Sendable {
         enc.endEncoding()
         try executor.finish(command)
         let data = UnsafeBufferPointer(start: y.contents().assumingMemoryBound(to: Float.self), count: count)
-        return try Matrix(rows: input.rows, columns: rows, Array(data))
+        return try withExtendedLifetime(y) { try Matrix(rows: input.rows, columns: rows, Array(data)) }
     }
 
     private static let shader = """

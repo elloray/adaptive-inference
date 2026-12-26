@@ -81,6 +81,12 @@ public actor PortableKV {
         }
         try budget.acquire(2 * bytes)
         defer { budget.release(2 * bytes) }
+        // Keep only the destination alive when the transfer budget is released.
+        try autoreleasepool { try migrate(to: device) }
+        return Transfer(logicalBytes: bytes, elapsedMS: milliseconds(.now - start), position: position)
+    }
+
+    private func migrate(to device: ProjectionDevice) throws {
         func blit(_ src: any MTLBuffer, _ dest: any MTLBuffer, _ gpu: MetalExecutor) throws {
             let buffer = try gpu.commandBuffer()
             guard let enc = buffer.makeBlitCommandEncoder() else { throw AdaptiveError("no blit encoder") }
@@ -105,7 +111,6 @@ public actor PortableKV {
                         start: staging.contents().assumingMemoryBound(to: Float.self), count: bytes / 4)))
         default: throw AdaptiveError("inconsistent migration")
         }
-        return Transfer(logicalBytes: bytes, elapsedMS: milliseconds(.now - start), position: position)
     }
 
     public func decode(query: Matrix, key: Matrix, value: Matrix) throws -> Matrix {
@@ -139,7 +144,12 @@ public actor PortableKV {
             }
             storage = .host(history)
         case .metal(let gpu, let hist):
-            do { result = try submit(gpu, hist, query, key, value) } catch { valid = false; throw error }
+            do {
+                result = try autoreleasepool { try submit(gpu, hist, query, key, value) }
+            } catch {
+                valid = false
+                throw error
+            }
         }
         position += 1
         return result
@@ -174,7 +184,7 @@ public actor PortableKV {
         try gpu.finish(command)
         let raw = UnsafeBufferPointer(
             start: y.contents().assumingMemoryBound(to: Float.self), count: g.queryWidth)
-        return try Matrix(rows: 1, columns: g.queryWidth, Array(raw))
+        return try withExtendedLifetime(y) { try Matrix(rows: 1, columns: g.queryWidth, Array(raw)) }
     }
 
     private static let source = """

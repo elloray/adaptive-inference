@@ -47,7 +47,14 @@ public final class MetalExecutor: Sendable {
         }
     }
 
+    // MPS may retain command resources until the surrounding Objective-C
+    // pool drains. A single Swift task can submit thousands of projections.
+    // Wait for completion and copy out the value before draining each one.
     func project(_ x: Matrix, weights: Matrix) throws -> Matrix {
+        try autoreleasepool { try multiply(x, weights: weights) }
+    }
+
+    private func multiply(_ x: Matrix, weights: Matrix) throws -> Matrix {
         func make(_ rows: Int, _ columns: Int, values: [Float]? = nil) throws -> MPSMatrix {
             let stride = MPSMatrixDescriptor.rowBytes(fromColumns: columns, dataType: .float32)
             let descriptor = MPSMatrixDescriptor(
