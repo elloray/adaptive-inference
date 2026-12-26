@@ -4,6 +4,8 @@ import Darwin
 import Foundation
 import IOKit.ps
 import Metal
+import Synchronization
+import notify
 
 private func sysctlString(_ key: String) -> String {
     var length = 0
@@ -24,6 +26,43 @@ func supply() -> String {
         let value = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue()
     else { return "unknown" }
     return value as String
+}
+
+/// IOKit posts a Darwin notification when the power source changes. The
+/// status query itself can cost more than a short model call. Check the
+/// token on every admission, refreshing periodically even on a quiet token.
+/// Memory, thermal pressure and low-power mode are always read directly.
+private final class SupplyMonitor: Sendable {
+    static let shared = SupplyMonitor()
+    private let token: Int32?
+    private let snapshot = Mutex<SupplySnapshot>(.init())
+
+    private init() {
+        var handle: Int32 = -1
+        token = notify_register_check(kIOPSNotifyPowerSource, &handle) == NOTIFY_STATUS_OK ? handle : nil
+    }
+    deinit {
+        if let token { notify_cancel(token) }
+    }
+
+    func read() -> String {
+        guard let token else { return supply() }
+        return snapshot.withLock { state in
+            var changed: Int32 = 0
+            let status = notify_check(token, &changed)
+            return state.read(at: .now, refresh: status != NOTIFY_STATUS_OK || changed != 0, query: supply)
+        }
+    }
+}
+
+struct SupplySnapshot {
+    private var reading: (ContinuousClock.Instant, String)?
+    mutating func read(at time: ContinuousClock.Instant, refresh: Bool, query: () -> String) -> String {
+        if !refresh, let (deadline, value) = reading, time < deadline { return value }
+        let value = query()
+        reading = value == "unknown" ? nil : (time + .seconds(1), value)
+        return value
+    }
 }
 
 /// Static capabilities are cacheable. No device, host or user identifiers.
@@ -90,7 +129,7 @@ public struct Resources: Codable, Sendable {
             available: availableMemory(),
             pressure: Int(flag("kern.memorystatus_vm_pressure_level")),
             thermal: info.thermalState.rawValue, load: average,
-            lowPower: info.isLowPowerModeEnabled, powerSource: supply())
+            lowPower: info.isLowPowerModeEnabled, powerSource: SupplyMonitor.shared.read())
     }
 }
 

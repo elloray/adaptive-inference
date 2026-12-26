@@ -245,3 +245,56 @@ actor FaultWork: Workload {
     await #expect(throws: ProgramFailure.self) { try await engine.run(3) }
     #expect(await bad.calls == ["b"])
 }
+
+@Test func latencyBlocksFilterMicroburstsButNotSustainedChanges() throws {
+    func tiny(_ route: String, ms: Double) -> [RequestMeasurement] {
+        (0..<3).map {
+            .init(
+                route, request: forward, round: $0, sequence: "round-\($0)",
+                ms: ms, correct: true, requestCount: 1000)
+        }
+    }
+    let p = try table(tiny("a", ms: 0.05), tiny("b", ms: 0.04))
+    let resources = simulated(p.identity.hardware)
+    var s = try controller(p)
+    func observe(_ time: Double, on name: String) throws {
+        let d = try s.choose(forward, goal: .performance, resources: resources)
+        #expect(d.route == name)
+        #expect(s.observe(d, for: forward, ms: time) == time)
+    }
+    // A three-call burst is smaller than one comparison block.
+    for _ in 0..<3 { try observe(0.06, on: "b") }
+    for _ in 0..<27 { try observe(0.04, on: "b") }
+    for _ in 0..<30 { try observe(0.09, on: "b") }
+    for _ in 0..<30 { try observe(0.10, on: "a") }
+    let restored = try s.choose(forward, goal: .performance, resources: resources)
+    #expect(restored.route == "b" && restored.switched && restored.reason.contains("rolled back"))
+}
+
+@Test func changingSupplyInvalidatesPartialObservations() throws {
+    let identity = try mockIdentity()
+    let p = try table(records("a", [10, 10, 10]), records("b", [7, 7, 7]))
+    var s = try controller(p)
+    let available = simulated(identity.hardware)
+    let other = Resources(
+        available: available.available, lowPower: !available.lowPower, powerSource: available.powerSource)
+    for _ in 0..<2 {
+        let d = try s.choose(forward, goal: .performance, resources: available)
+        s.observe(d, for: forward, ms: 20)
+    }
+    let missing = try s.choose(forward, goal: .performance, resources: other)
+    #expect(!missing.calibrated && missing.route == "a")
+    let next = try s.choose(forward, goal: .performance, resources: available)
+    #expect(next.calibrated && next.route == "b")
+}
+
+@Test func supplySnapshotHonorsNotificationsExpiryAndReadFailures() {
+    var probe = SupplySnapshot()
+    let zero = ContinuousClock.now
+    #expect(probe.read(at: zero, refresh: false, query: { "AC" }) == "AC")
+    #expect(probe.read(at: zero + .milliseconds(5), refresh: false, query: { "unused" }) == "AC")
+    #expect(probe.read(at: zero + .milliseconds(6), refresh: true, query: { "battery" }) == "battery")
+    #expect(probe.read(at: zero + .seconds(2), refresh: false, query: { "AC" }) == "AC")
+    #expect(probe.read(at: zero + .seconds(3), refresh: true, query: { "unknown" }) == "unknown")
+    #expect(probe.read(at: zero + .seconds(3), refresh: false, query: { "UPS" }) == "UPS")
+}

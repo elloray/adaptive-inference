@@ -10,6 +10,35 @@ public struct Scheduler: Sendable {
         let goal: Goal
     }
 
+    /// One immutable set of comparisons per eligible request and route.
+    /// A nonresident load with a real setup cost still needs the live reuse estimate.
+    private struct Candidate: Sendable {
+        let rows: [RequestMeasurement]
+        let warm: [Goal: Series]
+        let setup: Bool
+        let observationsPerBlock: Int
+
+        init(_ rows: [RequestMeasurement]) {
+            self.rows = rows
+            setup = rows.contains { $0.loadMS > 0 }
+            var warm = [Goal: Series]()
+            for goal in Goal.allCases {
+                warm[goal] = Series(rows[0].route, rows: rows, goal: goal, resident: true, uses: 1)
+            }
+            self.warm = warm
+            // A handful of microsecond requests is not comparable to the
+            // mean of thousands. Group 1% of the shortest round, capped to
+            // preserve responsiveness for infrequent workloads and old plans.
+            let minimum = rows.map { $0.requestCount ?? 1 }.min() ?? 1
+            observationsPerBlock = min(1024, max(1, minimum / 100))
+        }
+
+        func score(_ objective: Goal, resident: Bool, uses: Int) -> Series? {
+            guard !resident && setup else { return warm[objective] }
+            return Series(rows[0].route, rows: rows, goal: objective, resident: false, uses: uses)
+        }
+    }
+
     private struct History: Sendable {
         var route: String
         var recent = [Double]()
@@ -17,6 +46,8 @@ public struct Scheduler: Sendable {
         var trial: Trial?
         var dwell = 0
         var missing = 0
+        var accumulated = 0.0
+        var observed = 0
         // A failed alternative can recover. Require two complete observation
         // windows before reconsidering it, and only on a fresh regression.
         func canRetry(_ candidate: String) -> Bool {
@@ -32,7 +63,7 @@ public struct Scheduler: Sendable {
     public let identity: PlanIdentity
     public let baseline: String
     public let adaptive: Bool
-    private var measurements: [RequestClass: [String: [RequestMeasurement]]] = [:]
+    private var measurements: [RequestClass: [String: Candidate]] = [:]
     private var blocked = Set<String>()
     private var history: [Key: History] = [:]
     private let fallbackReason: String
@@ -51,7 +82,7 @@ public struct Scheduler: Sendable {
             try plan.validate()
             try require(plan.identity == identity && plan.baseline == baseline, "stale calibration")
             blocked = Set(plan.failures.keys)
-            measurements = plan.matched
+            measurements = plan.matched.mapValues { $0.mapValues(Candidate.init) }
         }
     }
 
@@ -87,10 +118,7 @@ public struct Scheduler: Sendable {
 
         func scores(_ objective: Goal) -> [Series] {
             feasible.compactMap { route in
-                guard let rows = groups[route.id] else { return nil }
-                return Series(
-                    route.id, rows: rows, goal: objective, resident: resident.contains(route.id),
-                    uses: expectedUses)
+                groups[route.id]?.score(objective, resident: resident.contains(route.id), uses: expectedUses)
             }
         }
 
@@ -237,12 +265,15 @@ public struct Scheduler: Sendable {
         func interrupted(_ source: History) -> History {
             var updated = source
             updated.recent.removeAll(keepingCapacity: true)
+            updated.accumulated = 0
+            updated.observed = 0
             if source.trial != nil { updated.missing = min(3, source.missing + 1) }
             return updated
         }
+        guard let candidate = measurements[request]?[decision.route] else { return nil }
         var duration = ms
         if decision.objective == .performance,
-            let typical = measurements[request]?[decision.route]?.first?.meanUnits
+            let typical = candidate.rows.first?.meanUnits
         {
             guard let work, work.elapsedMS <= ms else {
                 history[key] = interrupted(entry)
@@ -254,8 +285,16 @@ public struct Scheduler: Sendable {
             if entry.trial != nil || !entry.recent.isEmpty { history[key] = interrupted(entry) }
             return nil
         }
-        entry.dwell = min(entry.dwell + 1, 1000)
-        entry.recent = Array((entry.recent + [value]).suffix(3))
+        let count = decision.objective == .performance ? candidate.observationsPerBlock : 1
+        entry.observed += 1
+        entry.accumulated += (value - entry.accumulated) / Double(entry.observed)
+        if entry.observed == count {
+            entry.dwell = min(entry.dwell + 1, 1000)
+            if entry.recent.count == 3 { entry.recent.removeFirst() }
+            entry.recent.append(entry.accumulated)
+            entry.observed = 0
+            entry.accumulated = 0
+        }
         history[key] = entry
         return decision.objective == .performance ? duration : nil
     }
