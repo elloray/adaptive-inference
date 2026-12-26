@@ -276,11 +276,12 @@ public struct Decision: Codable, Sendable {
 
 struct Series: Sendable {
     let name: String
-    let rows: [RequestMeasurement]
-    let costs: [Double]
+    private let latency: [Double]
+    private let energy: [Double]?
+    private let costs: [Double]
     let ms: Double
     let mj: Double?
-    var score: Double { median(costs) }
+    let score: Double
 
     init?(_ name: String, rows: [RequestMeasurement], goal: Goal, resident: Bool, uses: Int) {
         let loads = resident ? 0 : 1 / Double(uses)
@@ -301,19 +302,42 @@ struct Series: Sendable {
             if let mj { energy.append(mj) }
         }
         self.name = name
-        self.rows = rows
+        self.latency = latency
+        self.energy = energy.count == rows.count ? energy : nil
         self.costs = costs
+        score = median(costs)
         self.ms = median(latency)
-        self.mj = energy.count == rows.count ? median(energy) : nil
+        self.mj = self.energy.map(median)
     }
 
     // Pair each round across variants before applying a noise margin. This avoids
     // treating machine-wide power drift as a speed or energy advantage.
-    func beats(_ old: Series) -> Bool {
-        guard name != old.name, score < old.score * 0.97 else { return false }
-        let gains = zip(old.costs, costs).map { ($0 - $1) / $0 }
+    private static func improves(_ costs: [Double], over reference: [Double]) -> Bool {
+        guard median(costs) < median(reference) * 0.97 else { return false }
+        let gains = zip(reference, costs).map { ($0 - $1) / $0 }
         let middle = median(gains)
         let mad = median(gains.map { abs($0 - middle) })
         return middle > max(0.03, mad) && gains.filter { $0 > 0 }.count > gains.count / 2
+    }
+
+    enum Improvement { case objective, both }
+
+    func improvement(over old: Series) -> Improvement? {
+        guard name != old.name, score < old.score else { return nil }
+        if Self.improves(costs, over: old.costs) { return .objective }
+
+        // A narrow win in the requested metric may still dominate the reference.
+        // Require strict improvements on *both* axes in *every* matched round.
+        // Apply the original margin to paired products, including cold-load costs.
+        guard let energy, let previous = old.energy,
+            zip(latency, old.latency).allSatisfy({ $0 < $1 }),
+            zip(energy, previous).allSatisfy({ $0 < $1 })
+        else { return nil }
+        let joint = zip(latency, energy).map(*)
+        let reference = zip(old.latency, previous).map(*)
+        guard (joint + reference).allSatisfy({ $0.isFinite && $0 > 0 }),
+            Self.improves(joint, over: reference)
+        else { return nil }
+        return .both
     }
 }

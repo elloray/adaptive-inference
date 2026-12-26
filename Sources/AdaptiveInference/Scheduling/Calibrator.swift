@@ -116,11 +116,15 @@ public enum Calibrator {
             // Preserve the same ordered input distribution. Repeat only whole
             // cycles, recording the actual denominator per window. Forcing the
             // fastest route's repeat count onto a much slower one can cost minutes.
+            // Rejected entries must not absorb a rotation and leave the same
+            // route first in consecutive rounds. Spread starts across larger sets.
+            let timingOrder = order.filter { failed[$0] == nil && !mismatches.contains($0) }
             for round in 0..<rounds {
                 try Task.checkCancellation()
                 let sequence = Evidence.digest(Data("\(set.digest)/\(set.examples.count)/\(round)".utf8))
-                for i in order.indices {
-                    let name = order[(i + round) % order.count]
+                let shift = timingOrder.count > rounds ? round * timingOrder.count / rounds : round
+                for i in timingOrder.indices {
+                    let name = timingOrder[(i + shift) % timingOrder.count]
                     if failed[name] != nil || mismatches.contains(name) { continue }
                     do {
                         try await model.admit(key, route: name, resources: .current())

@@ -114,12 +114,19 @@ public struct Scheduler: Sendable {
         // A low median may be explained by one lucky round. Screen *each*
         // contender against the paired reference before deciding to stay put.
         if let base = options.first(where: { $0.name == baseline }) {
-            if let stable = options.filter({ $0.beats(base) }).min(by: { $0.score < $1.score }) {
-                pick = stable
-                if stable.name != best.name { reason = "lowest cost passing paired comparison" }
-            } else {
-                pick = base
-                reason = best.name == base.name ? "baseline leads" : "retained baseline within noise margin"
+            pick = base
+            reason = best.name == base.name ? "baseline leads" : "retained baseline within noise margin"
+            for candidate in options where candidate.score < pick.score {
+                guard let gain = candidate.improvement(over: base) else { continue }
+                pick = candidate
+                switch gain {
+                case .objective:
+                    reason =
+                        pick.name == best.name
+                        ? "minimum matched request cost" : "lowest cost passing paired comparison"
+                case .both:
+                    reason = "lower latency and energy in every matched round"
+                }
             }
         }
         if adaptive, objective == goal, let old, let active = options.first(where: { $0.name == old.route }) {
@@ -177,7 +184,7 @@ public struct Scheduler: Sendable {
     }
 
     private func previousUsable(_ old: History, active: Series, best: Series) -> Bool {
-        old.previous.contains(best.name) || !best.beats(active)
+        old.previous.contains(best.name) || best.improvement(over: active) == nil
     }
 
     public enum PowerUpdate: String, Sendable, Codable {
