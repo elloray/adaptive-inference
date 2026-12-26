@@ -30,25 +30,30 @@ from sequence import (
 # samples for the other arm. Each arm gets twelve sequential observations.
 SEEDS = [7401, 7402]
 CONTROL_SEEDS = [8501, 8502]
+SHARED_SEEDS = [9601, 9602]
 ROUNDS = 12
 MINIMUM_MS = 5000
 
 
-def order(idx, steps, r, control):
+def order(idx, steps, r, control, shared=False):
+    if shared:
+        # Each submitted position and ordered adjacency repeats three times.
+        names = ("frozen", "live", "repeat", "shared")
+        return [names[(k + r + 2 * idx + (steps == 16)) % 4] for k in (0, 1, 3, 2)]
     if not control:
         return rotate(["frozen", "live"], r % 2)
     orders = list(permutations(("frozen", "repeat", "live")))
     return orders[(r + 2 * idx + (steps == 16)) % len(orders)]
 
 
-def schedule(first, second, *, control=False):
+def schedule(first, second, *, control=False, shared=False):
     require(second == dict(first, confirmation=True), "unmatched study enrollment")
     pairs = [(idx, steps) for idx in (0, 1) for steps in STEPS]
-    seeds = CONTROL_SEEDS if control else SEEDS
+    seeds = SHARED_SEEDS if shared else CONTROL_SEEDS if control else SEEDS
     trials = []
     for r in range(ROUNDS):
         for idx, steps in rotate(pairs, r % 4):
-            for arm in order(idx, steps, r, control):
+            for arm in order(idx, steps, r, control, shared):
                 trials.append(
                     {
                         # Two physically identical frozen submissions. Only the
@@ -73,7 +78,9 @@ def schedule(first, second, *, control=False):
 
 def enrollment(args):
     parents = (args.first, args.second)
-    expected = schedule(*(load(p / "protocol.json") for p in parents), control=args.control)
+    expected = schedule(
+        *(load(p / "protocol.json") for p in parents), control=args.control, shared=args.shared
+    )
     keys = [digest(p / "plan.json") for p in parents]
     require(
         keys == [load(p / "audit.json")["plan"] for p in parents] and keys[0] != keys[1], "replaced plan"
@@ -82,8 +89,10 @@ def enrollment(args):
     for parent in parents:
         for phase in ("training", "evaluation"):
             seen.update(load(parent / (phase + "-job.json"))["seeds"])
-    if args.control:
+    if args.control or args.shared:
         seen.update(SEEDS)
+    if args.shared:
+        seen.update(CONTROL_SEEDS)
     require(seen.isdisjoint(expected["seeds"]), "not an independent run")
     identities = [load(p / "plan.json")["table"]["identity"] for p in parents]
     require(identities[0] == identities[1], "inconsistent execution contract")
@@ -143,6 +152,48 @@ def compare_repeats(first, second, live):
     }
 
 
+def compare_shared(first, second, live, filtered):
+    """Test the additional safeguard, retaining both raw and frozen comparisons."""
+    require(
+        len(filtered) == ROUNDS and filtered[0]["route"] == first[0]["route"],
+        "invalid shared start",
+    )
+    reference = compare_repeats(first, second, filtered)
+    pairs = []
+    for current, candidate in zip(live, filtered, strict=True):
+        require(current["round"] == candidate["round"], "unmatched guard round")
+        pairs.append(
+            {
+                "round": current["round"],
+                "current": current["route"],
+                "candidate": candidate["route"],
+                "feedback": candidate["update"],
+                "saving": 100 * (1 - candidate["mj"] / current["mj"]),
+                "latency": 100 * (1 - candidate["ms"] / current["ms"]),
+            }
+        )
+    effect = median(x["saving"] for x in pairs)
+    latency = median(x["latency"] for x in pairs)
+    scatter = median(abs(x["saving"] - effect) for x in pairs)
+    different = sum(x["current"] != x["candidate"] for x in pairs)
+    wins = sum(x["saving"] > 0 for x in pairs)
+    return {
+        "pairs": pairs,
+        "vsFrozen": reference,
+        "saving": effect,
+        "latency": latency,
+        "mad": scatter,
+        "wins": wins,
+        "different": different,
+        "updates": dict(Counter(x["feedback"] for x in pairs)),
+        "switches": sum(r["switched"] for r in filtered),
+        "clearGain": different > 0
+        and wins >= 10
+        and effect > max(3, scatter, reference["noise"])
+        and latency >= -3,
+    }
+
+
 def audit(args):
     out = args.output
     spec, plans, identity = enrollment(args)
@@ -169,8 +220,9 @@ def audit(args):
     samples = Meter(out / "power.jsonl")
     for index, (trial, w) in enumerate(zip(spec["trials"], result["windows"], strict=True)):
         steps, idx, arm = trial["steps"], trial["source"], trial["arm"]
-        if args.control:
-            arm = order(idx, steps, trial["round"], True)[index % 3]
+        if args.control or args.shared:
+            labels = order(idx, steps, trial["round"], args.control, args.shared)
+            arm = labels[index % len(labels)]
         require(trial == w["trial"] and w["start"] > last and w["ms"] >= MINIMUM_MS, "changed trial")
         last = w["end"]
         m = measured(dict(w, trial=dict(trial, cycles=w["cycles"])), samples)
@@ -189,7 +241,8 @@ def audit(args):
         group = (idx, steps, arm)
         require(
             choice["plan"] == plans[idx]
-            and choice["live"] == (arm == "live")
+            and choice["live"] == (arm in ("live", "shared"))
+            and choice.get("shared", False) == (arm == "shared")
             and choice["request"] == {"phase": "layer", "shape": [spec["length"]], "expectedSteps": steps}
             and d["calibrated"]
             and d["objective"] == d["requested"] == "energy"
@@ -221,6 +274,17 @@ def audit(args):
             estimate=d["estimatedMJ"],
             warmup=w["warmup"],
         )
+        if args.shared:
+            entry["update"] = observed.get("update", "")
+            if arm == "shared":
+                require(entry["update"] in ("observed", "uncorroborated"), "invalid shared reading")
+                if entry["update"] == "uncorroborated":
+                    require(
+                        m["ms"] <= d["estimatedMS"] * 1.12 and m["mj"] > d["estimatedMJ"] * 1.12,
+                        "shared reading does not meet the filter",
+                    )
+            else:
+                require(not entry["update"], "unexpected filter")
         trace.append(entry)
         groups[group].append(entry)
     require(len(supply) == 1, "power conditions changed")
@@ -259,8 +323,11 @@ def audit(args):
                     "gains": {k: summarize_series(v) for k, v in paired.items()},
                 }
             )
-            if args.control:
-                comparisons[-1]["repeat"] = compare_repeats(a, groups[idx, steps, "repeat"], b)
+            if args.control or args.shared:
+                repeats = groups[idx, steps, "repeat"]
+                comparisons[-1]["repeat"] = compare_repeats(a, repeats, b)
+                if args.shared:
+                    comparisons[-1]["shared"] = compare_shared(a, repeats, b, groups[idx, steps, "shared"])
     summary = {
         "plans": plans,
         "relativeL2": worst,
@@ -301,7 +368,7 @@ def run(args):
     for candidate in spec["variants"]:
         asset = args.assets / (candidate["kind"] + ".aimodel")
         require(asset_hash(asset) == candidate["digest"], "changed asset")
-    store(out / "environment.json", environment())
+    store(out / "environment.json", dict(environment(), worker=digest(args.binary)))
     store(out / "job.json", spec)
     for seed in spec["seeds"]:
         x = reference.inputs(spec["length"] + 16, seed)
@@ -330,7 +397,13 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("output", type=Path)
     cli.add_argument("--audit", action="store_true")
-    cli.add_argument(
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--shared",
+        action="store_true",
+        help="compare system power feedback with raw energy and two identical references",
+    )
+    mode.add_argument(
         "--control", action="store_true", help="repeat each frozen measurement as a negative control"
     )
     for name in ("first", "second", "binary", "assets", "work"):

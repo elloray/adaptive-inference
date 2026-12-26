@@ -3,6 +3,8 @@ import Foundation
 /// A scheduler never sees tensors, prompts, model names or future output tokens.
 /// Make one decision per request or at an explicitly compatible state boundary.
 public struct Scheduler: Sendable {
+    private static let regressionFactor = 1.12
+
     private struct Key: Hashable, Sendable {
         let request: RequestClass
         let goal: Goal
@@ -138,7 +140,8 @@ public struct Scheduler: Sendable {
             } else if old.trial != nil && recent.count < 3 {
                 pick = active
                 reason = "measuring trial route"
-            } else if recent.count == 3, old.dwell >= 3, recent.allSatisfy({ $0 > active.score * 1.12 }),
+            } else if recent.count == 3, old.dwell >= 3,
+                recent.allSatisfy({ $0 > active.score * Self.regressionFactor }),
                 let next = options.filter({ $0.name != active.name && old.canRetry($0.name) })
                     .min(by: { $0.score < $1.score }), next.score * 1.08 < median(recent)
             {
@@ -175,6 +178,41 @@ public struct Scheduler: Sendable {
 
     private func previousUsable(_ old: History, active: Series, best: Series) -> Bool {
         old.previous.contains(best.name) || !best.beats(active)
+    }
+
+    public enum PowerUpdate: String, Sendable, Codable {
+        case observed, uncorroborated, missing, ignored
+    }
+
+    /// Whole-chip power includes competing workloads. Submit one reading per
+    /// homogeneous window of completed, equal-work requests. An energy spike
+    /// alone cannot initiate a switch. Once a trial starts, retain all of its
+    /// valid energy readings, including those from faster work, for rollback.
+    /// Use observe(ms:mj:) directly for an attributable request energy meter.
+    @discardableResult
+    public mutating func observeSharedPower(
+        _ decision: Decision, for request: RequestClass,
+        window: Calibrator.Window, power: Calibrator.Power?
+    ) -> PowerUpdate {
+        let key = Key(request: request, goal: decision.requested)
+        guard adaptive, decision.calibrated, decision.objective == .energy,
+            let previous = history[key], previous.route == decision.route,
+            let estimatedMS = decision.estimatedMS, let estimatedMJ = decision.estimatedMJ
+        else { return .ignored }
+        let ms = window.meanMS
+        guard let mj = power?.meanMJ(in: window), mj.isFinite, mj > 0 else {
+            observe(decision, for: request, ms: ms)
+            return .missing
+        }
+        if previous.trial == nil && mj > estimatedMJ * Self.regressionFactor
+            && ms <= estimatedMS * Self.regressionFactor
+        {
+            // A suppressed reading breaks the consecutive regression streak.
+            history[key]?.recent.removeAll(keepingCapacity: true)
+            return .uncorroborated
+        }
+        observe(decision, for: request, ms: ms, mj: mj)
+        return .observed
     }
 
     /// Compare like amounts of work. For a known repeatable stage, rescale

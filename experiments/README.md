@@ -517,6 +517,32 @@ python experiments/sequence_feedback.py "$RUN/repeat" --control --audit \
   "$RUN/decoder/plan.json" "$RUN/confirm/plan.json"
 ```
 
+### Applying the shared-power filter
+
+The third independent window study adds a controller that consumes
+`Scheduler.observeSharedPower`, alongside the raw-energy controller and two
+identical frozen submissions. Use another pair of inputs, without changing
+either calibrated plan. The four positions rotate in a balanced order
+for each condition. Keep all 192 windows, including periods with no route
+change. The replay command also accepts the two older traces. It compares
+the alternative decision only to the point where it would choose another
+route. No later counterfactual cost is observable from those traces.
+
+```sh
+python experiments/sequence_feedback.py "$RUN/shared" --shared \
+  --first "$RUN/decoder" --second "$RUN/confirm" --binary "$BIN/SequenceLab" \
+  --assets "$RUN/causal" --work "$RUN/private-shared"
+python experiments/sequence_feedback.py "$RUN/shared" --shared --audit \
+  --first "$RUN/decoder" --second "$RUN/confirm" --binary "$BIN/SequenceLab"
+```
+
+Compare the two online controllers in each round and use the mean of
+the frozen repetitions for a second comparison. A clear gain requires
+different routes, ten or more energy wins, median energy savings above
+3%, above the median absolute deviation and above typical differences
+between replicas, with no more than a 3% median latency penalty. Treat
+identical routes as evidence about variability only.
+
 ## Post-study checks on the same recordings
 
 These checks reuse the original split. Extended coverage uses the verified
@@ -554,7 +580,8 @@ with the individual rounds. Add
 include the two-window comparison, live energy study and final five-arm run.
 Use `--duplicate "$RUN/duplicate"` to include the two repeated direct controls.
 Use `--repeat "$RUN/repeat" --text "$RUN/indexed"` for the repeated frozen
-control and text package. The optional `--client` flag accepts the raw
+control and text package. Add `--shared "$RUN/shared"` for the independent
+shared-chip feedback comparison. The optional `--client` flag accepts the raw
 external Swift consumer results from the portable kit. The portable kit also passes `--diagnostics` to
 include protected exits from the initial system decoder attempts. Browser checks
 are optional and use a local Chromium executable in offline mode.

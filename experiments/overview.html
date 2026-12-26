@@ -39,14 +39,15 @@ footer{padding:1rem 0 3rem}footer a{margin-right:1rem}
 .mobile-hint{display:none} th:first-child,td:first-child{position:sticky;left:0;background:var(--paper);z-index:1}
 tr[data-focus] td:first-child{background:#e8f1ee}
 .grid:focus-visible{outline:2px solid var(--ocean);outline-offset:3px}
-@media(max-width:670px){.mobile-hint{display:block;color:var(--soft);font-size:.8rem}th:first-child,td:first-child{max-width:36vw;overflow-wrap:anywhere;white-space:normal;box-shadow:1px 0 var(--line);line-height:1.45}}
+@media(max-width:670px){.mobile-hint{display:block;color:var(--soft);font-size:.8rem}th:first-child,td:first-child{min-width:5.7rem;max-width:36vw;overflow-wrap:anywhere;white-space:normal;box-shadow:1px 0 var(--line);line-height:1.45}}
 </style>
 <header>
 <nav><div class="eyebrow">ADAPTIVE / APPLE SILICON &nbsp;·&nbsp; FIELD REPORT</div><div><a href="index.html">语音原始实验</a>　<a href="long/index.html">长录音补测</a></div></nav>
 <h1>自动调度能省多少？</h1>
 <p id="setup"></p>
 <div id="cards" class="summary"></div>
-<p class="note warn">全系统默认的解码器在设备特化阶段触发本机资源保护。下文语音直连参考采用系统默认编码器和 ANE 偏好解码器。没有全默认成绩，不能把差异归为相对全默认 Core AI 的提升。</p>
+<p id="confidence" aria-live="polite"></p>
+<p class="note warn">完整系统默认路径在解码器特化时触发本机内存保护，未完成转写。直连参考使用系统默认编码器和 ANE 偏好解码器。</p>
 <details id="failures" hidden><summary>查看全默认路径的资源保护记录</summary>
 <p>四次尝试在计时前中止。读数是从进程启动到中止的采样峰值，交换空间增长为全系统值。不能据此推算完成加载所需的确切内存。只做设备特化的一次也单列。</p>
 <div class="grid"><table id="stops"></table></div></details>
@@ -167,7 +168,7 @@ tr[data-focus] td:first-child{background:#e8f1ee}
 </details>
 </div>
 <div id="shared-power" hidden>
-<h3>增加用时核对，能避免多少次误切换？</h3>
+<h3>同时核对用时，会减少多少次换路？</h3>
 <p id="shared-memo" class="sub"></p>
 <div class="grid"><table id="shared-summary"></table></div>
 <details><summary>查看上方所选计划和步数的每轮功率反馈</summary>
@@ -303,6 +304,15 @@ function speech(){
  const rows=arms.map(a=>entry(s,a,g)),max=Math.max(...rows.map(r=>r[k].max)),dyn=rows.at(-1),delta=dyn.gains[base][k];
  const perf=entry(s,"dynamic","performance"), energy=entry(s,"dynamic","energy");
  $("cards").replaceChildren(note(perf.gains.reference.ms.median,"性能优先 · 耗时","与直连参考逐轮配对"),note(energy.gains.reference.mj.median,"能耗优先 · 芯片能耗","相对直连参考，未扣空闲功率"),note(energy.gains.manual.mj.median,"能耗优先 · 芯片能耗","相对校准选出的固定直连"));
+ const band=energy.gains.reference.mj;
+ let annotation="相对直连参考，三轮节能范围 "+pct(band.min)+" 至 "+pct(band.max)+"。";
+ if(name==="release"&&d.duplicate){
+   const check=d.duplicate.controls.reference;
+   annotation+="同一批录音再测十轮，节能中位数 "+pct(check.saving)+"，相同直连重复差异 "+fmt(check.noise)+"%。"+(check.clearGain?"本批输入通过预先约定的判据。":"未确认稳定节能。");
+ }else if(["coverage","natural","longer"].includes(name)){
+   annotation+="这是早期试验，当前版本不再接受只检查 token 的计划。";
+ }
+ txt("confidence",annotation);
  const byArm=a=>s.rounds.filter(r=>r.arm===a&&r.goal===g).sort((a,b)=>a.round-b.round), ref=byArm(base);
  table("rounds",["执行组","一轮 "+unit,"二轮 "+unit,"三轮 "+unit,"一轮节省","二轮节省","三轮节省","中位节省"],rows.map(r=>{
   const numbers=byArm(r.arm).map(v=>v[k]),compare=r.arm===base;

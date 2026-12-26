@@ -212,11 +212,27 @@ For ordinary calibration, pass `power: { try await reader.measure($0) }` to `Ada
 
 ```swift
 let window = try Calibrator.Window(start: start, end: end, ms: elapsedMS, requests: count)
-let measured = try await reader.measure(window)
-controller.observe(decision, for: request, ms: window.meanMS, mj: measured.meanMJ(in: window))
+let measured = try? await reader.measure(window)
+let update = controller.observeSharedPower(decision, for: request, window: window, power: measured)
 ```
 
-This accounts for one observation. Await the reading before starting another window. Keep observations in submission order and keep power conditions, input mix, shape, state ownership and generation length consistent within a series. A system-wide power log cannot disambiguate concurrent users. A per-request `CumulativeEnergyMeter` is useful when a device supplies a reliable counter at request boundaries. Sparse wattage readings cannot replace such a counter. See `experiments/Sequence/Feedback.swift` for the measured window example and deterministic replay.
+This submits one observation. For energy decisions using chip-wide readings,
+`observeSharedPower` only counts a high-energy window toward a new trial if
+the mean duration for the same work also exceeds its calibrated value by
+more than 12%. The existing controller requires three consecutive regressions
+and a qualified alternative. A reading with only higher energy breaks that
+streak and returns `.uncorroborated`. A missing reading returns `.missing`.
+During an active trial every valid reading is used for the rollback decision,
+including one with faster service. `.observed` means the reading was passed to
+the controller. `.ignored` means there was no active matching adaptive energy
+decision. The caller retains the original measured values in its log.
+
+This conservative filter can miss real energy regressions without a slowdown.
+Use `observe(_:for:ms:mj:valid:work:)` for a reliable per-request meter, or
+`LoadOptions.meter` for automatic observations during engine calls. Do not feed
+the same work into both paths. Neither method changes a device within a session.
+
+Await the reading before starting another window. Keep observations in submission order and keep power conditions, input mix, shape, state ownership and generation length consistent within a series. A system-wide power log cannot disambiguate concurrent users. A per-request `CumulativeEnergyMeter` is useful when a device supplies a reliable counter at request boundaries. Sparse wattage readings cannot replace such a counter. See `experiments/Sequence/Feedback.swift` for the measured window example and deterministic replay.
 
 ## Extending the engine
 

@@ -101,7 +101,7 @@
 | 32 | 组件 · 预计步骤和完整请求 | `RequestMeasurement.estimate`、`TextWorkload` | 预填成本加预计步数乘单步成本只作候选估算。计划使用完整请求。语音长度由可见输入确定，不读取未来 token |
 | 33 | 入口 · 计划持久化和失效 | `PlanDirectory`、`Calibration.matched` | `coldAndWarmAndPlanReload`、`independentShapeQualification` 检查硬件、堆栈、模型、供电、形状和输入次序。独立复测重读计划并核验 SHA |
 | 34 | 入口 · 资源准入与退避 | `Engine.run` | 只重试提交前拒绝。`SpeechLab replay` 在真实转写前注入一次准入拒绝，检查替代、退避、恢复和强制指定失败 |
-| 35 | 入口 · 在线反馈 | `Scheduler.observe` | `feedbackSwitchesRollsBackAndNeverGuessesJoules`、`feedbackCanRecoverAfterBothDevicesChangeSpeed` 和 `interruptedEnergyFeedbackDoesNotPinATrial` 验证持续退化、试用、最短驻留、设备恢复和读数中断。正常语音测试未接入在线能量计，能耗决策使用校准表。`ChipPowerLog` 与 `SequenceLab feedback` 单独验证按窗口读数 |
+| 35 | 入口 · 在线反馈 | `Scheduler.observe` | `feedbackSwitchesRollsBackAndNeverGuessesJoules`、`feedbackCanRecoverAfterBothDevicesChangeSpeed` 和 `interruptedEnergyFeedbackDoesNotPinATrial` 验证持续退化、试用、最短驻留、设备恢复和读数中断。正常语音测试未接入在线能量计，能耗决策使用校准表。`ChipPowerLog` 和 `Scheduler.observeSharedPower` 在同类请求的连续窗口上检查用时与芯片能耗是否同时恶化。专用能量计保留原语义 |
 | 36 | 组件 · 冷热成本和跨阶段选择 | `Graph/Dataflow`、`Series`、`GraphPipeline` | 估算包含准备、传输、同步、峰值和复用次数。自动模式按有测量的完整路线决策。没有公开中间张量时保留整图 |
 | 37 | 入口 · 量化语音模型 | `Models/Speech`、`Models/Tokenizer` | 只读映射 I8 嵌入、原生音频特征、分块预填、状态解码和字节级输出。校准分别检查有效编码向量与完整 token，旧版计划隔离 |
 | 38 | 实验 · 对照和审计 | `experiments/Measurement`、`experiments/speech` | 五组、轮换、独占锁、原始 JSONL、CSV、离线 HTML 和独立重算。主实验的完整默认路径受资源保护限制 |

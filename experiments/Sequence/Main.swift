@@ -144,10 +144,11 @@ enum SequenceLab {
             if live {
                 let requests = try Set(inputs.map { try model.classify($0) })
                 guard trial.goal == .energy && trial.route == nil && requests.count == 1,
-                    ["live", "frozen"].contains(trial.arm), let request = requests.first,
+                    ["live", "frozen", "shared"].contains(trial.arm), let request = requests.first,
                     let source = trial.source,
                     let selected = try controllers?.choose(
-                        source: source, live: trial.arm == "live", request: request)
+                        source: source, live: trial.arm != "frozen", shared: trial.arm == "shared",
+                        request: request)
                 else { throw AdaptiveError("expected a homogeneous feedback window") }
                 choice = selected
                 mode = .fixed(selected.decision.route)
