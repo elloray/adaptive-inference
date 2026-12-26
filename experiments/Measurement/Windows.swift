@@ -82,6 +82,7 @@ struct Batch: Codable {
     let verificationMS: Double
     let loadMS: Double
     let planDigest, comparisonDigest: String?
+    var tracksPlacement: Bool?
     var windows = [Window]()
 }
 
@@ -204,7 +205,7 @@ struct Experiment {
         var batch = Batch(
             identity: workload.identity, verificationMS: verificationMS,
             loadMS: loadMS, planDigest: try url.map { try Evidence.digest(file: $0) },
-            comparisonDigest: try control.map { try Evidence.digest(file: $0) })
+            comparisonDigest: try control.map { try Evidence.digest(file: $0) }, tracksPlacement: true)
         for trial in config.trials {
             let result = try await experiment.measure(trial, schedule: config)
             batch.windows.append(result)

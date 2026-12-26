@@ -265,6 +265,7 @@ public actor Engine<Model: Workload> {
             feedback = scheduler.observe(
                 decision, for: request, ms: executionMS, mj: energy, work: work)
         }
+        scheduler.recordCompletion(decision, for: request)
         completedRequest = true
         if let completedReference, decision.route == model.baseline,
             decision.estimatedMS == nil, !Task.isCancelled

@@ -68,6 +68,57 @@ public struct Scheduler: Sendable {
     private var history: [Key: History] = [:]
     private let fallbackReason: String
 
+    // The identity of a placement includes the logical stage and requested
+    // backend, but not the algorithm used by that stage. Never parse route IDs.
+    private struct Placement: Hashable, Sendable {
+        let roles: [String]
+        let devices: [Backend]
+        init(_ route: Route) {
+            roles = route.stages.map(\.name)
+            devices = route.stages.map(\.backend)
+        }
+    }
+    private var placements = [String: Placement]()
+    private var mixedPhases = Set<String>()
+    private var completed: (phase: String, goal: Goal, placement: Placement)?
+
+    /// Supply this only after a successful call, in completion order. A proposal,
+    /// rejected admission, delayed meter callback or failed execution is not a use.
+    /// Engine does this automatically. No inputs or mutable state are retained.
+    public mutating func recordCompletion(_ decision: Decision, for request: RequestClass) {
+        guard adaptive, !mixedPhases.isEmpty else { return }
+        guard decision.calibrated, mixedPhases.contains(request.phase),
+            measurements[request]?[decision.route] != nil, let placement = placements[decision.route]
+        else { completed = nil; return }
+        completed = (request.phase, decision.objective, placement)
+    }
+
+    /// Isolated timings contain no cost for moving between program handles.
+    /// Keep a qualified algorithm on the last placement when the proposed
+    /// change cannot beat it by the noise margin in every matched round.
+    private func localAlternative(
+        to pick: Series, options: [Series], request: RequestClass, goal: Goal, resident: Set<String>
+    ) -> Series? {
+        guard let completed, completed.phase == request.phase, completed.goal == goal,
+            let proposed = placements[pick.name], proposed.roles == completed.placement.roles,
+            proposed != completed.placement,
+            let base = options.first(where: { $0.name == baseline })
+        else { return nil }
+
+        var best: Series?
+        for candidate in options
+        where resident.contains(candidate.name)
+            && placements[candidate.name] == completed.placement
+        {
+            if let best, best.score <= candidate.score { continue }
+            if candidate.name == baseline || candidate.improvement(over: base) != nil {
+                best = candidate
+            }
+        }
+        guard let best, !pick.consistentlyBeats(best) else { return nil }
+        return best
+    }
+
     public init(
         identity: PlanIdentity, baseline: String, calibration: Calibration? = nil,
         adaptive: Bool = true, fallbackReason: String = "no matching calibration"
@@ -83,6 +134,11 @@ public struct Scheduler: Sendable {
             try require(plan.identity == identity && plan.baseline == baseline, "stale calibration")
             blocked = Set(plan.failures.keys)
             measurements = plan.matched.mapValues { $0.mapValues(Candidate.init) }
+            if adaptive && measurements.count > 1 {
+                let phases = Dictionary(grouping: measurements.keys, by: \.phase)
+                mixedPhases = Set(phases.filter { $0.value.count > 1 }.keys)
+                placements = Dictionary(uniqueKeysWithValues: identity.routes.map { ($0.id, Placement($0)) })
+            }
         }
     }
 
@@ -157,6 +213,17 @@ public struct Scheduler: Sendable {
                 }
             }
         }
+        var retainedPlacement = false
+        if adaptive, objective == goal,
+            let local = localAlternative(
+                to: pick, options: options, request: request, goal: goal, resident: resident),
+            old?.previous.contains(local.name) != true
+        {
+            pick = local
+            retainedPlacement = true
+            reason = "retained placement across request classes"
+        }
+
         if adaptive, objective == goal, let old, let active = options.first(where: { $0.name == old.route }) {
             // Require three consistent observations, a margin over the new cost and
             // a minimum residence. Do not infer measured joules from latency.
@@ -183,7 +250,7 @@ public struct Scheduler: Sendable {
                 pick = next
                 trial = .init(from: active.name, observed: median(recent))
                 reason = "sustained regression, switched at request boundary"
-            } else if previousUsable(old, active: active, best: pick) {
+            } else if !retainedPlacement && previousUsable(old, active: active, best: pick) {
                 pick = active
                 reason = "retained resident route"
             }

@@ -312,12 +312,19 @@ struct Series: Sendable {
 
     // Pair each round across variants before applying a noise margin. This avoids
     // treating machine-wide power drift as a speed or energy advantage.
+    private static let margin = 0.03
+
+    func consistentlyBeats(_ incumbent: Series) -> Bool {
+        costs.count == incumbent.costs.count
+            && zip(costs, incumbent.costs).allSatisfy { $0 < $1 * (1 - Self.margin) }
+    }
+
     private static func improves(_ costs: [Double], over reference: [Double]) -> Bool {
-        guard median(costs) < median(reference) * 0.97 else { return false }
+        guard median(costs) < median(reference) * (1 - margin) else { return false }
         let gains = zip(reference, costs).map { ($0 - $1) / $0 }
         let middle = median(gains)
         let mad = median(gains.map { abs($0 - middle) })
-        return middle > max(0.03, mad) && gains.filter { $0 > 0 }.count > gains.count / 2
+        return middle > max(margin, mad) && gains.filter { $0 > 0 }.count > gains.count / 2
     }
 
     enum Improvement { case objective, both }

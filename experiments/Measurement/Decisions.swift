@@ -37,6 +37,7 @@ extension Experiment {
                 let duration = control.observe(
                     predicted, for: request, ms: row.executionMS ?? ms,
                     work: VariableWork(units: row.tokens, elapsedMS: row.decodeMS))
+                if batch.tracksPlacement == true { control.recordCompletion(predicted, for: request) }
                 guard duration == row.feedbackMS else { throw AdaptiveError("feedback changed") }
             }
             preparation += warm.count
