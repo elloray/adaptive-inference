@@ -227,7 +227,7 @@ extension Adaptive {
                 root, identity: topology.identity, baseline: Preference.system.rawValue, mode: mode
             ) {
                 try await tune(
-                    artifact, samples: $0, store: store, power: options.calibrationPower ?? options.sharedPower)
+                    artifact, samples: $0, store: store, power: options.enrollmentPower)
             }
             var certified = setup.plan?.matched.mapValues { Set($0.keys) } ?? [:]
             var units: Set<Preference>
@@ -268,7 +268,7 @@ extension Adaptive {
             let model = try await openText(at: root, options: options)
             let setup = try await options.enroll(
                 root, identity: model.identity, baseline: model.baseline, mode: options.mode
-            ) { try await tune(model, samples: $0, power: options.calibrationPower ?? options.sharedPower) }
+            ) { try await tune(model, samples: $0, power: options.enrollmentPower) }
             return try .text(
                 setup.start(
                     model, goal: goal, mode: options.mode, options: options, sample: LearningSample.text))
@@ -297,7 +297,7 @@ extension Adaptive {
             }
             return try await tune(
                 package, samples: samples, options: preparation,
-                power: options.calibrationPower ?? options.sharedPower)
+                power: options.enrollmentPower)
         }
         let selected: Set<String>
         if case .fixed(let fixed) = options.mode {

@@ -265,13 +265,20 @@ public struct Calibration: Codable, Sendable {
 
 public struct Decision: Codable, Sendable {
     public let route: String
+    /// Application intent, even on a fallback.
     public let requested: Goal
+    /// Dispatch policy. A policy alone does not imply a measured comparison.
     public let objective: Goal
+    /// True only when the requested objective had matching evidence.
     public let calibrated: Bool
     public let reason: String
     public let switched: Bool
     public let estimatedMS: Double?
     public let estimatedMJ: Double?
+
+    /// The cost actually used to rank routes. Nil for an unmeasured reference
+    /// or an explicit route. Also works on receipts from earlier versions.
+    public var measuredGoal: Goal? { estimatedMS == nil ? nil : objective }
 }
 
 struct Series: Sendable {

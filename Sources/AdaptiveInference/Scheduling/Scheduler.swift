@@ -41,6 +41,9 @@ public struct Scheduler: Sendable {
 
     private struct History: Sendable {
         var route: String
+        // Latency observations must never be compared with joules or EDP,
+        // even for the same requested goal and unchanged route.
+        let objective: Goal?
         var recent = [Double]()
         var previous = Set<String>()
         var trial: Trial?
@@ -80,26 +83,28 @@ public struct Scheduler: Sendable {
     }
     private var placements = [String: Placement]()
     private var mixedPhases = Set<String>()
-    private var completed: (phase: String, goal: Goal, placement: Placement)?
+    private var completed: (phase: String, goal: Goal, objective: Goal, placement: Placement)?
 
     /// Supply this only after a successful call, in completion order. A proposal,
     /// rejected admission, delayed meter callback or failed execution is not a use.
     /// Engine does this automatically. No inputs or mutable state are retained.
     public mutating func recordCompletion(_ decision: Decision, for request: RequestClass) {
         guard adaptive, !mixedPhases.isEmpty else { return }
-        guard decision.calibrated, mixedPhases.contains(request.phase),
+        guard let measured = decision.measuredGoal, mixedPhases.contains(request.phase),
             measurements[request]?[decision.route] != nil, let placement = placements[decision.route]
         else { completed = nil; return }
-        completed = (request.phase, decision.objective, placement)
+        completed = (request.phase, decision.requested, measured, placement)
     }
 
     /// Isolated timings contain no cost for moving between program handles.
     /// Keep a qualified algorithm on the last placement when the proposed
     /// change cannot beat it by the noise margin in every matched round.
     private func localAlternative(
-        to pick: Series, options: [Series], request: RequestClass, goal: Goal, resident: Set<String>
+        to pick: Series, options: [Series], request: RequestClass, goal: Goal, objective: Goal,
+        resident: Set<String>
     ) -> Series? {
         guard let completed, completed.phase == request.phase, completed.goal == goal,
+            completed.objective == objective,
             let proposed = placements[pick.name], proposed.roles == completed.placement.roles,
             proposed != completed.placement,
             let base = options.first(where: { $0.name == baseline })
@@ -152,7 +157,7 @@ public struct Scheduler: Sendable {
         try require(expectedUses > 0, "invalid reuse estimate")
         let hw = identity.hardware
         let key = Key(request: request, goal: goal)
-        let old = history[key]
+        let prior = history[key]
         let feasible = identity.routes.filter { route in
             !blocked.contains(route.id) && allowed?.contains(route.id) != false
                 && (resident.contains(route.id) || route.additionalBytes == 0
@@ -165,11 +170,12 @@ public struct Scheduler: Sendable {
                 throw AdaptiveError("no safe fallback")
             }
             // Unseen shapes may be unbounded. Only retain feedback for known classes.
-            if measurements[request] != nil { history[key] = History(route: baseline) }
+            if measurements[request] != nil { history[key] = History(route: baseline, objective: nil) }
+            let reason = powerChanged ? "power conditions changed" : fallbackReason
             return Decision(
-                route: baseline, requested: goal, objective: goal, calibrated: false,
-                reason: powerChanged ? "power conditions changed" : fallbackReason,
-                switched: old.map { $0.route != baseline } ?? false, estimatedMS: nil, estimatedMJ: nil)
+                route: baseline, requested: goal, objective: .performance, calibrated: false,
+                reason: goal == .performance ? reason : "power uncalibrated, reference only. " + reason,
+                switched: prior.map { $0.route != baseline } ?? false, estimatedMS: nil, estimatedMJ: nil)
         }
 
         func scores(_ objective: Goal) -> [Series] {
@@ -180,14 +186,21 @@ public struct Scheduler: Sendable {
 
         var objective = goal
         var options = scores(goal)
-        if goal != .performance
-            && (options.isEmpty
-                || (!options.contains(where: { $0.name == baseline })
-                    && feasible.contains(where: { $0.id == baseline })))
-        {
-            objective = .performance
-            options = scores(.performance)
+        if goal != .performance {
+            // A reading for only one of several qualified routes cannot
+            // establish an energy winner. Compare against the reference
+            // whenever it is available. Never fill gaps with estimated W.
+            let missingReference = !options.contains { $0.name == baseline }
+                && feasible.contains { $0.id == baseline }
+            if missingReference || options.count < 2 {
+                let timed = scores(.performance)
+                if missingReference || timed.count > options.count {
+                    objective = .performance
+                    options = timed
+                }
+            }
         }
+        let old = prior?.objective == objective ? prior : nil
         guard let best = options.min(by: { $0.score < $1.score }) else {
             throw AdaptiveError("no qualified route fits")
         }
@@ -214,9 +227,10 @@ public struct Scheduler: Sendable {
             }
         }
         var retainedPlacement = false
-        if adaptive, objective == goal,
+        if adaptive,
             let local = localAlternative(
-                to: pick, options: options, request: request, goal: goal, resident: resident),
+                to: pick, options: options, request: request, goal: goal, objective: objective,
+                resident: resident),
             old?.previous.contains(local.name) != true
         {
             pick = local
@@ -224,7 +238,7 @@ public struct Scheduler: Sendable {
             reason = "retained placement across request classes"
         }
 
-        if adaptive, objective == goal, let old, let active = options.first(where: { $0.name == old.route }) {
+        if adaptive, let old, let active = options.first(where: { $0.name == old.route }) {
             // Require three consistent observations, a margin over the new cost and
             // a minimum residence. Do not infer measured joules from latency.
             let recent = old.recent
@@ -256,12 +270,9 @@ public struct Scheduler: Sendable {
             }
         }
 
-        let switched = old.map { $0.route != pick.name } ?? false
-        if objective != goal {
-            // Do not mix observed joules or EDP with a latency-only fallback.
-            history[key] = History(route: pick.name)
-        } else if old == nil || switched {
-            var next = History(route: pick.name)
+        let switched = prior.map { $0.route != pick.name } ?? false
+        if old == nil || switched {
+            var next = History(route: pick.name, objective: objective)
             next.trial = trial
             if let old, trial != nil || rolledBack {
                 next.previous = old.previous.union([old.route]).subtracting([pick.name])
@@ -275,7 +286,7 @@ public struct Scheduler: Sendable {
             route: pick.name, requested: goal, objective: objective,
             calibrated: goal == objective,
             reason: (goal == objective ? "" : "power uncalibrated, latency fallback. ") + reason,
-            switched: switched, estimatedMS: pick.ms, estimatedMJ: pick.mj)
+            switched: switched, estimatedMS: pick.ms, estimatedMJ: goal == objective ? pick.mj : nil)
     }
 
     private func previousUsable(_ old: History, active: Series, best: Series) -> Bool {
@@ -306,7 +317,7 @@ public struct Scheduler: Sendable {
     ) -> PowerUpdate {
         let key = Key(request: request, goal: decision.requested)
         guard adaptive, decision.calibrated, decision.objective == .energy,
-            let previous = history[key], previous.route == decision.route,
+            let previous = history[key], previous.objective == .energy, previous.route == decision.route,
             let estimatedMS = decision.estimatedMS, let estimatedMJ = decision.estimatedMJ
         else { return .ignored }
         let ms = window.meanMS
@@ -334,9 +345,11 @@ public struct Scheduler: Sendable {
         mj: Double? = nil, valid: Bool = true, work: VariableWork? = nil
     ) -> Double? {
         guard valid else { exclude(decision.route); return nil }
-        guard adaptive && decision.calibrated else { return nil }
+        guard adaptive, let measured = decision.measuredGoal else { return nil }
         let key = Key(request: request, goal: decision.requested)
-        guard var entry = history[key], entry.route == decision.route else { return nil }
+        guard var entry = history[key], entry.objective == measured, entry.route == decision.route else {
+            return nil
+        }
         func interrupted(_ source: History) -> History {
             var updated = source
             updated.recent.removeAll(keepingCapacity: true)

@@ -40,6 +40,25 @@ struct Enrollment: Sendable {
 }
 
 extension LoadOptions {
+    /// Automatic preparation may retain valid timing if a caller's power
+    /// reader loses coverage. Keep strict errors for explicit calibration.
+    var enrollmentPower: Calibrator.Meter? {
+        guard let source = calibrationPower ?? sharedPower else { return nil }
+        return { window in
+            try Task.checkCancellation()
+            do {
+                guard let reading = try await source(window) else { return nil }
+                let mj = reading.meanMJ(in: window)
+                return mj.isFinite && mj > 0 ? reading : nil
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                return nil
+            }
+        }
+    }
+
     /// Resolve once per model load, never inside the dispatch loop. Speculative
     /// preparation cannot replace explicit instructions or persist private data.
     func enroll(

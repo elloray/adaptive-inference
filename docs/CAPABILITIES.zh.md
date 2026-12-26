@@ -112,7 +112,7 @@
 | # | 能力 | 实现位置 | 验证和限制 |
 | --- | --- | --- | --- |
 | 30 | 入口 · 设备选择与强制指定 | `Adaptive`、`Models/Import` | CPU、MPS、Core AI 系统默认、仅 CPU 和两种加速器偏好。同一模型句柄可逐请求选择目标，显式选择失败直接报告 |
-| 31 | 入口 · 延迟、芯片能耗和 EDP | `Scheduling/Calibration`、`Scheduler` | `pairedObjectivesAndSafety` 检查配对轮次、跨轮中位数、噪声、数值失败和功率缺失。无实测能耗的决策标为未校准 |
+| 31 | 入口 · 延迟、芯片能耗和 EDP | `Scheduling/Calibration`、`Scheduler` | `pairedObjectivesAndSafety` 检查配对轮次、跨轮中位数、噪声、数值失败和功率缺失。`LatencyFallbackTests` 覆盖功率缺失、读取中断和目标切换。`measuredGoal` 表示实际使用的测量目标。缺可比功率时使用延迟，缺可用计时时只运行基线。两者都不宣称按能耗校准 |
 | 32 | 组件 · 预计步骤和完整请求 | `RequestMeasurement.estimate`、`TextWorkload` | 预填成本加预计步数乘单步成本只作候选估算。计划使用完整请求。语音长度由可见输入确定，不读取未来 token |
 | 33 | 入口 · 计划持久化和失效 | `PlanDirectory`、`Calibration.matched` | `coldAndWarmAndPlanReload`、`independentShapeQualification` 检查硬件、堆栈、模型、供电、形状和输入次序。独立复测重读计划并核验 SHA |
 | 34 | 入口 · 资源准入与退避 | `Engine.run` | 只重试提交前拒绝。`SpeechLab replay` 在真实转写前注入一次准入拒绝，检查替代、退避、恢复和强制指定失败 |

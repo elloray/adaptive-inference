@@ -14,8 +14,14 @@ import Foundation
 let model = try await Adaptive.load(model: packageURL, goal: .energy)
 let result = try await model.transcribe(Waveform(url: wavURL))
 print(result.output.text)
-print(result.receipt.decision.route, result.receipt.decision.reason)
+let decision = result.receipt.decision
+print(decision.route, decision.measuredGoal?.rawValue ?? "unmeasured", decision.reason)
 ```
+
+The system-only default starts no power sampler. With an energy plan for
+this model, hardware and request class, `measuredGoal` is `.energy`.
+With only latency evidence it is `.performance`. Without a matching plan
+the reference runs and `measuredGoal` is `nil`. See [the decision receipt](docs/API.md#reading-a-decision).
 
 Use `model.transcribe(waveform, goal: .performance)` for an occasional
 latency-sensitive request. This reuses the loaded model and in-memory plan.

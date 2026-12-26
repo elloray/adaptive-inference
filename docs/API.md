@@ -12,7 +12,7 @@ func recognize(model: URL, audio: URL) async throws -> String {
     let recognizer = try await Adaptive.load(model: model, goal: .energy)
     let result = try await recognizer.transcribe(Waveform(url: audio))
     let decision = result.receipt.decision
-    print(decision.route, decision.calibrated, decision.reason)
+    print(decision.route, decision.measuredGoal?.rawValue ?? "unmeasured", decision.reason)
     return result.output.text
 }
 ```
@@ -27,6 +27,35 @@ Use `LoadOptions` to supply a trusted digest, choose a plan directory or a speci
 | `.frozen` | Use the same plan and resource constraints without trial switches |
 | `.fixed(id)` | Select one explicitly registered route and report any failure |
 | CLI `transcribe --mode direct` | Call the speech runner directly without the engine, routing table or feedback |
+
+### Reading a decision
+
+The default path uses only system frameworks. It starts no meter. An app
+requesting `.energy` can distinguish three cases without parsing English
+messages. The same rules apply to `.balanced`.
+
+| Evidence for the current request | `decision.measuredGoal` | `decision.calibrated` | Action |
+| --- | --- | --- | --- |
+| Matched energy measurements | `.energy` | true | Use the energy plan, even when no live reader is attached |
+| Usable timings without comparable power | `.performance` | false | Rank by measured latency and omit the energy estimate |
+| No matching measurements | `nil` | false | Use the reference without claiming a measured benefit |
+
+`requested` always preserves the application's choice. `objective` names
+the policy, which defaults to `.performance` without power. An explicit
+fixed route bypasses ranking, keeps its requested objective and also
+returns `nil` for `measuredGoal`. This Swift property is computed from
+the existing receipt fields. In JSON, check that `estimatedMS` exists
+before using `objective`. `estimatedMJ` comes from the calibration table.
+Only a valid cumulative reading can populate `receipt.energyMJ`.
+
+A power comparison needs the reference when feasible. Among multiple
+eligible timed routes, an isolated energy reading for just one route is
+insufficient. Routes with gaps in their matched power rounds cannot win
+an energy comparison. The latency fallback still responds to sustained
+latency regressions in dynamic mode. The controller discards feedback
+when the measured objective changes, including late sensor callbacks
+for the previous objective. Energy trials never use elapsed time in place
+of joules.
 
 ### Switching goals
 
@@ -103,8 +132,12 @@ Always check `decision.calibrated` and `decision.objective` as well. A
 matching table can lack a particular shape or power measurements.
 `LoadOptions.calibrationPower` accepts a `Calibrator.Meter` during enrollment.
 The CLI equivalent is `--power-file` with an already running log. The engine
-does not start any sensor or helper. Supplying a power source later does
-not upgrade a cached latency-only table. Recalibrate explicitly.
+does not start any sensor or helper. During automatic preparation a missing
+reading or reader error leaves the validated timing available. Cancellation
+still aborts preparation. Explicit calibration propagates reference reader
+errors. Supplying a power source later does not upgrade a cached latency-only
+table. To use newly measured energy, install a matching table or recalibrate
+explicitly and reload the model.
 
 ### Local opt-in
 
