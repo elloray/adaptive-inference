@@ -79,6 +79,10 @@ import Testing
     defer { try? FileManager.default.removeItem(at: tmp) }
     let path = tmp.appending(path: "plan.json")
     try plan.save(at: path)
+    let old = try PlanIdentity(
+        model: graph.identity.model, revision: "tensor-graph-v4", routes: graph.identity.routes,
+        hardware: graph.identity.hardware)
+    #expect(throws: AdaptiveError.self) { try Calibration.load(from: path, identity: old) }
     let loaded = try Calibration.load(from: path, identity: graph.identity)
     let online = try Adaptive.load(model: graph, goal: .energy, calibration: loaded)
     let item = try await online.run(input)

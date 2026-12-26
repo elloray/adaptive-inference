@@ -220,8 +220,11 @@ public struct TensorGraph: Workload {
                 try register("suffix-\(i)", gpu: Set(linear.suffix(i)))
             }
         }
+        // Requalify measured costs only where a placement uses the revised MPS executor.
+        let usesMetal = placements.values.contains { !$0.gpu.isEmpty }
         identity = try PlanIdentity(
-            model: Evidence.digest(Evidence.data(signature)), revision: "tensor-graph-v4", routes: candidates)
+            model: Evidence.digest(Evidence.data(signature)),
+            revision: usesMetal ? "tensor-graph-v5" : "tensor-graph-v4", routes: candidates)
         resident = Set(candidates.map(\.id))
         self.placements = placements
     }

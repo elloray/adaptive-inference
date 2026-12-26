@@ -76,6 +76,13 @@ explicitly fails. Rebuild the plan without changing its revision by hand. The co
 Point `--plan` to that file during independent validation. Omitting `--save`
 during calibration installs the plan for automatic discovery.
 
+Built-in workloads that offer MPS projections now use `dense-text-v2`
+or `tensor-graph-v5`. Older measurements may include memory pressure
+from temporary Metal buffers retained across requests. Run calibration
+again for these workloads. Plans without those placements keep their
+identity. A custom workload that uses the revised Metal executor should
+also update its own revision. Weight and program files are unchanged.
+
 For reliable chip-energy decisions, supply a trusted power log during
 calibration or a native meter in the application. Review `calibrated`,
 `objective`, `route` and `reason` before interpreting reductions. Inspect

@@ -93,6 +93,24 @@ Run the device-dependent tests alone on the host. The scripts that collect
 formal timing and power acquire `/tmp/ane-optimization-benchmark.lock`
 automatically. For other tasks, coordinate with other users of that lock.
 
+### Verify temporary Metal buffer lifetime
+
+Use a **single-process synthetic test** alongside the usual correctness tests.
+Compile `Lifetime.swift` against the release library and run it outside other
+benchmarks. This executable deliberately keeps one outer Objective-C pool
+alive. Every projection is checked against the identity transformation. A
+192 MiB cap on additional reported Metal allocations stops the loop early.
+The extra per-call pool is the control. Inspect the JSON files for an early
+stop or growth with request count. Sampling `currentAllocatedSize` at call
+boundaries does not measure transient peak allocation or total resident memory.
+
+```sh
+xcrun swiftc -O -swift-version 6 -parse-as-library -I "$BIN" -L "$BIN" \
+    -lAdaptiveInference experiments/Lifetime.swift -o "$RUN/lifetime"
+"$RUN/lifetime" 4096 default "$RUN/ordinary.json"
+"$RUN/lifetime" 4096 pool "$RUN/per-call.json"
+```
+
 ## Reopen an indexed text package
 
 Run this additional check on the **synthetic** fixtures above. Use the same

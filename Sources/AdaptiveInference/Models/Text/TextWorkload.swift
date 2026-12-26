@@ -64,7 +64,9 @@ public struct TextWorkload: Workload {
         }
         implementations = execution
         resident = Set(execution.keys)
-        identity = try PlanIdentity(model: model.identity, revision: "dense-text-v1", routes: routes)
+        // Old MPS calibrations may include pressure from retained command buffers.
+        let revision = metal == nil ? "dense-text-v1" : "dense-text-v2"
+        identity = try PlanIdentity(model: model.identity, revision: revision, routes: routes)
     }
 
     public func classify(_ input: Prompt) throws -> RequestClass {
