@@ -48,9 +48,12 @@ struct SpeechLab {
         var data = Probe(
             model: package.identity, verificationMS: milliseconds(verified - before),
             loadMS: milliseconds(.now - verified))
-        if args[0] == "replay", args.count == 10, let id = Int(args[9]), inputs.indices.contains(id) {
+        if ["replay", "replay-v3"].contains(args[0]), args.count == 10,
+            let id = Int(args[9]), inputs.indices.contains(id)
+        {
             return try await Experiment.replay(
-                model, clip: inputs[id], plan: URL(fileURLWithPath: args[8]), destination: destination)
+                model, clip: inputs[id], plan: URL(fileURLWithPath: args[8]), destination: destination,
+                qualified: args[0] == "replay-v3")
         }
         if args[0] == "batch", args.count == 9 {
             return try await Experiment.run(
@@ -58,12 +61,18 @@ struct SpeechLab {
                 scheduleURL: URL(fileURLWithPath: args[8]), resultURL: destination,
                 verificationMS: data.verificationMS, loadMS: data.loadMS)
         }
-        guard args[0] == "probe" else { throw AdaptiveError("expected probe") }
+        let policies: [Prefill]
+        switch args[0] {
+        case "truth": policies = [.greedy]
+        case "probe": policies = [.greedy, .padded]
+        case "probe-all": policies = Prefill.allCases
+        default: throw AdaptiveError("expected probe")
+        }
         let maximum = args.count > 8 ? Int(args[8]) ?? 0 : inputs.count
         guard (1...inputs.count).contains(maximum) else { throw AdaptiveError("bad limit") }
         for clip in inputs.prefix(maximum) {
             for device in encoders {
-                for policy in Prefill.allCases {
+                for policy in policies {
                     let start = ContinuousClock.now
                     let result = try await model.transcribe(clip.waveform, encoder: device, prefill: policy)
                     let elapsed = milliseconds(.now - start)

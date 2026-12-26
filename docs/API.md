@@ -171,11 +171,25 @@ All choices are made before the first state write. The session, prefill, sequent
 ```sh
 "$BIN" transcribe "$MODEL" "$WAV" --mode direct --private --report default.json
 "$BIN" transcribe "$MODEL" "$WAV" --mode direct --decoder ane
-"$BIN" transcribe "$MODEL" "$WAV" --mode fixed --encoder cpu --decoder ane --prefill padded
+"$BIN" transcribe "$MODEL" "$WAV" --mode fixed --encoder system --decoder ane --prefill padded
+"$BIN" transcribe "$MODEL" "$WAV" --mode fixed --encoder system --decoder ane --prefill overlap
 "$BIN" transcribe "$MODEL" "$WAV" --goal energy --mode dynamic --plan plan.json --private --report result.json
 ```
 
-The first command asks for system defaults for both programs. Specializing a large decoder can exhaust memory on a small computer. Use the guarded experiment driver for new assets. The second explicitly pins the decoder preference. The scheduler can choose among encoder and prefill strategies within a compatible decoder family. It never relocates opaque decoder state. Each utterance allocates a fresh state from the real function descriptor. The CLI's `--private` suppresses output data. A receipt still contains timing, machine class, dimensions and route details. For public fixture verification with `transcribe` or `generate` only, `--token-fingerprint` includes a SHA-256 digest of all generated little-endian Int32 token IDs. It cannot be combined with `--private`. Treat a digest as linkable data.
+The first command asks for system defaults for both programs. Specializing a large decoder can exhaust memory on a small computer. Use the guarded experiment driver for new assets. The second explicitly pins the decoder preference. The scheduler can choose among encoder and prefill strategies within a compatible decoder family. It never relocates opaque decoder state. Each utterance allocates a fresh state from the real function descriptor. The CLI's `--private` suppresses output data. A receipt still contains timing, machine class, dimensions and route details. For public fixture verification with `transcribe` or `generate` only, `--token-fingerprint` includes a SHA-256 digest of all generated little-endian Int32 token IDs. For speech it additionally reports `sequenceDigest` over the same IDs followed by `stopToken`. Neither fingerprint appears in a default report. The flag cannot be combined with `--private`. Treat a digest as linkable data.
+
+### Pipelining causal producers
+
+`Prefill.schedule` describes a causal prefix as a series of steps. `ready[i]` is the total number of live rows after producer i. Index zero is the prefix already in memory. The last value includes the suffix. `after` counts completed producers, `offset` and `take` refer to live rows, and `width` selects a compiled entry. An executor may submit the next independent producer while it consumes those rows. Always join the producer before reading its destination.
+
+```swift
+let steps = try Prefill.overlap.schedule(
+    ready: [16, 104, 144], widths: [64, 16, 8], capacity: 256)
+```
+
+By default, the planner preserves padded call order. Only allow `canRewrite: true` after verifying that attention is causal, writes at aligned offsets overwrite padding, and no observer can use those slots before replacement. This option can spend existing tail padding earlier or bring forward a smaller entry. It preserves the padded multiset of widths. There is one decoder state per request. A cancelled producer or failed consumer cannot make its partial state available to the next request.
+
+The speech adapter implements these contracts with a single outstanding encoder block, and waits for every decoder entry in order. `overlapMS` measures intersecting host intervals. It cannot establish simultaneous execution on specific hardware. The reported `prefillMS` is the time between the end of feature extraction and the end of prefill less the measured encoder intervals. It includes coordination and exposed prefill work. Keep it separate from `overlapMS` when adding stage times. Direct and explicit fixed calls can exercise a route before calibration. Automatic calls select only among routes qualified for that input class.
 
 ### Text
 
@@ -192,7 +206,9 @@ Optional exported prefill/decode functions are listed in `programs/index.json` a
 
 Omit `--save` to install under the current identity. `plan` takes a plain `Calibration` measurement table. The on-disk plan adds a version and content checksum. Explicitly loading a bad or stale plan fails. An invalid automatic plan leaves the safe reference in use. `PlanDirectory` defaults to the current process's caches directory under `AdaptiveInference/plans`. For an isolated CLI test set `ADAPTIVE_PLAN_DIRECTORY`. This affects only the plan store. Library users pass a `PlanDirectory` in `LoadOptions`.
 
-Speech revision `speech-v2` adds a gate before timing. For each input class, compare the effective encoder rows to the system preference, excluding unused padding. Reject non-finite values, mismatched sizes and relative L2 of 0.005 or higher. Require exact agreement on generated token IDs too. Passing these tests qualifies a candidate on the supplied data. It cannot guarantee the same answer on every unseen utterance. Do not edit the revision on an old plan to migrate it. Repeat qualification with representative examples. `speech-v1` is only used in the experiments that reconstruct the earlier token-only study. `plan` can import a trusted measurement table. It validates consistency and cannot independently certify the provenance or numerical accuracy of external measurements.
+The scheduler tests eligible alternatives individually against the matched reference. It compares medians of whole-request cost and paired relative gains, including amortized setup where applicable. Ordinary selection requires a reduction above 3% on both summaries, a majority of wins, and median paired savings greater than the median absolute deviation. If the requested metric improves by less, an alternative may still qualify when it beats the reference on **both** time and measured energy in **every** paired round and the paired product passes the same margin. This second check requires complete per-round power data. Rank qualifying alternatives by the requested objective. A missing power measurement cannot be filled with a latency estimate. The paired test does not predict improvement on another workload. Validate the selected plan on independent inputs.
+
+Speech revision `speech-v3` retains the `speech-v2` encoder gate and adds an overlapped prefill candidate. For each input class, compare the effective encoder rows to the system preference, excluding unused padding. Reject non-finite values, mismatched sizes and relative L2 of 0.005 or higher. Require exact agreement on generated token IDs and the stop token. Passing these tests qualifies a candidate on the supplied data. It cannot guarantee the same answer on every unseen utterance. Do not edit the revision on an old plan to migrate it. Repeat qualification with representative examples. `speech-v1` is only used in the experiments that reconstruct the earlier token-only study. `plan` can import a trusted measurement table. It validates consistency and cannot independently certify the provenance or numerical accuracy of external measurements.
 
 The calibration input is a JSON array with one object per request class. Each object supplies disjoint, representative `examples` and `qualification` arrays. Speech takes paths relative to the list file. Graphs take the request objects above. Text takes objects with `tokens` and `maximum`. Keep an additional independent group for final evaluation.
 

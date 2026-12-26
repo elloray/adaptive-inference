@@ -146,12 +146,22 @@ def test(args):
         expected = call("direct", *common, "--mode", "direct", "--decoder", decoder)
         assert expected.strip() and "receipt" not in logs["direct"]
         assert len(logs["direct"]["tokenDigest"]) == 64
+        with_stop = plan["identity"]["revision"] == "speech-v3"
+        if with_stop:
+            assert len(logs["direct"]["sequenceDigest"]) == 64
+
+        def parity(tag):
+            assert logs[tag]["tokenDigest"] == logs["direct"]["tokenDigest"]
+            if with_stop:
+                assert logs[tag]["sequenceDigest"] == logs["direct"]["sequenceDigest"]
         run(*common, "--private", success=False)
         if args.legacy_plan:
             legacy = load(args.legacy_plan)["table"]["identity"]
-            assert (
-                dict(legacy, revision="speech-v2") == plan["identity"] and legacy["revision"] == "speech-v1"
-            )
+            assert legacy["revision"] in {"speech-v1", "speech-v2"}
+            assert legacy["revision"] != plan["identity"]["revision"]
+            assert legacy["model"] == plan["identity"]["model"]
+            assert legacy["hardware"] == plan["identity"]["hardware"]
+            assert all(route in plan["identity"]["routes"] for route in legacy["routes"])
             run(*common, "--plan", args.legacy_plan, "--decoder", decoder, success=False)
             logs["legacy-plan-rejected"] = {}
         for goal in ("performance", "energy"):
@@ -161,7 +171,7 @@ def test(args):
                     tag, *common, "--goal", goal, "--mode", mode, "--plan", args.plan, "--decoder", decoder
                 )
                 assert result == expected and logs[tag]["tokens"] == logs["direct"]["tokens"]
-                assert logs[tag]["tokenDigest"] == logs["direct"]["tokenDigest"]
+                parity(tag)
                 choice = logs[tag]["receipt"]["decision"]
                 assert (
                     choice["requested"] == goal
@@ -182,7 +192,8 @@ def test(args):
             "--prefill",
             active[2],
         )
-        assert fixed == expected and logs["speech-fixed"]["tokenDigest"] == logs["direct"]["tokenDigest"]
+        assert fixed == expected
+        parity("speech-fixed")
         call(
             "speech-private",
             *common[:-1],
@@ -194,7 +205,7 @@ def test(args):
             decoder,
             silent=True,
         )
-        assert "tokenDigest" not in logs["speech-private"]
+        assert not {"tokenDigest", "sequenceDigest"}.intersection(logs["speech-private"])
         assert logs["speech-private"]["receipt"]["decision"]["route"] == "/".join(active)
         run("inspect", args.speech, "--digest", "0" * 64, success=False)
         if args.install:
@@ -212,7 +223,7 @@ def test(args):
                 output = call(
                     tag, "transcribe", args.speech, args.wav, "--goal", goal, "--token-fingerprint"
                 )
-                assert logs[tag]["tokenDigest"] == logs["direct"]["tokenDigest"]
+                parity(tag)
                 choice = logs[tag]["receipt"]["decision"]
                 assert output == expected and choice["calibrated"]
                 assert choice["route"] == logs[goal + "-dynamic"]["route"]
@@ -238,7 +249,7 @@ if __name__ == "__main__":
     cli.add_argument("--pin")
     cli.add_argument("--wav", type=Path)
     cli.add_argument("--plan", type=Path)
-    cli.add_argument("--legacy-plan", type=Path, help="verify rejection of an incompatible token-only plan")
+    cli.add_argument("--legacy-plan", type=Path, help="verify rejection of an incompatible older plan")
     args = cli.parse_args()
     if not (args.speech or args.fixtures):
         cli.error("specify --fixtures or --speech")

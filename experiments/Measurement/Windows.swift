@@ -41,6 +41,7 @@ struct StudySubject: Workload {
 
 struct Schedule: Decodable {
     let nativeQualification: Bool?
+    let includeOverlap: Bool?
     let baseline: String
     let trials: [Trial]
     let plan: String?
@@ -61,6 +62,9 @@ struct Detail: Codable {
     let featureMS, encoderMS, prefillMS, decodeMS: Double
     let ids: String
     let tokens: Int
+    var overlapMS: Double? = nil
+    var prefillCalls: Int? = nil
+    var sequenceDigest: String? = nil
 }
 
 struct Window: Codable {
@@ -96,7 +100,9 @@ struct Pending {
             elapsedMS: ms,
             featureMS: result.featureMS, encoderMS: result.encoderMS,
             prefillMS: result.prefillMS, decodeMS: result.decodeMS,
-            ids: fingerprint(result.tokens), tokens: result.tokens.count)
+            ids: fingerprint(result.tokens), tokens: result.tokens.count,
+            overlapMS: result.overlapMS, prefillCalls: result.prefillCalls,
+            sequenceDigest: fingerprint(result.tokens + [result.stopToken]))
     }
 }
 
@@ -117,7 +123,7 @@ struct Experiment {
         let fixed = routes.first { $0.id == trial.route }
         let engine: Engine<StudySubject>?
         switch trial.arm {
-        case "reference", "manual", "fit":
+        case "reference", "manual", "fit", "challenger":
             guard fixed != nil else { throw AdaptiveError("missing direct route") }
             engine = nil
         case "fixed":
@@ -178,7 +184,9 @@ struct Experiment {
         verificationMS: Double, loadMS: Double
     ) async throws {
         let config = try Evidence.read(Schedule.self, at: scheduleURL)
-        let routes = SpeechRoute.candidates(decoder: runner.decoderPreference)
+        let routes = SpeechRoute.candidates(decoder: runner.decoderPreference).filter {
+            config.includeOverlap == true || $0.prefill != .overlap
+        }
         guard let baseline = routes.first(where: { $0.id == config.baseline }) else {
             throw AdaptiveError("missing experiment baseline")
         }

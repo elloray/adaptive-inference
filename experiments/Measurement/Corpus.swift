@@ -56,6 +56,7 @@ struct Observation: Codable {
     let encoder, decoder: Preference
     let prefill: Prefill
     let ids: String
+    let sequenceDigest: String?
     let tokens, audioTokens, calls: Int
     let errors, words: Int?
     let ms, featureMS, encoderMS, prefillMS, decodeMS: Double
@@ -69,6 +70,7 @@ struct Observation: Codable {
         self.decoder = decoder
         prefill = policy
         ids = fingerprint(transcript.tokens)
+        sequenceDigest = fingerprint(transcript.tokens + [transcript.stopToken])
         tokens = transcript.tokens.count
         audioTokens = transcript.audioTokens
         calls = transcript.prefillCalls

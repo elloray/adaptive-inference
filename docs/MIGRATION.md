@@ -67,8 +67,11 @@ A failed partially written session requires a fresh prefill.
 
 Keep earlier reports as historical evidence. Build a plan with the native
 calibrator on representative requests and a separate qualification set.
-The speech importer accepts `speech-v2` plans. Earlier token-only plans
-cannot establish the required intermediate accuracy. The command
+The default speech importer now uses `speech-v3` for the additional causal
+prefill schedule and checks the final stop token. Earlier `speech-v2` plans
+qualified another set of routes. `speech-v1` compared only generated IDs.
+Automatic discovery skips earlier identities. Supplying an incompatible plan
+explicitly fails. Rebuild the plan without changing its revision by hand. The command
 `calibrate MODEL INPUTS.json --save PLAN.json` writes a candidate file.
 Point `--plan` to that file during independent validation. Omitting `--save`
 during calibration installs the plan for automatic discovery.

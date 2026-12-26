@@ -73,6 +73,19 @@ func interleavedSpeechRequests() async throws {
     #expect(!one.receipt.decision.calibrated && !two.receipt.decision.calibrated)
     #expect(one.receipt.decision.route == first.model.baseline)
     #expect(two.receipt.decision.route == second.model.baseline)
+    let optimized = SpeechRoute(encoder: .system, decoder: .ane, prefill: .overlap)
+    var fixed = options
+    fixed.mode = .fixed(optimized.id)
+    let pipelined = try await Adaptive.loadSpeech(package, goal: .performance, options: fixed)
+    async let replayA = pipelined.run(a)
+    async let replayB = pipelined.run(b)
+    let (a2, b2) = try await (replayA, replayB)
+    for (expected, actual) in [(expectedA, a2), (expectedB, b2)] {
+        #expect(expected.output.tokens == actual.output.tokens)
+        #expect(expected.output.stopToken == actual.output.stopToken)
+        #expect(actual.output.overlapMS >= 0 && actual.output.overlapMS <= actual.output.encoderMS)
+        #expect(actual.receipt.decision.route == optimized.id)
+    }
     print("Shared speech programs, independent states, matching sequential and concurrent outputs")
     if let source = configuration["ADAPTIVE_SPEECH_CORPUS"] {
         let runner = try await SpeechRunner(

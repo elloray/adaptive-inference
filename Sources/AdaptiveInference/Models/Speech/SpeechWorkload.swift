@@ -47,7 +47,10 @@ public struct SpeechWorkload: Workload {
     public static func identity(for package: QwenASR, routes: [SpeechRoute]) throws -> PlanIdentity {
         // v1 compared only tokens. It cannot certify the encoder tensors or
         // supply the output-length reference for live latency feedback.
-        try PlanIdentity(model: package.identity, revision: "speech-v2", routes: routes.map(\.route))
+        // v3 includes a different causal submission order. Only its own
+        // class-qualified measurements can enable the overlapped route.
+        let revision = routes.contains { $0.prefill == .overlap } ? "speech-v3" : "speech-v2"
+        return try PlanIdentity(model: package.identity, revision: revision, routes: routes.map(\.route))
     }
 
     public init(runner: SpeechRunner, candidates: [SpeechRoute], baseline: SpeechRoute) throws {

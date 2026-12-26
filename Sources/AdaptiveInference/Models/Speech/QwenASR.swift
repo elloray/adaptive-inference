@@ -83,38 +83,18 @@ public struct QwenASR: Sendable {
     }
 }
 
-public enum Prefill: String, Sendable, Codable, CaseIterable {
-    case greedy, padded
-
-    public func blocks(length: Int, widths: [Int]) throws -> [(offset: Int, width: Int, take: Int)] {
-        let options = Set(widths).sorted(by: >)
-        guard let minimum = options.last, minimum > 0, length > 0,
-            options.allSatisfy({ $0.isMultiple(of: minimum) })
-        else { throw AdaptiveError("incompatible prefill sizes") }
-        var result: [(Int, Int, Int)] = []
-        var position = 0
-        while position < length {
-            let remaining = length - position
-            let width: Int
-            if self == .padded && remaining <= options[0] {
-                width = options.last(where: { $0 >= remaining }) ?? options[0]
-            } else {
-                width = options.first(where: { $0 <= remaining }) ?? minimum
-            }
-            let take = min(width, remaining)
-            result.append((position, width, take))
-            position += take
-        }
-        return result
-    }
-}
-
 public struct Transcript: Sendable {
     public let text: String
     public let tokens: [Int]
+    /// Terminal choice is separate from emitted text and the decode step count.
+    public let stopToken: Int
     public let audioTokens: Int
     public let prefillCalls: Int
+    /// Encoder time includes work concurrent with prefill. Prefill time counts
+    /// only the remaining wall time, so the four stages can be summed.
     public let featureMS, encoderMS, prefillMS, decodeMS: Double
+    /// Intersection of measured host call intervals, not a hardware counter.
+    public let overlapMS: Double
 }
 
 public func milliseconds(_ time: Duration) -> Double {
@@ -223,23 +203,63 @@ public struct SpeechRunner: Sendable {
         let reserved = try stateBudget.map { try decoder.makeState(for: "extend_1024_8", budget: $0) }
         let blocks = try MelBank.shared.blocks(input.samples)
         let features = ContinuousClock.now
-        let audio = try await encode(blocks, on: device)
-        let encoded = ContinuousClock.now
-        let audioTokens = audio.count / package.width
-        let length = package.prefix.count + audioTokens + package.suffix.count
+        var cursor = package.prefix.count
+        var readiness = [cursor]
+        for block in blocks {
+            cursor += block.valid
+            readiness.append(cursor)
+        }
+        let audioTokens = cursor - package.prefix.count
+        let length = cursor + package.suffix.count
         try require(limit > 0 && limit <= package.context - length, "speech request exceeds context")
+        readiness[blocks.count] = length
+        // This export has causal attention and already rewrites aligned tails
+        // during generation. State remains pinned across all calls.
+        let calls = try prefill.schedule(
+            ready: readiness, widths: widths, capacity: package.context, canRewrite: true)
         var sequence = [Float16](repeating: 0, count: package.context * package.width)
         for (i, t) in package.prefix.enumerated() { try package.write(t, at: i, into: &sequence) }
-        let first = package.prefix.count * package.width
-        sequence.replaceSubrange(first..<(first + audio.count), with: audio)
         for (i, t) in package.suffix.enumerated() {
             try package.write(t, at: length - package.suffix.count + i, into: &sequence)
         }
-        let state = try reserved ?? decoder.makeState(for: "extend_1024_8")
-        let calls = try prefill.blocks(length: length, widths: widths)
+        var encoderMS = 0.0, overlapMS = 0.0
         var token = -1
-        for block in calls {
-            token = try await extend(sequence, state, offset: block.offset, n: block.width, count: block.take)
+        var next = 0
+        var destination = package.prefix.count * package.width
+        let state: ProgramState
+        if let first = calls.first, first.after < blocks.count {
+            state = try reserved ?? decoder.makeState(for: "extend_1024_8")
+            for (index, block) in blocks.enumerated() {
+                try Task.checkCancellation()
+                // At most one producer is in flight. Its output is never used
+                // until the prior prefix has finished writing this session's KV.
+                async let producer = timedEncode(block, on: device)
+                let begin = ContinuousClock.now
+                let before = next
+                while next < calls.count && calls[next].after == index {
+                    let step = calls[next]
+                    token = try await extend(
+                        sequence, state, offset: step.offset, n: step.width, count: step.take)
+                    next += 1
+                }
+                let end = ContinuousClock.now
+                let part = try await producer
+                encoderMS += milliseconds(part.end - part.begin)
+                if next != before {
+                    overlapMS += max(0, milliseconds(min(part.end, end) - max(part.begin, begin)))
+                }
+                sequence.replaceSubrange(destination..<(destination + part.values.count), with: part.values)
+                destination += part.values.count
+            }
+        } else {
+            let begin = ContinuousClock.now
+            let audio = try await encode(blocks, on: device)
+            encoderMS = milliseconds(.now - begin)
+            sequence.replaceSubrange(destination..<(destination + audio.count), with: audio)
+            state = try reserved ?? decoder.makeState(for: "extend_1024_8")
+        }
+        for step in calls.dropFirst(next) {
+            token = try await extend(sequence, state, offset: step.offset, n: step.width, count: step.take)
         }
         let prefilled = ContinuousClock.now
         var generated = [Int]()
@@ -256,9 +276,19 @@ public struct SpeechRunner: Sendable {
         let text = output[marker.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
         try require(!text.isEmpty, "empty speech output")
         return Transcript(
-            text: text, tokens: generated, audioTokens: audioTokens, prefillCalls: calls.count,
-            featureMS: milliseconds(features - started), encoderMS: milliseconds(encoded - features),
-            prefillMS: milliseconds(prefilled - encoded), decodeMS: milliseconds(.now - prefilled))
+            text: text, tokens: generated, stopToken: token, audioTokens: audioTokens,
+            prefillCalls: calls.count,
+            featureMS: milliseconds(features - started), encoderMS: encoderMS,
+            prefillMS: max(0, milliseconds(prefilled - features) - encoderMS),
+            decodeMS: milliseconds(.now - prefilled), overlapMS: overlapMS)
+    }
+
+    private func timedEncode(_ block: MelBank.Block, on device: Preference) async throws
+        -> (values: [Float16], begin: ContinuousClock.Instant, end: ContinuousClock.Instant)
+    {
+        let start = ContinuousClock.now
+        let values = try await encode([block], on: device)
+        return (values, start, .now)
     }
 
     private func extend(

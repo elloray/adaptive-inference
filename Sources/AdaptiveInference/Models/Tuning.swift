@@ -66,7 +66,7 @@ public extension Adaptive {
             return try await Calibrator.fit(
                 model, sets: sets, power: power, excluded: excluded,
                 screen: model.screenEncoders
-            ) { $0.tokens == $1.tokens }
+            ) { $0.tokens == $1.tokens && $0.stopToken == $1.stopToken }
         case .text(let sets):
             try require(options.preference == nil, "text calibration uses registered backends")
             let model = try await openText(at: root, options: options)

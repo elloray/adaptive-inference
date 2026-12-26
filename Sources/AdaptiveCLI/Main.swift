@@ -11,7 +11,7 @@ private let help = """
         [--decoder UNIT] [--program-index-digest SHA256]
     adaptive-inference transcribe MODEL AUDIO.wav [--goal performance|energy|balanced]
         [--plan FILE] [--mode dynamic|frozen|fixed|direct] [--encoder UNIT]
-        [--decoder UNIT] [--prefill greedy|padded] [--digest SHA256] [--report FILE] [--private | --token-fingerprint]
+        [--decoder UNIT] [--prefill greedy|padded|overlap] [--digest SHA256] [--report FILE] [--private | --token-fingerprint]
     adaptive-inference generate MODEL PROMPT [--max N] [--route ID]
         [--goal performance|energy|balanced] [--plan FILE] [--digest SHA256] [--program-index-digest SHA256]
         [--report FILE] [--private | --token-fingerprint]
@@ -90,6 +90,8 @@ private struct Performance: Encodable {
     let featuresMS, encoderMS: Double?
     let prefillMS, decodeMS: Double
     var tokenDigest: String? = nil
+    var overlapMS: Double? = nil
+    var sequenceDigest: String? = nil
 }
 
 private struct Inspection: Encodable {
@@ -307,7 +309,9 @@ struct CLI {
                 model: model, route: receipt?.decision.route ?? fixed.id, receipt: receipt,
                 loadMS: milliseconds(start - opened), requestMS: elapsed, tokens: result.tokens.count,
                 featuresMS: result.featureMS, encoderMS: result.encoderMS, prefillMS: result.prefillMS,
-                decodeMS: result.decodeMS, tokenDigest: tokenDigest), file: args.url("report"), diagnostic: true
+                decodeMS: result.decodeMS, tokenDigest: tokenDigest, overlapMS: result.overlapMS,
+                sequenceDigest: args.tokenDigest(result.tokens + [result.stopToken])),
+            file: args.url("report"), diagnostic: true
         )
     }
 }
