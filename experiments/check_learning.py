@@ -45,7 +45,18 @@ def verify(directory):
     require(set(order) == {0, 1, 2} and all(v == order for v in groups.values()), "unpaired order")
     if group == "pipeline":
         require("broken/cpu/cpu" in plan["failures"], "bad pipeline was accepted")
+    if group in {"pipeline", "automatic"}:
         require({"two/cpu/gpu", "two/gpu/cpu"} <= groups.keys(), "missing mixed pipeline")
+    if group == "automatic":
+        raw = (directory / "graph.json").read_bytes()
+        manifest = json.loads(raw)
+        require(hashlib.sha256(raw).hexdigest() == plan["identity"]["model"], "graph digest changed")
+        require(all("unit" not in v for v in manifest["variants"]), "manual function placement")
+        require(
+            all("units" not in s for p in manifest["pipelines"] for s in p["stages"]),
+            "manual stage placement",
+        )
+        require({"whole/cpu", "whole/gpu", "two/system/system"} <= groups.keys(), "implicit route missing")
     if group == "language":
         require({"cpu/full", "cpu/fused", "mps/paged"} <= groups.keys(), "missing language routes")
     data = load(directory / "calls.json")
@@ -110,6 +121,7 @@ def check(args, group):
         path = {
             "function": args.fixtures / "classifier.aimodel",
             "pipeline": args.fixtures / "pipeline",
+            "automatic": args.fixtures / "pipeline",
             "language": args.text,
         }[group]
         require(
@@ -120,6 +132,17 @@ def check(args, group):
             shutil.copyfile(path, model)
         else:
             shutil.copytree(path, model, symlinks=True)
+        if group == "automatic":
+            source = model / "adaptive-graph.json"
+            graph = load(source)
+            graph["pipelines"] = [p for p in graph["pipelines"] if p["id"] == "two"]
+            for variant in graph["variants"]:
+                variant.pop("unit")
+            for pipeline in graph["pipelines"]:
+                for stage in pipeline["stages"]:
+                    stage.pop("units")
+            store(source, graph)
+            shutil.copyfile(source, dst / "graph.json")
         sidecar = model / "adaptive-samples.json"
         if group == "language":
             batches = load(args.fixtures / "prompts.json")
@@ -197,9 +220,9 @@ if __name__ == "__main__":
     cli.add_argument("--fixtures", type=Path)
     cli.add_argument("--text", type=Path)
     cli.add_argument("--verify", action="store_true")
-    cli.add_argument("--group", nargs="+", choices=["function", "pipeline", "language"])
+    cli.add_argument("--group", nargs="+", choices=["function", "pipeline", "language", "automatic"])
     args = cli.parse_args()
     if not args.verify and not all((args.binary, args.fixtures, args.text)):
         cli.error("set --binary, --fixtures and --text to measure")
-    for name in args.group or ["function", "pipeline", "language"]:
+    for name in args.group or ["function", "pipeline", "language", "automatic"]:
         check(args, name)

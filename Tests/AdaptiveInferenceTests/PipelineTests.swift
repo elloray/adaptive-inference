@@ -65,3 +65,59 @@ import Testing
         ], pipelines: [.init(id: "excess", stages: parts)])
     #expect(throws: AdaptiveError.self) { try GraphFamily.expand(definition) }
 }
+
+private func openPipeline(_ count: Int) -> GraphFamily.Manifest {
+    let parts: [GraphFamily.Pipeline.Part] = (0..<count).map { index in
+        .init(
+            asset: "model.aimodel", digest: "hash", entry: "f", units: nil,
+            bindings: index == 0 ? nil : ["a": "x"])
+    }
+    return .init(
+        version: 1, function: "f", baseline: "r",
+        variants: [.init(id: "r", asset: "model.aimodel", digest: "hash", entry: "ref", unit: nil)],
+        pipelines: [.init(id: "path", stages: parts)])
+}
+
+@Test func inferCandidatesFromVisibleDevicesAndModelEdges() throws {
+    let pair = openPipeline(2)
+    let cpu = try GraphFamily.expand(pair, preferences: [.system, .cpu])
+    #expect(
+        cpu.map(\.id) == [
+            "r", "r/cpu", "path/system/system", "path/system/cpu", "path/cpu/system", "path/cpu/cpu",
+        ])
+    let ids = try GraphFamily.expand(pair, preferences: [.cpu, .gpu, .system])
+    #expect(ids.count == 12)
+    #expect(ids.allSatisfy { !$0.id.contains("ane") })
+    #expect(ids.contains { $0.id == "path/cpu/gpu" })
+    let graph = openPipeline(16)
+    let full = try GraphFamily.expand(graph, preferences: Set(Preference.allCases))
+    #expect(full.count == 64)
+    #expect(full.map(\.id) == (try GraphFamily.expand(graph, preferences: Set(Preference.allCases))).map(\.id))
+    for unit in Preference.allCases {
+        #expect(full.contains { $0.steps.count == 16 && $0.steps.allSatisfy { $0.unit == unit } })
+    }
+    let split = Array(repeating: Preference.ane, count: 8) + Array(repeating: Preference.gpu, count: 8)
+    #expect(full.contains { $0.steps.map(\.unit) == split })
+}
+
+@Test func inferredRoutesNeverExceedExplicitPermissions() throws {
+    let fixed = GraphFamily.Pipeline.Part(
+        asset: "model.aimodel", digest: "hash", entry: "first", units: [.cpu], bindings: nil)
+    let variable = GraphFamily.Pipeline.Part(
+        asset: "model.aimodel", digest: "hash", entry: "next", units: nil, bindings: ["a": "x"])
+    let sample = openPipeline(2)
+    let definition = GraphFamily.Manifest(
+        version: 1, function: "f", baseline: "r", variants: sample.variants,
+        pipelines: [.init(id: "mix", stages: [fixed] + Array(repeating: variable, count: 15))])
+    let actual = try GraphFamily.expand(definition, preferences: Set(Preference.allCases))
+    #expect(actual.count <= 64)
+    #expect(actual.filter { $0.id.hasPrefix("mix/") }.allSatisfy { $0.steps[0].unit == .cpu })
+    let duplicates = GraphFamily.Manifest(
+        version: 1, function: "f", baseline: "r",
+        variants: sample.variants + [
+            .init(id: "r/cpu", asset: "model.aimodel", digest: "hash", entry: "f", unit: .system)
+        ], pipelines: nil)
+    #expect(throws: AdaptiveError.self) {
+        try GraphFamily.expand(duplicates, preferences: [.cpu, .system])
+    }
+}

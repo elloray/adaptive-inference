@@ -21,7 +21,8 @@ public struct GraphFamily: Sendable {
         let digest = Evidence.digest(bytes)
         try require(trustedDigest == nil || trustedDigest == digest, "untrusted graph manifest")
         let manifest = try JSONDecoder().decode(Manifest.self, from: bytes)
-        let specs = try Self.expand(manifest)
+        let hardware = HardwareProfile.current()
+        let specs = try Self.expand(manifest, preferences: hardware.preferences)
         guard manifest.version == 1, !manifest.function.isEmpty,
             let reference = manifest.variants.first(where: { $0.id == manifest.baseline })
         else {
@@ -33,7 +34,8 @@ public struct GraphFamily: Sendable {
             }
             return Route(v.id, stages: stages)
         }
-        identity = try PlanIdentity(model: digest, revision: "function-family-2", routes: routes)
+        identity = try PlanIdentity(
+            model: digest, revision: "function-family-2", routes: routes, hardware: hardware)
         var verified = [String: Artifact](), descriptions = [String: ProgramSummary]()
         for spec in specs.flatMap({ $0.steps }) {
             guard spec.asset.hasSuffix(".aimodel") else { throw AdaptiveError("expected Core AI asset") }

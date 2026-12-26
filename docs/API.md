@@ -188,6 +188,24 @@ An author can register prebuilt alternatives, including per-head attention, a st
 }
 ```
 
+You can omit `unit` and `units` entirely. Adaptive then uses the available
+preferences detected on this host. A function without a unit keeps its
+original ID for the system default and adds device suffixes for the other
+choices. Pipeline routes append their per-stage preferences, in order.
+An explicit list restricts that boundary. The runtime cannot infer a safe
+split inside a closed program. Supply independently callable stages and
+their tensor bindings.
+
+The planner enumerates all combinations that fit its candidate budget.
+For large open chains it tries uniform placement first, then a single
+device change starting near the middle. At a restricted boundary it
+uses the first listed alternative if the proposed unit is absent.
+Those are candidates for qualification only. Explicit pipelines reserve
+their full Cartesian product before open chains use the remaining slots.
+Duplicate route IDs or oversized explicit lists reject the manifest.
+A missing unit never changes the reference entry. All staged comparisons
+include materializing intermediate tensors and waiting for both sides.
+
 Each binding maps an input name in the next stage to an output of the preceding one. All boundaries must be complete, stateless and compatible in rank, type and dimensions. Each call waits for its result before handing NDArrays to the next function. Device-internal copying is opaque. The engine enumerates the allowed product, here six staged routes plus the whole graph. Pipeline length is bounded at 16, and the total family at 64 candidates. The reference is a single implementation. A family must have the same externally visible input and output contracts on each matching shape.
 
 Only a qualified function can compete for a particular request class. A broken optional function leaves a diagnostic in `FamilyWorkload.failures`. An invalid digest rejects the package. Explicit selection such as `--route staged/ane/cpu` does not substitute a different implementation. Use a dynamic reference if unseen lengths must remain executable.

@@ -44,7 +44,8 @@ python experiments/check_cli.py "$BIN/adaptive-inference" "$RUN/cli" --fixtures 
 ```
 
 To check automatic enrollment, use **only generated fixtures**. The first
-command runs a function, a multi-stage pipeline and a small text model in
+command runs a function, a multi-stage pipeline (with and without device
+annotations) and a small text model in
 fresh processes, measuring preparation with `macmon`. The second command
 reconciles all energy observations offline. The separate Swift test exercises
 explicit opt-in learning without a meter. Run it on an idle host.
