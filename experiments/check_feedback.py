@@ -4,10 +4,9 @@ import argparse
 import math
 import os
 import statistics
-import subprocess
 from pathlib import Path
 
-from speech.host import Meter, environment, exclusive, load, meter, store
+from speech.host import Meter, environment, exclusive, load, meter, run_guarded, store
 
 
 def require(condition, message):
@@ -20,6 +19,9 @@ def verify(folder):
     rows = load(folder / "plan.json")["table"]["observations"]
     journal = Meter(folder / "power.jsonl")
     status = report["live"]
+    if (folder / "test-guard.json").exists():
+        guard = load(folder / "test-guard.json")
+        require(guard["rc"] == 0 and not guard["reason"] and guard["samples"], "resource stop")
     require(report["calls"] == sum(report["routes"].values()), "request count")
     require(report["finalRelativeError"] < 0.005, "numeric mismatch")
     require(len(rows) == 6 and {x["route"] for x in rows} == {"host", "mps"}, "missing alternatives")
@@ -111,14 +113,17 @@ if __name__ == "__main__":
             command.extend(["--cache-path", str(args.cache)])
         with exclusive(), meter(directory, "power"):
             store(directory / "environment.json", environment())
-            subprocess.run(
+            run_guarded(
+                directory,
+                "test",
                 command,
                 env=dict(
                     os.environ,
                     ADAPTIVE_POWER_FEEDBACK_DIR=str(directory),
                     ADAPTIVE_CONTROLLED_REGRESSION="1" if args.inject else "0",
                 ),
-                timeout=240,
-                check=True,
+                seconds=240,
+                max_swap=512,
+                max_rss=1200,
             )
     verify(directory)
