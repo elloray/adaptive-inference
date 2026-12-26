@@ -67,7 +67,17 @@ stops the local sampler under the benchmark lock.
 ```sh
 python experiments/check_feedback.py "$RUN/live-power"
 python experiments/check_feedback.py "$RUN/live-power" --verify
+python experiments/check_feedback.py "$RUN/stressed" --inject
+python experiments/check_feedback.py "$RUN/stressed" --verify
 ```
+
+The optional controlled test uses a separate identity. After calibration it
+evaluates seven extra identical matrix products per call on the initially
+selected route. The engine is unaware of the injection. The verifier checks
+the measured slowdown, consecutive chip energy readings, alternative cost,
+decision and output at the first switch. It fails if no switch can be
+demonstrated on the host. This tests the response to an induced regression.
+Keep those windows separate from ordinary latency and energy results.
 
 To reuse an existing compatible two-layer test checkpoint pass `--model PATH`
 to `fixtures.py`, set `ADAPTIVE_DENSE_MODEL=PATH` and pass `--text PATH` to

@@ -106,6 +106,42 @@ private actor PowerTape {
     }
 }
 
+/// Test-only fault injection. Additional stateless products induce a real,
+/// repeatable service regression with unchanged inputs and reference output.
+/// This scenario is not a natural workload or a performance comparison.
+private struct ControlledProjection: Workload {
+    let graph: TensorGraph
+    let slowed: String?
+    var baseline: String { graph.baseline }
+    var resident: Set<String> { graph.resident }
+    let identity: PlanIdentity
+
+    init(_ graph: TensorGraph, slowed: String?) throws {
+        self.graph = graph
+        self.slowed = slowed
+        identity = try PlanIdentity(
+            model: graph.identity.model, revision: graph.identity.revision + "-injection-test",
+            routes: graph.identity.routes, hardware: graph.identity.hardware)
+    }
+
+    func classify(_ input: Matrix) throws -> RequestClass { try graph.classify(input) }
+    func available(for request: RequestClass) async -> Set<String> { await graph.available(for: request) }
+    func admit(_ request: RequestClass, route: String, resources: Resources) async throws {
+        try await graph.admit(request, route: route, resources: resources)
+    }
+    func execute(_ input: Matrix, route: String) async throws -> TensorGraph.Output {
+        if route == slowed {
+            for _ in 0..<7 { _ = try await graph.execute(input, route: route) }
+        }
+        return try await graph.execute(input, route: route)
+    }
+}
+
+private struct Reroute: Codable {
+    let date, error: Double
+    let decision: Decision
+}
+
 private struct MeterReport: Codable {
     let readings: [EnergySample]
     let live: PowerFeedback
@@ -113,6 +149,8 @@ private struct MeterReport: Codable {
     let routes: [String: Int]
     let switches: Int
     let finalRelativeError: Double
+    let injectedRoute: String?
+    let changes: [Reroute]
 }
 
 @Test(.enabled(if: configuration["ADAPTIVE_POWER_FEEDBACK_DIR"] != nil))
@@ -127,34 +165,67 @@ func realChipFeedbackOnEditableGraph() async throws {
     let probes = try CalibrationSet(
         examples: [fixture(512, 768, seed: 12)], qualification: [fixture(512, 768, seed: 40)],
         sequenceDigest: "generated-matrix-seeds-12-40")
-    let plan = try await Calibrator.fit(graph, sets: [probes], power: source) {
-        try $0.tensor.relativeError(to: $1.tensor) < 0.005
+    let stress = configuration["ADAPTIVE_CONTROLLED_REGRESSION"] == "1"
+    func prepare<W: Workload>(_ work: W) async throws -> Calibration
+    where W.Input == Matrix, W.Output == TensorGraph.Output {
+        try await Calibrator.fit(work, sets: [probes], power: source) {
+            try $0.tensor.relativeError(to: $1.tensor) < 0.005
+        }
     }
+    let plan = try await stress ? prepare(ControlledProjection(graph, slowed: nil)) : prepare(graph)
     try plan.save(at: root.appending(path: "plan.json"))
     try #require(plan.qualified == ["host", "mps"] && plan.observations.count == 6)
-    let model = try Adaptive.load(model: graph, goal: .energy, calibration: plan, sharedPower: source)
     let actual = try fixture(512, 768, seed: 74)
     let reference = try await graph.execute(actual, route: graph.baseline)
+    let affected: String?
+    let invoke: @Sendable () async throws -> Inference<TensorGraph.Output>
+    let finish: @Sendable () async -> PowerFeedback
+    if stress {
+        var policy = try Scheduler(identity: plan.identity, baseline: plan.baseline, calibration: plan)
+        affected = try policy.choose(graph.classify(actual), goal: .energy, resident: graph.resident).route
+        let wrapper = try ControlledProjection(graph, slowed: affected)
+        let model = try Adaptive.load(model: wrapper, goal: .energy, calibration: plan, sharedPower: source)
+        invoke = { try await model.run(actual) }
+        finish = { await model.powerFeedback() }
+    } else {
+        affected = nil
+        let model = try Adaptive.load(model: graph, goal: .energy, calibration: plan, sharedPower: source)
+        invoke = { try await model.run(actual) }
+        finish = { await model.powerFeedback() }
+    }
     let start = ContinuousClock.now
+    var changes = [Reroute]()
     var count = 0, switches = 0, routes = [String: Int]()
     var item: Inference<TensorGraph.Output>
     repeat {
-        item = try await model.run(actual)
+        item = try await invoke()
         guard item.receipt.decision.calibrated, item.receipt.energyMJ == nil else {
             throw AdaptiveError("wrong energy evidence")
         }
         count += 1
-        if item.receipt.decision.switched { switches += 1 }
+        if item.receipt.decision.switched {
+            switches += 1
+            let change = try Reroute(
+                date: Date().timeIntervalSince1970,
+                error: item.output.tensor.relativeError(to: reference.tensor),
+                decision: item.receipt.decision)
+            changes.append(change)
+        }
         routes[item.receipt.decision.route, default: 0] += 1
-    } while milliseconds(.now - start) < 10_000
-    let status = await model.powerFeedback()
+    } while milliseconds(.now - start) < (stress ? 16_000 : 10_000)
+    let status = await finish()
     let readings = await log.samples
     let error = try item.output.tensor.relativeError(to: reference.tensor)
     let report = MeterReport(
         readings: readings, live: status, calls: count, routes: routes,
-        switches: switches, finalRelativeError: error)
+        switches: switches, finalRelativeError: error, injectedRoute: affected, changes: changes)
     try Evidence.save(report, at: root.appending(path: "feedback.json"))
-    #expect(error < 0.005)
+    #expect(error < 0.005 && changes.allSatisfy { $0.error < 0.005 })
+    if let affected {
+        let first = try #require(changes.first)
+        #expect(first.decision.route != affected)
+        #expect(first.decision.reason.contains("sustained regression"))
+    }
     #expect(status.observed + status.uncorroborated >= 3)
     #expect(
         readings.count == plan.observations.count + status.observed + status.uncorroborated + status.ignored)

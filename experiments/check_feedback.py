@@ -3,6 +3,7 @@
 import argparse
 import math
 import os
+import statistics
 import subprocess
 from pathlib import Path
 
@@ -48,6 +49,28 @@ def verify(folder):
             )
             require(math.isclose(row["mj"], aligned["chip"] * row["ms"]), "energy mismatch")
     require(sum(s["requests"] for s in samples[len(rows) :]) <= report["calls"], "double counting")
+    if "injectedRoute" in report:
+        initial = report["injectedRoute"]
+        require(report["switches"] == len(report["changes"]) > 0, "missing switch record")
+        first = report["changes"][0]
+        require(initial in report["routes"] and first["decision"]["route"] != initial, "missing switch")
+        require("sustained regression" in first["decision"]["reason"], "unexpected trigger")
+        coverage = [w for w in samples[len(rows) :] if w["end"] < first["date"]]
+        require(len(coverage) >= 3, "not enough prior evidence")
+        next_route = first["decision"]["route"]
+        require(first["decision"]["objective"] == "energy", "not using measured energy")
+        require(first["decision"]["calibrated"] and first["decision"]["switched"], "unqualified switch")
+
+        def expected(route, key):
+            return statistics.median(r[key] for r in rows if r["route"] == route)
+
+        cost = [w["ms"] / w["requests"] for w in coverage[-3:]]
+        energy = [w["watts"] * ms for w, ms in zip(coverage[-3:], cost)]
+        require(min(cost) > 1.12 * expected(initial, "ms"), "uncorroborated slowdown")
+        require(min(energy) > 1.12 * expected(initial, "mj"), "insufficient energy regression")
+        require(statistics.median(energy) > 1.08 * expected(next_route, "mj"), "insufficient margin")
+        require(math.isclose(first["decision"]["estimatedMJ"], expected(next_route, "mj")), "stale plan")
+        require(all(c["error"] < 0.005 for c in report["changes"]), "switch correctness")
     print(
         "Validated",
         len(rows),
@@ -64,6 +87,7 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("output", type=Path)
     cli.add_argument("--verify", action="store_true")
+    cli.add_argument("--inject", action="store_true")
     cli.add_argument("--scratch", type=Path)
     cli.add_argument("--cache", type=Path)
     args = cli.parse_args()
@@ -89,7 +113,11 @@ if __name__ == "__main__":
             store(directory / "environment.json", environment())
             subprocess.run(
                 command,
-                env=dict(os.environ, ADAPTIVE_POWER_FEEDBACK_DIR=str(directory)),
+                env=dict(
+                    os.environ,
+                    ADAPTIVE_POWER_FEEDBACK_DIR=str(directory),
+                    ADAPTIVE_CONTROLLED_REGRESSION="1" if args.inject else "0",
+                ),
                 timeout=240,
                 check=True,
             )
