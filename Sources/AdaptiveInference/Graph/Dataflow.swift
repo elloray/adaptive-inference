@@ -199,6 +199,9 @@ public struct RouteEstimate: Sendable {
     public let peakBytes: Int
     public let cuts: [Dataflow.Cut]
     public let executionMS, transferMS, amortizedLoadMS: Double
+    /// Unknown energy in any component leaves the total unknown. A route
+    /// without transfers or cold loads pays zero for that component.
+    public let executionMJ, transferMJ, amortizedLoadMJ: Double?
     /// Sum over distinct producer/consumer pairs crossing a backend boundary.
     /// This describes the graph, not physical traffic on unified memory.
     public let boundaryBytes: Int
@@ -225,23 +228,25 @@ public struct RouteEstimate: Sendable {
         try require(uses > 0, "missing expected use count")
         let cuts = try graph.cuts(for: stages.mapValues(\.device))
         let incoming = Dictionary(grouping: cuts, by: \.destination)
-        var execution = 0.0, overhead = 0.0, setup = 0.0, energy: Double? = 0
+        var execution = 0.0, overhead = 0.0, setup = 0.0
+        var computeEnergy: Double? = 0, moveEnergy: Double? = 0, loadEnergy: Double? = 0
         var boundary = 0, peak = 0
-        func charge(_ time: Double, _ mj: Double?, _ bytes: Int) throws {
+        func charge(_ time: Double, _ mj: Double?, _ bytes: Int, to energy: inout Double?) throws {
             try require(time >= 0 && time.isFinite && bytes >= 0, "invalid stage measurement")
             if let mj, mj.isFinite, mj >= 0 {
                 energy = energy.map { $0 + mj }
+                try require(energy?.isFinite != false, "energy overflow")
             } else {
                 energy = nil
             }
         }
         for (i, node) in graph.nodes.enumerated() {
             let stage = stages[node.name]!
-            try charge(stage.ms, stage.mj, stage.scratch)
+            try charge(stage.ms, stage.mj, stage.scratch, to: &computeEnergy)
             execution += stage.ms
             if !resident.contains(node.name) && (stage.loadMS != 0 || (stage.loadMJ ?? 0) != 0) {
                 let time = stage.loadMS / Double(uses)
-                try charge(time, stage.loadMJ.map { $0 / Double(uses) }, 0)
+                try charge(time, stage.loadMJ.map { $0 / Double(uses) }, 0, to: &loadEnergy)
                 setup += time
             }
             // Serial staging buffers are released before the next transfer
@@ -252,7 +257,7 @@ public struct RouteEstimate: Sendable {
                 try require(size <= Int.max - boundary, "boundary size overflow")
                 boundary += size
                 let move = try transfer(cut)
-                try charge(move.ms, move.mj, move.bytes)
+                try charge(move.ms, move.mj, move.bytes, to: &moveEnergy)
                 overhead += move.ms
                 extra = max(extra, move.bytes)
             }
@@ -261,6 +266,12 @@ public struct RouteEstimate: Sendable {
             peak = max(peak, live + extra)
         }
         let total = execution + overhead + setup
+        let energy: Double?
+        if let computeEnergy, let moveEnergy, let loadEnergy {
+            energy = computeEnergy + moveEnergy + loadEnergy
+        } else {
+            energy = nil
+        }
         try require(total.isFinite && energy?.isFinite != false, "cost overflow")
         self.cuts = cuts
         boundaryBytes = boundary
@@ -268,6 +279,9 @@ public struct RouteEstimate: Sendable {
         executionMS = execution
         transferMS = overhead
         amortizedLoadMS = setup
+        executionMJ = computeEnergy
+        transferMJ = moveEnergy
+        amortizedLoadMJ = loadEnergy
         ms = total
         mj = energy
     }

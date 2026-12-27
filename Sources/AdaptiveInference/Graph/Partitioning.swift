@@ -126,11 +126,68 @@ extension Dataflow {
     }
 
     public struct Ranking: Sendable {
+        /// Estimated break-even point against the cheapest feasible whole
+        /// placement. Scores use the effective objective after power fallback.
+        public struct Comparison: Sendable {
+            public let score, wholeScore: Double
+            /// Fraction of the whole score saved after all costs. Positive wins.
+            public let improvement: Double
+            public var coversTransfer: Bool { score <= wholeScore }
+            /// Total transfer allowed after execution and amortized setup.
+            /// A negative budget loses even with free transfers. EDP holds
+            /// the other total fixed when solving for each limit separately.
+            /// An unused or unrepresentable limit is nil.
+            public let transferBudgetMS, transferBudgetMJ: Double?
+
+            fileprivate init?(_ estimate: RouteEstimate, against whole: RouteEstimate, goal: Goal) {
+                guard let score = goal.cost(estimate.ms, estimate.mj),
+                    let reference = goal.cost(whole.ms, whole.mj)
+                else { return nil }
+                let gain = (reference - score) / reference
+                guard gain.isFinite else { return nil }
+                self.score = score
+                wholeScore = reference
+                improvement = gain
+                let time: Double?, energy: Double?
+                switch goal {
+                case .performance:
+                    time = reference
+                    energy = nil
+                case .energy:
+                    time = nil
+                    energy = reference
+                case .balanced:
+                    guard let totalMJ = estimate.mj else { return nil }
+                    time = reference / totalMJ
+                    energy = reference / estimate.ms
+                }
+                if let time, time.isFinite {
+                    transferBudgetMS = time - (estimate.executionMS + estimate.amortizedLoadMS)
+                } else {
+                    transferBudgetMS = nil
+                }
+                if let energy, energy.isFinite, let work = estimate.executionMJ,
+                    let setup = estimate.amortizedLoadMJ
+                {
+                    transferBudgetMJ = energy - (work + setup)
+                } else {
+                    transferBudgetMJ = nil
+                }
+            }
+        }
+
         public struct Candidate: Sendable {
             public let index: Int
             public let estimate: RouteEstimate
+            /// Different backend preferences across non-input nodes.
+            public let isSplit: Bool
+            /// Nil without a whole comparator or a representable gain.
+            public let comparison: Comparison?
         }
         public let requested, objective: Goal
+        /// Index in the supplied placements. Input transfers are charged
+        /// even when every computation runs on the same backend.
+        public let wholeIndex: Int?
         public let candidates: [Candidate]
         public let excluded: [Int: String]
     }
@@ -155,7 +212,12 @@ extension Dataflow {
                 table[name, default: [:]][stage.device] = stage
             }
         }
-        var ranked = [Ranking.Candidate](), excluded = [Int: String]()
+        let operations = nodes.compactMap { node -> String? in
+            if case .input = node.operation { return nil }
+            return node.name
+        }
+        typealias Feasible = (index: Int, estimate: RouteEstimate, isSplit: Bool)
+        var ranked = [Feasible](), excluded = [Int: String]()
         for (index, placement) in placements.enumerated() {
             try Task.checkCancellation()
             do {
@@ -174,7 +236,8 @@ extension Dataflow {
                 }
                 try require(estimate.ms > 0, "missing execution cost")
                 try require(estimate.peakBytes <= available, "insufficient working memory")
-                ranked.append(.init(index: index, estimate: estimate))
+                let devices = Set(operations.compactMap { placement[$0] })
+                ranked.append((index, estimate, devices.count > 1))
             } catch is CancellationError {
                 throw CancellationError()
             } catch let failure as AdaptiveError {
@@ -188,10 +251,20 @@ extension Dataflow {
             goal.cost($0.estimate.ms, $0.estimate.mj) != nil
         }
         let objective: Goal = covered ? goal : .performance
-        func value(_ item: Ranking.Candidate) -> Double {
+        func value(_ item: Feasible) -> Double {
             objective.cost(item.estimate.ms, item.estimate.mj)!
         }
         ranked.sort { value($0) == value($1) ? $0.index < $1.index : value($0) < value($1) }
-        return Ranking(requested: goal, objective: objective, candidates: ranked, excluded: excluded)
+        let whole = operations.isEmpty ? nil : ranked.first { !$0.isSplit }
+        let candidates = ranked.map { item in
+            Ranking.Candidate(
+                index: item.index, estimate: item.estimate, isSplit: item.isSplit,
+                comparison: whole.flatMap {
+                    Ranking.Comparison(item.estimate, against: $0.estimate, goal: objective)
+                })
+        }
+        return Ranking(
+            requested: goal, objective: objective, wholeIndex: whole?.index,
+            candidates: candidates, excluded: excluded)
     }
 }
