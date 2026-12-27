@@ -10,6 +10,9 @@ public protocol Workload: Sendable {
     var resident: Set<String> { get async }
     var availableRoutes: Set<String> { get async }
     func available(for request: RequestClass) async -> Set<String>
+    /// Optional timing shortlist during unmetered enrollment. Only qualified
+    /// IDs may be returned and the reference must remain available.
+    func calibrationRoutes(_ input: Input, candidates: Set<String>) async throws -> Set<String>
     /// Check readiness before any state writes. Only admission failures are retryable.
     func admit(_ request: RequestClass, route: String, resources: Resources) async throws
     /// A measured, repeatable part of an already completed request. The
@@ -20,6 +23,9 @@ public protocol Workload: Sendable {
 }
 
 public extension Workload {
+    func calibrationRoutes(_ input: Input, candidates: Set<String>) async throws -> Set<String> {
+        candidates
+    }
     func variableWork(_ output: Output) -> VariableWork? { nil }
     var availableRoutes: Set<String> { Set(identity.routes.map(\.id)) }
     func available(for request: RequestClass) async -> Set<String> { await availableRoutes }

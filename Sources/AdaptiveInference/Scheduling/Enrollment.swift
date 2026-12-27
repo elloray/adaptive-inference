@@ -131,7 +131,9 @@ extension LoadOptions {
             // Native errors may include a URL, a model input or other user data.
             // Retain which route and request failed without persisting the error.
             let rejections = (measured.rejections ?? []).map {
-                Calibration.Rejection(request: $0.request, route: $0.route, reason: "qualification failed")
+                Calibration.Rejection(
+                    request: $0.request, route: $0.route,
+                    reason: $0.reason == Calibrator.deferred ? Calibrator.deferred : "qualification failed")
             }
             table = try Calibration(
                 identity: identity, observations: measured.observations, rounds: measured.rounds,

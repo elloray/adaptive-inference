@@ -18,6 +18,7 @@ public struct CalibrationSet<Input: Sendable>: Sendable {
 }
 
 public enum Calibrator {
+    static let deferred = "deferred by timing budget"
     public typealias Meter = @Sendable (Window) async throws -> Power?
     public struct Window: Sendable {
         public let start, end: Date
@@ -118,7 +119,20 @@ public enum Calibrator {
             // fastest route's repeat count onto a much slower one can cost minutes.
             // Rejected entries must not absorb a rotation and leave the same
             // route first in consecutive rounds. Spread starts across larger sets.
-            let timingOrder = order.filter { failed[$0] == nil && !mismatches.contains($0) }
+            var timingOrder = order.filter { failed[$0] == nil && !mismatches.contains($0) }
+            if power == nil {
+                // A latency estimate cannot eliminate a possible energy winner.
+                // Keep independent qualification inputs out of the cost fit.
+                let qualified = Set(timingOrder)
+                let selected = try await model.calibrationRoutes(set.examples[0], candidates: qualified)
+                try require(
+                    selected.contains(model.baseline) && selected.isSubset(of: qualified),
+                    "invalid timing shortlist")
+                for name in timingOrder where !selected.contains(name) {
+                    rejected.append(.init(request: key, route: name, reason: deferred))
+                }
+                timingOrder.removeAll { !selected.contains($0) }
+            }
             for round in 0..<rounds {
                 try Task.checkCancellation()
                 let sequence = Evidence.digest(Data("\(set.digest)/\(set.examples.count)/\(round)".utf8))
@@ -187,7 +201,9 @@ public enum Calibrator {
         }
         let measured = Set(data.map(\.route))
         for rejection in rejected where !measured.contains(rejection.route) && failed[rejection.route] == nil {
-            failed[rejection.route] = rejection.reason
+            // A qualified route outside this request's timing budget did
+            // not fail and may be timed for another shape in a later plan.
+            if rejection.reason != deferred { failed[rejection.route] = rejection.reason }
         }
         return try Calibration(
             identity: model.identity, observations: data, rounds: rounds,

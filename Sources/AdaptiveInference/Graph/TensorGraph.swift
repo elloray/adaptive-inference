@@ -91,35 +91,36 @@ public struct TensorGraph: Workload {
     private let metal: MetalExecutor?
     private let groups: [String: ProjectionGroup]
     private let maxScoreElements: Int
+    private let liveBytesPerRow: Int
+    private let mixed: Set<String>
 
     public init(
-        inputWidth: Int, steps: [Step], weights: [String: Matrix], metal: MetalExecutor? = nil,
-        variants: [Variant] = [], maxPlacements: Int = 16, maxScoreElements: Int = 1 << 26
+        inputWidth: Int, steps declared: [Step], weights: [String: Matrix], metal: MetalExecutor? = nil,
+        variants: [Variant] = [], maxPlacements: Int = 16, maxScoreElements: Int = 1 << 26,
+        output: String? = nil
     ) throws {
-        guard let last = steps.last, (1...128).contains(maxPlacements), inputWidth > 0 else {
+        guard let last = declared.last, (1...128).contains(maxPlacements), inputWidth > 0 else {
             throw AdaptiveError("invalid graph or placement limit")
         }
         try require((1...(Int.max / 4)).contains(maxScoreElements), "invalid attention score budget")
         self.maxScoreElements = maxScoreElements
-        self.steps = steps
         self.weights = weights
         self.metal = metal
         width = inputWidth
         var nodes: [Dataflow.Node] = [try .init("input", .input(TensorShape([-1, inputWidth])))]
-        var signature = ["input", String(inputWidth), String(maxScoreElements)]
-        var linear = [String]()
-        for step in steps {
+        var definitions = [String: Step]()
+        var tokens = [String: [String]]()
+        var digests = [String: String]()
+        for step in declared {
             let op: Dataflow.Operation
-            signature += [step.name, String(step.inputs.count)] + step.inputs
+            var signature = [step.name, String(step.inputs.count)] + step.inputs
             switch step.kernel {
             case .projection(let id):
                 guard let weight = weights[id] else { throw AdaptiveError("missing projection \(id)") }
                 op = .linear(channels: weight.rows)
-                linear.append(step.name)
-                signature += [
-                    "projection", id, String(weight.rows), String(weight.columns),
-                    weight.elements.withUnsafeBytes { Evidence.digest(Data($0)) },
-                ]
+                let digest = digests[id] ?? weight.elements.withUnsafeBytes { Evidence.digest(Data($0)) }
+                digests[id] = digest
+                signature += ["projection", id, String(weight.rows), String(weight.columns), digest]
             case .silu: op = .activation; signature.append("silu")
             case .add: op = .residual; signature.append("add")
             case .attention(let heads, let causal):
@@ -129,17 +130,39 @@ public struct TensorGraph: Workload {
                     String(causal),
                 ]
             }
+            tokens[step.name] = signature
+            definitions[step.name] = step
             nodes.append(.init(step.name, op, inputs: step.inputs))
         }
-        let graph = try Dataflow(nodes, outputs: [last.name])
-        self.graph = graph
-        for step in steps {
+        let graph: Dataflow
+        let shapes: [String: TensorShape]
+        if let output {
+            try require(output != "input", "expected a computed output")
+            (graph, shapes) = try Dataflow.imported(nodes, outputs: [output])
+        } else {
+            graph = try Dataflow(nodes, outputs: [last.name])
+            shapes = graph.shapes
+        }
+        // Check the external weights of discarded branches as well. The
+        // Dataflow operation itself knows only the number of output channels.
+        for step in declared {
             if case .projection(let id) = step.kernel {
                 try require(
-                    graph.shapes[step.inputs[0]]?.dimensions.last == weights[id]?.columns,
-                    "weight shape mismatch")
+                    shapes[step.inputs[0]]?.dimensions.last == weights[id]?.columns, "weight shape mismatch")
             }
         }
+        nodes = graph.nodes
+        self.graph = graph
+        let steps = nodes.compactMap { definitions[$0.name] }
+        self.steps = steps
+        let linear = steps.compactMap { step -> String? in
+            if case .projection = step.kernel { return step.name }
+            return nil
+        }
+        let signature = ["input", String(inputWidth), String(maxScoreElements)]
+            + steps.flatMap { tokens[$0.name]! }
+        let unit = try graph.analyze(specializations: ["input": [1, inputWidth]])
+        self.liveBytesPerRow = unit.peakBytes
         let projections = ProjectionGroup.discover(steps, weights: weights)
         self.groups = projections
         let heads =
@@ -213,18 +236,34 @@ public struct TensorGraph: Workload {
                 try register("attention/" + layout.rawValue, gpu: [], attention: layout)
             }
         }
-        if metal != nil && linear.count > 1 {
-            // Explore partial placements only after the unsplit implementations.
-            for i in 1..<linear.count where placements.count < maxPlacements {
-                try register("prefix-\(i)", gpu: Set(linear.prefix(i)))
-                try register("suffix-\(i)", gpu: Set(linear.suffix(i)))
+        var mixed = Set<String>()
+        if metal != nil && linear.count > 1 && placements.count < maxPlacements {
+            let movable = Set(linear)
+            let menus = Dictionary(uniqueKeysWithValues: nodes.map { node -> (String, [Backend]) in
+                (node.name, movable.contains(node.name) ? [.accelerate, .metal] : [.accelerate])
+            })
+            // Both anchors are registered above. All projections preserve
+            // rows, so one row suffices for structural exploration.
+            let choices = try graph.placements(
+                on: menus, limit: maxPlacements - placements.count + 2, shapes: ["input": [1, inputWidth]])
+            for choice in choices {
+                let gpu = Set(linear.filter { choice[$0] == .metal })
+                if gpu.isEmpty || gpu.count == linear.count { continue }
+                let id: String
+                if gpu == Set(linear.prefix(gpu.count)) { id = "prefix-\(gpu.count)" }
+                else if gpu == Set(linear.suffix(gpu.count)) { id = "suffix-\(gpu.count)" }
+                else {
+                    id = "split-" + linear.indices.filter { gpu.contains(linear[$0]) }
+                        .map { String($0) }.joined(separator: "-")
+                }
+                try register(id, gpu: gpu)
+                mixed.insert(id)
             }
         }
-        // Requalify measured costs only where a placement uses the revised MPS executor.
-        let usesMetal = placements.values.contains { !$0.gpu.isEmpty }
+        self.mixed = mixed
         identity = try PlanIdentity(
             model: Evidence.digest(Evidence.data(signature)),
-            revision: usesMetal ? "tensor-graph-v5" : "tensor-graph-v4", routes: candidates)
+            revision: "tensor-graph-v6", routes: candidates)
         resident = Set(candidates.map(\.id))
         self.placements = placements
     }
@@ -272,15 +311,67 @@ public struct TensorGraph: Workload {
 
     public func admit(_ request: RequestClass, route: String, resources: Resources) async throws {
         guard let count = scores(request, on: route) else { throw AdmissionFailure.unavailable }
-        guard count * 4 <= resources.available else { throw AdmissionFailure.insufficientMemory }
+        // Every native operation preserves rows. These bytes exclude weights
+        // and private driver allocations, and are a logical admission floor.
+        let rows = request.shape[0]
+        guard liveBytesPerRow <= resources.available / rows else { throw AdmissionFailure.insufficientMemory }
+        let remaining = resources.available - liveBytesPerRow * rows
+        guard count <= remaining / 4 else { throw AdmissionFailure.insufficientMemory }
         if placements[route]?.fused == true {
             for (name, group) in groups where group.outputs.first == name {
-                try group.checkTemporaryBytes(rows: request.shape[0], available: resources.available)
+                try group.checkTemporaryBytes(rows: rows, available: remaining)
             }
         }
     }
 
+    /// Screen only interchangeable, unfused cuts. A region, layout change
+    /// or fused product has a different cost structure and keeps its own slot.
+    public func calibrationRoutes(_ input: Matrix, candidates: Set<String>) async throws -> Set<String> {
+        let partial = candidates.intersection(mixed)
+        let budget = 4
+        guard partial.count > budget && candidates.contains(baseline) && candidates.contains("mps") else {
+            return candidates
+        }
+        let request = try classify(input)
+        let routes = identity.routes.filter { partial.contains($0.id) }
+        var samples = [String: [Backend: [Double]]]()
+        do {
+            // Qualification already executed both anchors. Alternate them and
+            // profile their real, fenced calls on a development example only.
+            for round in 0..<3 {
+                for id in (round == 1 ? ["mps", baseline] : [baseline, "mps"]) {
+                    try Task.checkCancellation()
+                    try await admit(request, route: id, resources: .current())
+                    let run = try await evaluate(input, route: id, profile: true)
+                    // Splitting identical expressions can change the reuse
+                    // count. A missing measurement is never a free operation.
+                    guard run.output.reused == 0, let placement = placements[id],
+                        run.times.count == steps.count
+                    else { return candidates }
+                    for (name, ms) in run.times {
+                        guard ms.isFinite && ms > 0 else { return candidates }
+                        let device: Backend = placement.gpu.contains(name) ? .metal : .accelerate
+                        samples[name, default: [:]][device, default: []].append(ms)
+                    }
+                }
+            }
+        } catch is CancellationError { throw CancellationError() } catch {
+            try Task.checkCancellation()
+            return candidates
+        }
+        let selected = try Self.shortlist(
+            graph, routes: routes, samples: samples, shape: request.shape, budget: budget)
+        return candidates.subtracting(partial).union(selected)
+    }
+
     public func execute(_ input: Matrix, route: String) async throws -> Output {
+        try await evaluate(input, route: route, profile: false).output
+    }
+
+    private func evaluate(_ input: Matrix, route: String, profile: Bool) async throws -> (
+        output: Output, times: [String: Double]
+    ) {
+        var times = [String: Double]()
         let request = try classify(input)
         guard let placement = placements[route], scores(request, on: route) != nil else {
             throw AdmissionFailure.unavailable
@@ -346,6 +437,7 @@ public struct TensorGraph: Workload {
                     guard let arg = values[key] else { throw AdaptiveError("missing intermediate") }
                     return arg
                 }
+                let tick = profile ? ContinuousClock.now : nil
                 let y: Matrix
                 switch step.kernel {
                 case .projection(let name):
@@ -369,12 +461,14 @@ public struct TensorGraph: Workload {
                             rows: args[0].rows, heads: geometry.heads,
                             limit: maxScoreElements))
                 }
+                if let tick { times[step.name] = milliseconds(.now - tick) }
                 values[step.name] = y
                 if remaining[expression, default: 0] > 0 { memo[expression] = y }
             }
             for arg in step.inputs where graph.lastUse[arg] == index + 1 { values.removeValue(forKey: arg) }
         }
         guard let result = values[graph.outputs[0]] else { throw AdaptiveError("missing graph output") }
-        return Output(tensor: result, reused: reused, fusedGroups: fusedGroups, boundaries: placement.cuts)
+        let output = Output(tensor: result, reused: reused, fusedGroups: fusedGroups, boundaries: placement.cuts)
+        return (output, times)
     }
 }
