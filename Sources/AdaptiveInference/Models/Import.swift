@@ -40,7 +40,7 @@ public struct LoadOptions: Sendable {
     }
 }
 
-/// A prebuilt graph can expose one or more named functions. Stateful entries
+/// A graph can expose one or more named functions. Stateful entries
 /// require an explicit ProgramState on the same Program and are never rerouted.
 public struct FunctionInput: Sendable {
     public let entry: String
@@ -179,11 +179,13 @@ public enum ModelHandle: Sendable {
     case text(Engine<TextWorkload>)
     case graph(Engine<CoreWorkload>)
     case family(Engine<FamilyWorkload>)
+    case editable(Engine<EditableModel>)
 
     public func powerFeedback() async -> PowerFeedback {
         switch self {
         case .graph(let engine): return await engine.powerFeedback()
         case .family(let engine): return await engine.powerFeedback()
+        case .editable(let engine): return await engine.powerFeedback()
         case .text(let engine): return await engine.powerFeedback()
         case .speech(let engine): return await engine.powerFeedback()
         }
@@ -204,7 +206,8 @@ public enum ModelHandle: Sendable {
         switch self {
         case .graph(let engine): return try await engine.run(function, goal: goal)
         case .family(let engine): return try await engine.run(function, goal: goal)
-        default: throw AdaptiveError("expected a Core AI function")
+        case .editable(let engine): return try await engine.run(function, goal: goal)
+        default: throw AdaptiveError("expected a graph function")
         }
     }
 }
@@ -258,6 +261,15 @@ extension Adaptive {
         }
         if files.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
             return try await openFamily(root, goal: goal, options: options)
+        }
+        if files.fileExists(atPath: root.appending(path: EditableModel.filename).path) {
+            let model = try openEditable(root, options: options)
+            let setup = try await options.enroll(
+                root, identity: model.identity, baseline: model.baseline, mode: options.mode
+            ) { try await tune(model, samples: $0, power: options.enrollmentPower) }
+            return try .editable(
+                setup.start(
+                    model, goal: goal, mode: options.mode, options: options, sample: LearningSample.graph))
         }
         if files.fileExists(atPath: root.appending(path: "echo-model.json").path) {
             let package = try QwenASR(at: root, trustedDigest: options.digest)

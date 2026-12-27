@@ -78,6 +78,7 @@ public extension TuningInputs {
 
         if model.pathExtension == "aimodel"
             || FileManager.default.fileExists(atPath: model.appending(path: GraphFamily.filename).path)
+            || FileManager.default.fileExists(atPath: model.appending(path: EditableModel.filename).path)
         {
             return try .graph(
                 batches(FunctionCall.self).map { batch in

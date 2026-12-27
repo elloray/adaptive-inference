@@ -33,6 +33,12 @@ public extension Adaptive {
         case .graph:
             try require(options.preference == nil, "graph calibration compares all available preferences")
             if root.pathExtension != "aimodel" {
+                if !FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path),
+                    FileManager.default.fileExists(atPath: root.appending(path: EditableModel.filename).path)
+                {
+                    let model = try openEditable(root, options: options)
+                    return try await tune(model, samples: samples, power: power)
+                }
                 let family = try GraphFamily(at: root, trustedDigest: options.digest)
                 return try await tune(family, samples: samples, store: options.programStore, power: power)
             }
@@ -45,6 +51,21 @@ public extension Adaptive {
             try require(options.preference == nil, "text calibration uses registered backends")
             let model = try await openText(at: root, options: options)
             return try await tune(model, samples: samples, power: power)
+        }
+    }
+
+    internal static func openEditable(_ root: URL, options: LoadOptions) throws -> EditableModel {
+        try require(options.preference == nil, "choose an editable graph route instead of a Core AI unit")
+        try require(options.programIndexDigest == nil, "editable graphs cannot load external programs")
+        return try EditableModel(at: root, trustedDigest: options.digest, budget: options.budget)
+    }
+
+    internal static func tune(
+        _ model: EditableModel, samples: TuningInputs, power: Calibrator.Meter?
+    ) async throws -> Calibration {
+        guard case .graph(let sets) = samples else { throw AdaptiveError("expected graph samples") }
+        return try await Calibrator.fit(model, sets: sets, power: power) {
+            try TensorValues.equivalent($0, $1)
         }
     }
 
