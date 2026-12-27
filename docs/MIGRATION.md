@@ -80,12 +80,12 @@ explicitly fails. Rebuild the plan without changing its revision by hand. The co
 Point `--plan` to that file during independent validation. Omitting `--save`
 during calibration installs the plan for automatic discovery.
 
-Built-in workloads that offer MPS projections now use `dense-text-v2`
-or `tensor-graph-v5`. Older measurements may include memory pressure
-from temporary Metal buffers retained across requests. Run calibration
-again for these workloads. Plans without those placements keep their
-identity. A custom workload that uses the revised Metal executor should
-also update its own revision. Weight and program files are unchanged.
+The dense text executor with MPS uses `dense-text-v2`. Measurements before
+that revision could include temporary Metal buffers retained across requests.
+Editable graphs now use `tensor-graph-v6` for the new placement search,
+admission and timing screen. Recalibrate older editable plans including
+host-only graphs. Plans for composed Core AI functions change if their
+candidate lists change. Weight and program files are unchanged.
 
 Dynamic scheduling can now keep a compatible placement from the preceding
 completed request across shape classes. Existing measurements stay valid.

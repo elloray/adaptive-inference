@@ -182,6 +182,7 @@ and timings can be sensitive.
 | --- | --- | --- |
 | `.aimodel` file or directory | Exposed function descriptions and compatible NDArrays | System default, or an explicit `preference` |
 | Directory with `adaptive-graph.json` | Named reference, equivalent stateless implementations, per-asset fingerprints | The manifest's reference |
+| Directory with [`adaptive-tensors.json`](EDITABLE.md) | Inline Float32 weights and named operations | Host, or a pinned graph route |
 | Directory with `echo-model.json` | Verified ASR export, tokenizer, embedding scales, audio encoder and mutable decoder | System encoder, neural-engine decoder preference on hosts exposing one, greedy prefill |
 | Directory with `config.json` | Supported Qwen2 dense causal architecture, tokenizer and Safetensors file or shard index | Accelerate projections and paged CPU KV |
 
@@ -235,6 +236,10 @@ of shared inputs. Writable state and cycles are excluded.
 For at most 16 declared parts the search admits up to 256 states, four
 subgraphs of two to eight calls and 16 derived placements. The planner
 tries uniform and mixed preferences alongside the original function.
+When four or more calls exceed the enumeration budget, the search also
+considers connected interior groups even when their calls are interleaved
+with another branch. It prefers groups crossing fewer distinct named
+values. Only full request timings can establish whether a split helps.
 The ordinary device candidates remain available without this declaration.
 An invalid composition declaration fails import.
 
@@ -322,6 +327,45 @@ with an output comparator such as `try $0.tensor.relativeError(to: $1.tensor) < 
 then pass the plan to `Adaptive.load`. The [rewrite tests](../Tests/AdaptiveInferenceTests/RewriteTests.swift)
 exercise these calls and an independent FP64 attention reference. Short
 test windows check APIs only. Use full calibration windows for ranking.
+
+Specify an explicit `output:` to import unordered steps. The importer validates
+all declarations, prunes dead branches and orders independent operations
+deterministically. Omitting `output:` preserves the supplied execution order
+and returns the last step. For a file-based example see [Editable models](EDITABLE.md).
+
+`Dataflow.ordered(_:outputs:)` requires an explicit dependency between
+successive uses of the same state. The ordered initializer can express a
+known serial order. `analyze(specializations:)` propagates dimensions from
+inputs and opaque results. Supply concrete dimensions for those dynamic
+ports. Optional intermediate shapes are additional constraints. Its
+per-step logical live bytes include the output before releasing inputs.
+Dense MAC counts describe projections and attention. Opaque work is unknown.
+
+`placements(on:limit:shapes:)` takes an ordered backend menu per value.
+It co-locates state and nontransferable storage before exploring choices.
+Small products are exhaustive. Larger products explore uniform preferences
+and neighborhoods in the dependency graph under a hard candidate limit.
+No preference creates an implementation that the caller did not offer.
+
+`rank(_:costs:goal:uses:resident:shapes:available:transfer:)` consumes
+one serial stage cost per implementation for this request class. A
+directional transfer callback sees the cut, the two backends and the
+source tensor size. Return nil for an unsupported direction. Include
+conversion and synchronization once. Transfer staging is sequential.
+Budget retained copies in stage scratch. The result reports execution,
+transfer, amortized load, peak live plus simultaneous scratch, and logical
+boundary bytes. Missing comparable energy explicitly selects performance
+for the whole ranking. This is a screen, never a calibration record.
+
+During unmetered enrollment, after both numerical gates, the tensor importer
+can narrow more than four mixed projection placements. It alternates three
+host and three MPS runs on a development example. Each MPS operation already
+includes conversion and completion. The four lowest sums of stage medians
+and any alternative overlapping their observed ranges enter full timing.
+Expression reuse, missing observations or a power meter disable this screen.
+Uniform routes, fused and layout variants, and Core AI regions are retained.
+Deferred routes have no timing for that class. Only measured whole requests
+can enter the automatic scheduler. Ordinary inference performs no profiling.
 
 The planner identifies adjacent, unique projections sharing a source.
 Shared expressions take priority over packing duplicate weights.

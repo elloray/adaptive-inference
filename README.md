@@ -34,6 +34,7 @@ The next ordinary request still uses the original objective.
 | Stateless `.aimodel` | `call(FunctionInput)` | Function and shape, optional discovery of equivalent chains, Core AI preferences |
 | Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
 | Recurrent programs | `SequenceWorkload`, `SequenceSession` | Choose by shape and step count, pin native state, explicit tensor links or recomputation for the session |
+| [Editable tensor directory](docs/EDITABLE.md) | `call(FunctionInput)` | Small, unordered Float32 graphs with CPU and MPS placement search |
 | Editable `TensorGraph` | `Engine.run(Matrix)` | CPU operations, MPS projections, verified Core AI regions and whole functions |
 | Dense Qwen2 package | `generate(Prompt)` | Full recomputation, paged CPU, fused projections, MPS and supplied static programs |
 | Supported quantized Qwen3-ASR export | `transcribe(Waveform)` | Accelerate features, encoder preference, prefill strategy, pinned stateful decoder |
@@ -46,6 +47,10 @@ and branched graphs from named interfaces, then tests device preferences.
 It cannot recover private operators from an opaque compiled program. A new
 weights-only architecture needs an importer. A Core AI device preference can
 allow fallback. A decision receipt describes the requested placement.
+
+For a worked model and a request, see [the editable model example](docs/EDITABLE.md).
+The [Apple research notes](docs/APPLE-RESEARCH.zh.md) explain the design tradeoffs
+and separate ideas for future work from measured results.
 
 If you use the earlier Python package, see [the migration guide](docs/MIGRATION.md)
 for CLI changes, state ownership, existing asset reuse and plan compatibility.
