@@ -76,6 +76,74 @@ private func part(_ name: String, _ inputs: [String], _ outputs: [String], state
     }
 }
 
+@Test func placeInterleavedBranchesByTheirActualDependencies() throws {
+    let order = ["fork", "a", "b", "c", "d", "join"]
+    let model = Composition(version: 1, entry: "whole", parts: order)
+    let devices: Set<Preference> = [.system, .cpu, .gpu]
+    for crossed in [false, true] {
+        let parts = [
+            part("whole", ["x"], ["result"]),
+            part("fork", ["x"], ["left", "right"]),
+            part("a", ["x", "left"], ["p"]),
+            part("b", ["x", "right"], ["q"]),
+            part("c", [crossed ? "q" : "p"], ["r"]),
+            part("d", [crossed ? "p" : "q"], ["s"]),
+            part("join", ["r", "s"], ["result"]),
+        ]
+        let chains = try ProgramTopology.discover(model, in: parts)
+        #expect(chains == [order])
+        let routes = try ProgramTopology.placements(chains, on: devices, entries: parts)
+        let ids = Set(routes.map(\.id))
+        #expect(routes.count == 16 && ids.count == routes.count)
+        #expect(routes.allSatisfy { $0.stages.map(\.name) == order })
+        #expect(try ProgramTopology.placements(chains, on: devices, entries: parts.reversed()) == routes)
+        #expect(ids.contains("chain-1/cpu/cpu/cpu/cpu/cpu/cpu"))
+        #expect(ids.contains("chain-1/gpu/gpu/gpu/gpu/gpu/gpu"))
+        #expect(ids.contains("chain-1/cpu/cpu/cpu/gpu/gpu/gpu"))
+        // The schedule is identical but a's consumer changed from c to d.
+        #expect(ids.contains("chain-1/cpu/gpu/cpu/gpu/cpu/cpu") == !crossed)
+        #expect(ids.contains("chain-1/cpu/gpu/cpu/cpu/gpu/cpu") == crossed)
+        // Sharing x does not make a and b a connected island.
+        #expect(!ids.contains("chain-1/cpu/gpu/gpu/cpu/cpu/cpu"))
+    }
+}
+
+@Test func budgetIslandsAcrossAlternateJoinsAndCountSharedValuesOnce() throws {
+    let joins = (1...4).map { part("join\($0)", ["r", "s"], ["result"]) }
+    let parts = [
+        part("fork", ["x"], ["left", "right"]),
+        part("a", ["left"], ["p"]),
+        part("b", ["right"], ["q"]),
+        part("c", ["p", "left"], ["r"]),
+        part("d", ["q"], ["s"]),
+    ] + joins
+    let chains = try ProgramTopology.discover(
+        .init(version: 1, entry: "whole", parts: parts.map(\.name)),
+        in: parts + [part("whole", ["x"], ["result"])])
+    let units: Set<Preference> = [.system, .cpu, .gpu, .ane]
+    let routes = try ProgramTopology.placements(chains, on: units, entries: parts)
+    let ids = Set(routes.map(\.id))
+    #expect(chains.count == 4 && routes.count == 16 && ids.count == 16)
+    for i in 1...4 {
+        for unit in ["cpu", "gpu", "ane"] {
+            #expect(ids.contains("chain-\(i)/" + Array(repeating: unit, count: 6).joined(separator: "/")))
+        }
+        // One mixed slot per path. {a,c} and {b,d} each cross two values
+        // even though both a and c read left. Stage order breaks the tie.
+        #expect(ids.contains("chain-\(i)/cpu/gpu/cpu/gpu/cpu/cpu"))
+    }
+}
+
+@Test func preserveExhaustiveCombinationsAndSingleDevicePlans() throws {
+    let parts = (0..<4).map { part("p\($0)", ["x\($0)"], ["x\($0 + 1)"]) }
+    let chains = [parts.map(\.name)]
+    let choices: [Set<Preference>] = [[.cpu, .gpu], [.system, .ane], [.system]]
+    for devices in choices {
+        let original = try ProgramTopology.placements(chains, on: devices)
+        #expect(try ProgramTopology.placements(chains, on: devices, entries: parts) == original)
+    }
+}
+
 @Test func embeddedGraphSamplesMatchTheirOwnContainerOnly() throws {
     let base = try folder()
     defer { try? FileManager.default.removeItem(at: base) }

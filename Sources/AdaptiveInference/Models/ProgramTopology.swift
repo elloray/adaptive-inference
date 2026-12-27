@@ -4,6 +4,9 @@ import Foundation
 /// A model author opts into composition by defining a shared tensor namespace
 /// for certain pure functions. The asset supplies no schedule or device names.
 struct ProgramTopology: Sendable {
+    private static let maxStages = 8
+    private static let maxChains = 4
+
     struct Declaration: Decodable {
         let version: Int
         let entry: String
@@ -33,7 +36,7 @@ struct ProgramTopology: Sendable {
             try require(source.utf8.count <= 16_384, "oversized composition")
             let declaration = try JSONDecoder().decode(Declaration.self, from: Data(source.utf8))
             let chains = try Self.discover(declaration, in: asset.summary.entries)
-            extra = try Self.placements(chains, on: hardware.preferences)
+            extra = try Self.placements(chains, on: hardware.preferences, entries: asset.summary.entries)
             entry = declaration.entry
         } else {
             extra = []
@@ -76,11 +79,11 @@ struct ProgramTopology: Sendable {
         var pending: [Search] = [(outputs, roots, [])]
         var cursor = 0
         var solutions = [[String]]()
-        while cursor < pending.count && solutions.count < 4 {
+        while cursor < pending.count && solutions.count < maxChains {
             let item = pending[cursor]
             cursor += 1
             if let port = item.needs.subtracting(item.assigned).min() {
-                guard item.selected.count < 8 else { continue }
+                guard item.selected.count < maxStages else { continue }
                 for node in nodes where node.outputs.contains(port) {
                     if pending.count >= 256 { break }
                     guard item.assigned.isDisjoint(with: node.outputs) else { continue }
@@ -133,13 +136,87 @@ struct ProgramTopology: Sendable {
         return retained
     }
 
-    static func placements(_ chains: [[String]], on preferences: Set<Preference>) throws -> [Route] {
+    /// Two branches may interleave in the execution order. Grow islands along
+    /// producer/reader edges only, ignoring shared external inputs.
+    private static func islands(in steps: [ProgramSummary.Entry]) -> [[Int]] {
+        var writer = [String: Int]()
+        var readersAndWriter = [String: Set<Int>]()
+        var neighbors = Array(repeating: Set<Int>(), count: steps.count)
+        for (i, step) in steps.enumerated() {
+            for input in step.inputs {
+                guard let source = writer[input] else { continue }
+                neighbors[source].insert(i)
+                neighbors[i].insert(source)
+                readersAndWriter[input, default: [source]].insert(i)
+            }
+            for output in step.outputs { writer[output] = i }
+        }
+
+        // Keep both ends outside the island. At eight calls there are at
+        // most 63 nonempty subsets, disjoint from the single-cut proposals.
+        let middle = 1..<(steps.count - 1)
+        var regions = middle.map { Set([$0]) }
+        var seen = Set(regions)
+        var cursor = 0
+        while cursor < regions.count {
+            let region = regions[cursor]
+            cursor += 1
+            for member in region {
+                for next in neighbors[member] where middle.contains(next) && !region.contains(next) {
+                    let expanded = region.union([next])
+                    if seen.insert(expanded).inserted { regions.append(expanded) }
+                }
+            }
+        }
+
+        // Count each boundary value once even when several stages read it.
+        // This is a search heuristic. Only calibration can rank actual costs.
+        let scored = regions.map { region in
+            let crossings = readersAndWriter.values.count {
+                !region.isDisjoint(with: $0) && !$0.isSubset(of: region)
+            }
+            let imbalance = abs(steps.count - 2 * region.count)
+            return (indices: region.sorted(), crossings: crossings, imbalance: imbalance)
+        }
+        return scored.sorted {
+            if $0.crossings != $1.crossings { return $0.crossings < $1.crossings }
+            if $0.imbalance != $1.imbalance { return $0.imbalance < $1.imbalance }
+            return $0.indices.lexicographicallyPrecedes($1.indices)
+        }.map { $0.indices }
+    }
+
+    static func placements(
+        _ chains: [[String]], on preferences: Set<Preference>, entries: [ProgramSummary.Entry] = []
+    ) throws -> [Route] {
         let units = Preference.allCases.filter { $0 != .system && preferences.contains($0) }
         guard !units.isEmpty, !chains.isEmpty else { return [] }
+        try require(chains.count <= maxChains, "too many composition chains")
+        let limit = 16 / chains.count
         var result = [Route]()
         for (index, chain) in chains.enumerated() {
             let menus = Array(repeating: units, count: chain.count)
-            for path in try GraphFamily.placements(menus, limit: 16 / chains.count) {
+            var paths = try GraphFamily.placements(menus, limit: limit)
+            if !entries.isEmpty, (4...maxStages).contains(chain.count),
+                units.count < limit, try product(menus.map(\.count)) > limit
+            {
+                let steps = chain.compactMap { name in entries.first { $0.name == name } }
+                try require(steps.count == chain.count, "missing composition entry")
+                // Preserve uniform preferences and split the remaining budget
+                // between central cuts and connected islands.
+                let keep = (limit + units.count) / 2
+                var proposals = Array(paths.prefix(keep))
+                search: for island in islands(in: steps) {
+                    for outside in units {
+                        for inside in units where inside != outside {
+                            proposals.append(chain.indices.map { island.contains($0) ? inside : outside })
+                            if proposals.count == limit { break search }
+                        }
+                    }
+                }
+                proposals += paths.dropFirst(keep).prefix(limit - proposals.count)
+                paths = proposals
+            }
+            for path in paths {
                 let id = "chain-\(index + 1)/" + path.map(\.rawValue).joined(separator: "/")
                 let stages = zip(chain, path).map { Route.Stage($0, on: .coreAI($1)) }
                 result.append(Route(id, stages: stages))
