@@ -357,11 +357,33 @@ transfer, amortized load, peak live plus simultaneous scratch, and logical
 boundary bytes. Missing comparable energy explicitly selects performance
 for the whole ranking. This is a screen, never a calibration record.
 
+The returned `wholeIndex` identifies the lowest-cost feasible intact
+placement in the supplied array. A host input binding still incurs its
+transfer cost, but only compute nodes determine `isSplit`. Without an
+intact comparator the corresponding index and comparisons are nil.
+For each candidate, `comparison.improvement` is the net fractional saving.
+A tie covers transfer but supplies no incentive to split.
+
+For a latency objective, `transferBudgetMS` is the **total** time available
+for transfers after subtracting the candidate's execution and amortized
+load from the intact time. A negative budget loses even with free transfers.
+The energy budget follows the same rule in mJ. For EDP the time limit is
+the intact EDP divided by candidate mJ, minus candidate non-transfer time.
+The energy limit holds candidate latency fixed instead. These limits
+describe separate changes, so do not simultaneously spend both budgets.
+A missing component makes the corresponding energy total unknown.
+A stage that already measures packing and completion must declare zero
+additional charge for those operations.
+
 During unmetered enrollment, after both numerical gates, the tensor importer
 can narrow more than four mixed projection placements. It alternates three
 host and three MPS runs on a development example. Each MPS operation already
-includes conversion and completion. The four lowest sums of stage medians
-and any alternative overlapping their observed ranges enter full timing.
+includes conversion and completion. The screen always keeps the cheapest
+mixed estimate as a control. Other splits can be deferred if their estimated
+cost exceeds the best intact placement and the observed ranges of the
+differing operations are disjoint. Of the remaining splits, the four lowest
+sums of stage medians and alternatives overlapping those ranges enter full
+timing. Both original controls stay outside the split budget.
 Expression reuse, missing observations or a power meter disable this screen.
 Uniform routes, fused and layout variants, and Core AI regions are retained.
 Deferred routes have no timing for that class. Only measured whole requests
@@ -463,6 +485,52 @@ The calibration input is a JSON array with one object per request class. Each ob
 For energy, supply a live, trusted, timestamped log with `--power-file`. The CLI ignores earlier records, checks ordering and coverage, trims the first 300 and last 100 ms of each window and requires at least ten samples. The included experiment uses `macmon pipe -i 100` under an exclusive host lock. No meter is started by the library. Apps can supply a `Calibrator.Meter` instead. The framework times complete cycles in rotated order, with at least 12 warmups, 450 ms of warming and 2 s per timed window by default. Faster implementations can repeat more full cycles. Power is averaged per window, then multiplied by that window's mean ms. Scores use medians of matched rounds. When the measured reference is feasible, compare each candidate with that reference before minimizing cost. A replacement needs a cost median at least 3% lower (strictly below 97% of the reference), a majority of paired wins and a median paired reduction above both 3% and the median absolute deviation of the reductions. A noisy lowest median cannot hide a consistent alternative. If none pass, retain the reference.
 
 Calibration requires exact speech and generation token sequences. Native speech enrollment also compares the valid encoder embedding vectors with the reference at relative L2 below 0.005. Agreement on a few examples cannot certify a route for every utterance. Use a representative development set and keep an independent evaluation set. Graphs require matching keys, shapes, types and finite values, exact integers and relative L2 below 0.005 on floating outputs. Numerical mismatches are attached to a request class. Initialization and execution failures can exclude a whole route. A class with no measurements cannot inherit another class's result. The public calibration API runs trusted candidates in-process. Use the isolated qualification tools before registering experimental assets that could terminate the host.
+
+### When to split a graph
+
+The editable tensor importer, the Core AI importer and graph families
+provide a `Workload.graphExecutions` table. There is no model-name, route-ID
+or sequence-length heuristic. A custom workload opts in with an entry for
+each registered route and a `.whole` baseline. An empty table preserves
+the general workflow scheduler. Pass the same table to `Scheduler` if
+constructing the scheduler directly. No new fields are required in plan files.
+
+| Execution | Meaning | Admission to automatic selection |
+| --- | --- | --- |
+| `.whole` | One complete function or a visible graph on one compute backend | Use the reference unless a measured alternative passes the ordinary paired comparison. |
+| `.staged` | Separate function calls sharing one preference | Beat the feasible reference, the preferred intact route and the cheapest measured intact route. |
+| `.mixed` | Compute stages with different backend preferences | Meet the same requirements and beat both the preferred staged path and the cheapest measured single-preference alternative, if available. |
+
+Use the same shape, ordered input sequence and round for each comparison.
+Partitioning requires a win in the effective objective itself under the
+3% and variability rules above. For example, with hypothetical stable
+latencies of 10 ms for the baseline, 8 ms for another intact function and
+7.95 ms for a split, the 8 ms intact function wins. No latency or energy
+result is inferred for an unmeasured class. A timed graph alternative with
+incomplete energy coverage causes the entire comparison to use latency.
+The system may execute a Core AI preference on different hardware internally.
+
+Only complete request timings enter this decision, including input binding,
+synchronization and returning the output. Do not charge estimated transfers
+again. If load costs were supplied, a nonresident route also pays amortized
+setup. The generic scheduler assumes one use unless given an estimate.
+Already loaded models pay no further setup. A changed feasible set or cold
+load triggers a fresh comparison. A rejected admission does not advance
+feedback history. If all intact choices are unavailable, measured partitions
+remain eligible without an inferred advantage over a missing control.
+
+`receipt.decision.graph` is optional. Its `whole` field identifies the
+lowest matched intact cost before the stability check. The `staged` and
+`mixed` comparisons report the lowest-cost passing contender of each kind
+or the lowest-cost rejected one. A rejected comparison names the first
+control that blocked it. A missing comparison means there was
+no corresponding contender or reference. `referenceCost` and `candidateCost`
+use the effective goal's units. `medianSaving` and `medianAbsoluteDeviation`
+are fractions. `accepted` covers every required comparison. A dynamic
+decision can retain another qualified placement or start a trial. Read
+`decision.route` and `graph.selected` for the actual selection. Screened
+partitions cannot return through retention, trial or rollback. An explicit
+fixed route bypasses comparison and still goes through admission.
 
 ### When a power sample spans many requests
 

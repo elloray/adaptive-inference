@@ -48,6 +48,12 @@ It cannot recover private operators from an opaque compiled program. A new
 weights-only architecture needs an importer. A Core AI device preference can
 allow fallback. A decision receipt describes the requested placement.
 
+For graph workloads, Adaptive compares a split with the lowest-cost feasible
+intact graph as well as the reference. A mixed placement must also beat
+a qualified pipeline that uses one preference. See [the comparison in the
+decision receipt](docs/API.md#when-to-split-a-graph) for matched savings,
+noise and the reason a boundary was accepted or rejected.
+
 For a worked model and a request, see [the editable model example](docs/EDITABLE.md).
 The [Apple research notes](docs/APPLE-RESEARCH.zh.md) explain the design tradeoffs
 and separate ideas for future work from measured results.
