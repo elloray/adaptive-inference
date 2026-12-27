@@ -169,17 +169,7 @@ public struct Dataflow: Sendable {
     /// Estimate peak live tensor size. Weights, framework workspaces and driver
     /// allocations must be budgeted separately. Aliasing is never assumed.
     public func peakBytes(specializations: [String: [Int]] = [:]) throws -> Int {
-        var largest = 0, live = 0
-        var releases = [Int: Int]()
-        for (index, node) in nodes.enumerated() {
-            let bytes = try shapes[node.name]!.bytes(at: specializations[node.name])
-            try require(bytes <= Int.max - live, "live size overflow")
-            live += bytes
-            largest = max(largest, live)
-            releases[lastUse[node.name]!, default: 0] += bytes
-            live -= releases[index, default: 0]
-        }
-        return largest
+        try analyze(specializations: specializations).peakBytes
     }
 }
 
@@ -208,6 +198,10 @@ public struct RouteEstimate: Sendable {
     public let mj: Double?
     public let peakBytes: Int
     public let cuts: [Dataflow.Cut]
+    public let executionMS, transferMS, amortizedLoadMS: Double
+    /// Sum over distinct producer/consumer pairs crossing a backend boundary.
+    /// This describes the graph, not physical traffic on unified memory.
+    public let boundaryBytes: Int
 
     /// Candidate screen for serial stages. Every boundary includes actual
     /// conversion and synchronization costs. Only whole-request measurements
@@ -217,33 +211,63 @@ public struct RouteEstimate: Sendable {
         shapes: [String: [Int]] = [:],
         transfer: (Dataflow.Cut) throws -> (ms: Double, mj: Double?, bytes: Int)
     ) throws {
+        let analysis = try graph.analyze(specializations: shapes)
+        try self.init(
+            graph: graph, analysis: analysis, stages: stages, uses: uses,
+            resident: resident, transfer: transfer)
+    }
+
+    init(
+        graph: Dataflow, analysis: Dataflow.Analysis, stages: [String: Stage],
+        uses: Int, resident: Set<String>,
+        transfer: (Dataflow.Cut) throws -> (ms: Double, mj: Double?, bytes: Int)
+    ) throws {
         try require(uses > 0, "missing expected use count")
-        cuts = try graph.cuts(for: stages.mapValues(\.device))
-        var total = 0.0, energy: Double? = 0, extra = 0
-        func charge(_ time: Double, _ joules: Double?, _ bytes: Int) throws {
+        let cuts = try graph.cuts(for: stages.mapValues(\.device))
+        let incoming = Dictionary(grouping: cuts, by: \.destination)
+        var execution = 0.0, overhead = 0.0, setup = 0.0, energy: Double? = 0
+        var boundary = 0, peak = 0
+        func charge(_ time: Double, _ mj: Double?, _ bytes: Int) throws {
             try require(time >= 0 && time.isFinite && bytes >= 0, "invalid stage measurement")
-            total += time
-            if let joules, joules.isFinite, joules >= 0 {
-                energy = energy.map { $0 + joules }
+            if let mj, mj.isFinite, mj >= 0 {
+                energy = energy.map { $0 + mj }
             } else {
                 energy = nil
             }
-            extra = max(extra, bytes)
         }
-        for node in graph.nodes {
+        for (i, node) in graph.nodes.enumerated() {
             let stage = stages[node.name]!
             try charge(stage.ms, stage.mj, stage.scratch)
-            if !resident.contains(node.name) && stage.loadMS != 0 {
-                try charge(stage.loadMS / Double(uses), stage.loadMJ.map { $0 / Double(uses) }, 0)
+            execution += stage.ms
+            if !resident.contains(node.name) && (stage.loadMS != 0 || (stage.loadMJ ?? 0) != 0) {
+                let time = stage.loadMS / Double(uses)
+                try charge(time, stage.loadMJ.map { $0 / Double(uses) }, 0)
+                setup += time
             }
+            // Serial staging buffers are released before the next transfer
+            // and before execution. Retained copies belong in stage.scratch.
+            var extra = stage.scratch
+            for cut in incoming[node.name] ?? [] {
+                let size = analysis.bytes[cut.source]!
+                try require(size <= Int.max - boundary, "boundary size overflow")
+                boundary += size
+                let move = try transfer(cut)
+                try charge(move.ms, move.mj, move.bytes)
+                overhead += move.ms
+                extra = max(extra, move.bytes)
+            }
+            let live = analysis.liveBytes[i]
+            try require(extra <= Int.max - live, "working set overflow")
+            peak = max(peak, live + extra)
         }
-        for cut in cuts {
-            let move = try transfer(cut)
-            try charge(move.ms, move.mj, move.bytes)
-        }
-        let live = try graph.peakBytes(specializations: shapes)
-        try require(extra <= Int.max - live && total.isFinite && energy?.isFinite != false, "cost overflow")
-        peakBytes = live + extra
+        let total = execution + overhead + setup
+        try require(total.isFinite && energy?.isFinite != false, "cost overflow")
+        self.cuts = cuts
+        boundaryBytes = boundary
+        peakBytes = peak
+        executionMS = execution
+        transferMS = overhead
+        amortizedLoadMS = setup
         ms = total
         mj = energy
     }
