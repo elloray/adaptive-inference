@@ -72,6 +72,9 @@ public struct FamilyWorkload: Workload {
     public var baseline: String { family.baseline }
     public let resident: Set<String>
     public var availableRoutes: Set<String> { resident }
+    public var graphExecutions: [String: GraphExecution] {
+        GraphExecution.functions(identity.routes)
+    }
     public let failures: [String: String]
     public let loading: [String: [ProgramLoading]]
 

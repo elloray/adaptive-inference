@@ -5,7 +5,7 @@ import Foundation
 public struct Scheduler: Sendable {
     private static let regressionFactor = 1.12
 
-    private struct Key: Hashable, Sendable {
+    fileprivate struct Key: Hashable, Sendable {
         let request: RequestClass
         let goal: Goal
     }
@@ -20,7 +20,7 @@ public struct Scheduler: Sendable {
 
         init(_ rows: [RequestMeasurement]) {
             self.rows = rows
-            setup = rows.contains { $0.loadMS > 0 }
+            setup = rows.contains { $0.loadMS > 0 || ($0.loadMJ ?? 0) != 0 }
             var warm = [Goal: Series]()
             for goal in Goal.allCases {
                 warm[goal] = Series(rows[0].route, rows: rows, goal: goal, resident: true, uses: 1)
@@ -39,7 +39,7 @@ public struct Scheduler: Sendable {
         }
     }
 
-    private struct History: Sendable {
+    fileprivate struct History: Equatable, Sendable {
         var route: String
         // Latency observations must never be compared with joules or EDP,
         // even for the same requested goal and unchanged route.
@@ -57,7 +57,7 @@ public struct Scheduler: Sendable {
             !previous.contains(candidate) || dwell >= 6
         }
 
-        struct Trial: Sendable {
+        struct Trial: Equatable, Sendable {
             let from: String
             let observed: Double
         }
@@ -69,6 +69,8 @@ public struct Scheduler: Sendable {
     private var measurements: [RequestClass: [String: Candidate]] = [:]
     private var blocked = Set<String>()
     private var history: [Key: History] = [:]
+    private let graphExecutions: [String: GraphExecution]
+    private var warmScreens = [Key: GraphScreen]()
     private let fallbackReason: String
 
     // The identity of a placement includes the logical stage and requested
@@ -126,10 +128,16 @@ public struct Scheduler: Sendable {
 
     public init(
         identity: PlanIdentity, baseline: String, calibration: Calibration? = nil,
-        adaptive: Bool = true, fallbackReason: String = "no matching calibration"
+        adaptive: Bool = true, fallbackReason: String = "no matching calibration",
+        graphExecutions: [String: GraphExecution] = [:]
     ) throws {
         try identity.validate()
         try require(identity.routes.contains { $0.id == baseline }, "unknown baseline")
+        try require(
+            graphExecutions.isEmpty || (graphExecutions[baseline] == .whole
+                && Set(graphExecutions.keys) == Set(identity.routes.map(\.id))),
+            "a graph needs one execution type per route and an intact reference")
+        self.graphExecutions = graphExecutions
         self.identity = identity
         self.baseline = baseline
         self.adaptive = adaptive
@@ -149,11 +157,40 @@ public struct Scheduler: Sendable {
 
     public mutating func exclude(_ route: String) { blocked.insert(route) }
 
+    // Engine admission may suspend. A declined placement must not enter
+    // feedback history or count as a switch. Never replace observations
+    // received from another request while an admission was outstanding.
+    struct Proposal: Sendable {
+        let decision: Decision
+        fileprivate let key: Key
+        fileprivate let prior, update: History?
+    }
+
+    mutating func accept(_ proposal: Proposal) -> Bool {
+        guard !blocked.contains(proposal.decision.route) else { return false }
+        if let update = proposal.update, history[proposal.key] == proposal.prior {
+            history[proposal.key] = update
+        }
+        return true
+    }
+
     public mutating func choose(
         _ request: RequestClass, goal: Goal,
         resources: Resources = .current(), resident: Set<String> = [],
         allowed: Set<String>? = nil, expectedUses: Int = 1
     ) throws -> Decision {
+        let proposal = try propose(
+            request, goal: goal, resources: resources, resident: resident, allowed: allowed,
+            expectedUses: expectedUses)
+        guard accept(proposal) else { throw AdaptiveError("route no longer available") }
+        return proposal.decision
+    }
+
+    mutating func propose(
+        _ request: RequestClass, goal: Goal,
+        resources: Resources = .current(), resident: Set<String> = [],
+        allowed: Set<String>? = nil, expectedUses: Int = 1
+    ) throws -> Proposal {
         try require(expectedUses > 0, "invalid reuse estimate")
         let hw = identity.hardware
         let key = Key(request: request, goal: goal)
@@ -170,12 +207,13 @@ public struct Scheduler: Sendable {
                 throw AdaptiveError("no safe fallback")
             }
             // Unseen shapes may be unbounded. Only retain feedback for known classes.
-            if measurements[request] != nil { history[key] = History(route: baseline, objective: nil) }
+            let update = measurements[request] == nil ? nil : History(route: baseline, objective: nil)
             let reason = powerChanged ? "power conditions changed" : fallbackReason
-            return Decision(
+            let decision = Decision(
                 route: baseline, requested: goal, objective: .performance, calibrated: false,
                 reason: goal == .performance ? reason : "power uncalibrated, reference only. " + reason,
                 switched: prior.map { $0.route != baseline } ?? false, estimatedMS: nil, estimatedMJ: nil)
+            return Proposal(decision: decision, key: key, prior: prior, update: update)
         }
 
         func scores(_ objective: Goal) -> [Series] {
@@ -187,18 +225,35 @@ public struct Scheduler: Sendable {
         var objective = goal
         var options = scores(goal)
         if goal != .performance {
+            // An unmetered intact graph must not leave only a slower
+            // reference and a partition in the energy comparison.
             // A reading for only one of several qualified routes cannot
             // establish an energy winner. Compare against the reference
             // whenever it is available. Never fill gaps with estimated W.
             let missingReference = !options.contains { $0.name == baseline }
                 && feasible.contains { $0.id == baseline }
-            if missingReference || options.count < 2 {
+            if !graphExecutions.isEmpty || missingReference || options.count < 2 {
                 let timed = scores(.performance)
                 if missingReference || timed.count > options.count {
                     objective = .performance
                     options = timed
                 }
             }
+        }
+        var screen: GraphScreen?
+        if !graphExecutions.isEmpty, !options.isEmpty {
+            let warm = !options.contains { groups[$0.name]?.setup == true && !resident.contains($0.name) }
+            let screenKey = Key(request: request, goal: objective)
+            if warm, let saved = warmScreens[screenKey], saved.names.elementsEqual(options.lazy.map(\.name)) {
+                screen = saved
+            } else {
+                screen = GraphScreen(options: options, executions: graphExecutions, baseline: baseline)
+                if warm { warmScreens[screenKey] = screen }
+            }
+            // Apply this before placement reuse, online trials and rollback.
+            // None may silently reinstate a screened partition.
+            guard let screen else { throw AdaptiveError("no qualified graph placement fits") }
+            options.removeAll { screen.excluded.contains($0.name) }
         }
         let old = prior?.objective == objective ? prior : nil
         guard let best = options.min(by: { $0.score < $1.score }) else {
@@ -208,9 +263,18 @@ public struct Scheduler: Sendable {
         var reason = "minimum matched request cost"
         var trial: History.Trial?
         var rolledBack = false
+        var endTrial = false
         // A low median may be explained by one lucky round. Screen *each*
         // contender against the paired reference before deciding to stay put.
-        if let base = options.first(where: { $0.name == baseline }) {
+        if let screen {
+            guard let preferred = options.first(where: { $0.name == screen.preferred }) else {
+                throw AdaptiveError("inconsistent graph placement")
+            }
+            pick = preferred
+            if pick.name == baseline {
+                reason = best.name == baseline ? "baseline leads" : "retained baseline within noise margin"
+            }
+        } else if let base = options.first(where: { $0.name == baseline }) {
             pick = base
             reason = best.name == base.name ? "baseline leads" : "retained baseline within noise margin"
             for candidate in options where candidate.score < pick.score {
@@ -224,6 +288,17 @@ public struct Scheduler: Sendable {
                 case .both:
                     reason = "lower latency and energy in every matched round"
                 }
+            }
+        }
+        if let screen, let execution = graphExecutions[pick.name] {
+            switch execution {
+            case .whole where !screen.excluded.isEmpty:
+                reason = "intact graph retained after paired partition comparison"
+            case .staged where screen.staged?.accepted == true:
+                reason = "same-preference stages beat the intact graph"
+            case .mixed where screen.mixed?.accepted == true:
+                reason = "mixed placement beat the single-preference alternatives"
+            default: break
             }
         }
         var retainedPlacement = false
@@ -245,14 +320,17 @@ public struct Scheduler: Sendable {
             if let trial = old.trial,
                 old.missing >= 3 || (recent.count == 3 && median(recent) >= trial.observed * 0.97)
             {
+                endTrial = true
                 if let original = options.first(where: { $0.name == trial.from }) {
                     pick = original
+                    rolledBack = true
+                    reason =
+                        old.missing >= 3
+                        ? "trial feedback unavailable, returned to qualified route"
+                        : "trial failed to improve observed cost, rolled back"
+                } else {
+                    reason = "trial ended, former route no longer eligible"
                 }
-                rolledBack = true
-                reason =
-                    old.missing >= 3
-                    ? "trial feedback unavailable, returned to qualified route"
-                    : "trial failed to improve observed cost, rolled back"
             } else if old.trial != nil && recent.count < 3 {
                 pick = active
                 reason = "measuring trial route"
@@ -271,22 +349,28 @@ public struct Scheduler: Sendable {
         }
 
         let switched = prior.map { $0.route != pick.name } ?? false
+        var update: History?
         if old == nil || switched {
             var next = History(route: pick.name, objective: objective)
             next.trial = trial
             if let old, trial != nil || rolledBack {
                 next.previous = old.previous.union([old.route]).subtracting([pick.name])
             }
-            history[key] = next
-        } else if let old, old.trial != nil, rolledBack || old.recent.count == 3 {
-            history[key]?.trial = nil
-            history[key]?.missing = 0
+            update = next
+        } else if var next = old, next.trial != nil, endTrial || next.recent.count == 3 {
+            next.trial = nil
+            next.missing = 0
+            update = next
         }
-        return Decision(
+        var decision = Decision(
             route: pick.name, requested: goal, objective: objective,
             calibrated: goal == objective,
             reason: (goal == objective ? "" : "power uncalibrated, latency fallback. ") + reason,
             switched: switched, estimatedMS: pick.ms, estimatedMJ: goal == objective ? pick.mj : nil)
+        if let screen, let execution = graphExecutions[pick.name] {
+            decision.graph = screen.receipt(for: execution)
+        }
+        return Proposal(decision: decision, key: key, prior: prior, update: update)
     }
 
     private func previousUsable(_ old: History, active: Series, best: Series) -> Bool {

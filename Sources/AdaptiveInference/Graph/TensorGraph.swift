@@ -84,6 +84,14 @@ public struct TensorGraph: Workload {
     public let baseline = "host"
     public let resident: Set<String>
     public let graph: Dataflow
+    public var graphExecutions: [String: GraphExecution] {
+        // The first stage describes the input binding. It is not a CPU
+        // operation. Packing and returning results are part of the timings.
+        Dictionary(uniqueKeysWithValues: identity.routes.map { route in
+            let devices = Set(route.stages.dropFirst().map(\.backend))
+            return (route.id, devices.count > 1 ? GraphExecution.mixed : .whole)
+        })
+    }
     private let steps: [Step]
     private let width: Int
     private let weights: [String: Matrix]
@@ -359,8 +367,9 @@ public struct TensorGraph: Workload {
             try Task.checkCancellation()
             return candidates
         }
+        let controls = identity.routes.filter { $0.id == baseline || $0.id == "mps" }
         let selected = try Self.shortlist(
-            graph, routes: routes, samples: samples, shape: request.shape, budget: budget)
+            graph, routes: routes, controls: controls, samples: samples, shape: request.shape, budget: budget)
         return candidates.subtracting(partial).union(selected)
     }
 

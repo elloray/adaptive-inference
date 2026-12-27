@@ -7,6 +7,9 @@ public protocol Workload: Sendable {
     associatedtype Output: Sendable
     var identity: PlanIdentity { get }
     var baseline: String { get }
+    /// Opt in only for interchangeable implementations of one graph.
+    /// A multi-stage workflow alone does not establish a graph partition.
+    var graphExecutions: [String: GraphExecution] { get }
     var resident: Set<String> { get async }
     var availableRoutes: Set<String> { get async }
     func available(for request: RequestClass) async -> Set<String>
@@ -23,6 +26,7 @@ public protocol Workload: Sendable {
 }
 
 public extension Workload {
+    var graphExecutions: [String: GraphExecution] { [:] }
     func calibrationRoutes(_ input: Input, candidates: Set<String>) async throws -> Set<String> {
         candidates
     }
@@ -128,7 +132,7 @@ public actor Engine<Model: Workload> {
         self.sharedPower = live ? sharedPower : nil
         scheduler = try Scheduler(
             identity: model.identity, baseline: model.baseline,
-            calibration: calibration, adaptive: live)
+            calibration: calibration, adaptive: live, graphExecutions: model.graphExecutions)
     }
 
     deinit { pendingPower?.cancel() }
@@ -219,10 +223,13 @@ public actor Engine<Model: Workload> {
             }
             let resident = await model.resident
             while true {
-                let candidate = try scheduler.choose(
+                let proposal = try scheduler.propose(
                     request, goal: goal, resources: live, resident: resident, allowed: allowed)
+                let candidate = proposal.decision
                 do {
                     try await model.admit(request, route: candidate.route, resources: live)
+                    try Task.checkCancellation()
+                    guard scheduler.accept(proposal) else { throw AdmissionFailure.unavailable }
                     decision = candidate
                     break
                 } catch let failure as AdmissionFailure {

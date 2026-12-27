@@ -66,6 +66,9 @@ public struct CoreWorkload: Workload {
     public let baseline = Preference.system.rawValue
     public let resident: Set<String>
     public var availableRoutes: Set<String> { resident }
+    public var graphExecutions: [String: GraphExecution] {
+        GraphExecution.functions(identity.routes)
+    }
     public let summary: ProgramSummary
     private let handles: [String: Program]
     private let composedEntry: String?

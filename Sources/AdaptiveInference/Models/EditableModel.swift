@@ -78,6 +78,7 @@ public struct EditableModel: Workload {
     public let identity: PlanIdentity
     public let graph: TensorGraph
     public var baseline: String { graph.baseline }
+    public var graphExecutions: [String: GraphExecution] { graph.graphExecutions }
     public var resident: Set<String> { graph.resident }
 
     public init(at directory: URL, trustedDigest: String? = nil, budget: Int? = nil) throws {

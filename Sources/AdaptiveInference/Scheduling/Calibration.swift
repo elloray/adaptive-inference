@@ -275,6 +275,9 @@ public struct Decision: Codable, Sendable {
     public let switched: Bool
     public let estimatedMS: Double?
     public let estimatedMJ: Double?
+    /// Paired comparisons from calibration, separate from the final
+    /// online choice. Absent for unmeasured, pinned and non-graph calls.
+    public internal(set) var graph: GraphDecision? = nil
 
     /// The cost actually used to rank routes. Nil for an unmeasured reference
     /// or an explicit route. Also works on receipts from earlier versions.
@@ -297,7 +300,7 @@ struct Series: Sendable {
             let ms = r.ms + r.loadMS * loads
             var mj: Double?
             if let value = r.mj, value.isFinite && value > 0 && r.samples >= 10 {
-                if loads == 0 || r.loadMS == 0 {
+                if loads == 0 || (r.loadMS == 0 && (r.loadMJ ?? 0) == 0) {
                     mj = value
                 } else if let setup = r.loadMJ, setup >= 0 && setup.isFinite {
                     mj = value + setup * loads
@@ -326,19 +329,33 @@ struct Series: Sendable {
             && zip(costs, incumbent.costs).allSatisfy { $0 < $1 * (1 - Self.margin) }
     }
 
-    private static func improves(_ costs: [Double], over reference: [Double]) -> Bool {
-        guard median(costs) < median(reference) * (1 - margin) else { return false }
+    struct PairedGain {
+        let middle, deviation: Double
+        let wins, rounds: Int
+        let passes: Bool
+    }
+
+    private static func compare(_ costs: [Double], over reference: [Double]) -> PairedGain? {
+        guard costs.count == reference.count && !costs.isEmpty else { return nil }
         let gains = zip(reference, costs).map { ($0 - $1) / $0 }
+        guard gains.allSatisfy(\.isFinite) else { return nil }
         let middle = median(gains)
         let mad = median(gains.map { abs($0 - middle) })
-        return middle > max(margin, mad) && gains.filter { $0 > 0 }.count > gains.count / 2
+        let wins = gains.filter { $0 > 0 }.count
+        let passes = median(costs) < median(reference) * (1 - margin)
+            && middle > max(margin, mad) && wins > gains.count / 2
+        return PairedGain(middle: middle, deviation: mad, wins: wins, rounds: gains.count, passes: passes)
+    }
+
+    func pairedGain(over reference: Series) -> PairedGain? {
+        Self.compare(costs, over: reference.costs)
     }
 
     enum Improvement { case objective, both }
 
     func improvement(over old: Series) -> Improvement? {
         guard name != old.name, score < old.score else { return nil }
-        if Self.improves(costs, over: old.costs) { return .objective }
+        if pairedGain(over: old)?.passes == true { return .objective }
 
         // A narrow win in the requested metric may still dominate the reference.
         // Require strict improvements on *both* axes in *every* matched round.
@@ -350,7 +367,7 @@ struct Series: Sendable {
         let joint = zip(latency, energy).map(*)
         let reference = zip(old.latency, previous).map(*)
         guard (joint + reference).allSatisfy({ $0.isFinite && $0 > 0 }),
-            Self.improves(joint, over: reference)
+            Self.compare(joint, over: reference)?.passes == true
         else { return nil }
         return .both
     }
