@@ -136,7 +136,8 @@ extension Dataflow {
     }
 
     /// Score already legal placements for one request class. A missing
-    /// direction is unsupported. Zero incremental cost must be explicit, e.g.
+    /// direction or failed transfer probe excludes that candidate only.
+    /// Cancellation propagates. Zero incremental cost must be explicit, e.g.
     /// when the measured stage already includes host conversion and a fence.
     public func rank(
         _ placements: [[String: Backend]], costs: [String: [RouteEstimate.Stage]],
@@ -156,6 +157,7 @@ extension Dataflow {
         }
         var ranked = [Ranking.Candidate](), excluded = [Int: String]()
         for (index, placement) in placements.enumerated() {
+            try Task.checkCancellation()
             do {
                 var stages = [String: RouteEstimate.Stage]()
                 for (name, device) in placement {
@@ -173,8 +175,13 @@ extension Dataflow {
                 try require(estimate.ms > 0, "missing execution cost")
                 try require(estimate.peakBytes <= available, "insufficient working memory")
                 ranked.append(.init(index: index, estimate: estimate))
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let failure as AdaptiveError {
-                excluded[index] = String(describing: failure)
+                excluded[index] = failure.description
+            } catch {
+                try Task.checkCancellation()
+                excluded[index] = "transfer measurement unavailable"
             }
         }
         let covered = !ranked.isEmpty && ranked.allSatisfy {

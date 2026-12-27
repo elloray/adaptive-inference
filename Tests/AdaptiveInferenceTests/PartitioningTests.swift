@@ -99,6 +99,16 @@ import Testing
     #expect(fallback.objective == .performance && fallback.candidates.first?.index == 1)
     #expect(try rank(.performance, available: 79).excluded[1] != nil)
     #expect(try rank(.performance, returnPath: false).excluded[1] != nil)
+    struct Offline: Error {}
+    let skipped = try graph.rank(paths, costs: costs, goal: .performance, shapes: request) {
+        _, _, _, _ in throw Offline()
+    }
+    #expect(skipped.candidates.map(\.index) == [0] && skipped.excluded[1] != nil)
+    #expect(throws: CancellationError.self) {
+        try graph.rank(paths, costs: costs, goal: .performance, shapes: request) {
+            _, _, _, _ in throw CancellationError()
+        }
+    }
 }
 
 @Test func unorderedExecutionKeepsStableRoutesAndValidatesDiscardedWeights() async throws {
