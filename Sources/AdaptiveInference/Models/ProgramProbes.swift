@@ -233,6 +233,22 @@ enum IntegerPattern: Sendable {
     func tensor<T: Numeric & Scalar>(
         _ type: T.Type, shape: [Int], seed: inout UInt64
     ) throws -> NDArray {
+        try NDArray(elements(type, shape: shape, seed: &seed), shape)
+    }
+
+    func bfloatTensor(shape: [Int], seed: inout UInt64) throws -> NDArray {
+        let values = try elements(Float.self, shape: shape, seed: &seed)
+        let exact = try values.map { value -> ProgramBFloat16 in
+            let word = ProgramBFloat16(probe: value)
+            guard word.value == value else { throw AdaptiveError("probe value exceeds bfloat16 precision") }
+            return word
+        }
+        return try NDArray(exact, shape)
+    }
+
+    private func elements<T: Numeric>(
+        _ type: T.Type, shape: [Int], seed: inout UInt64
+    ) throws -> [T] {
         let count = try product(shape)
         switch self {
         case .components(let ranges):
@@ -278,6 +294,6 @@ enum IntegerPattern: Sendable {
             guard let x = T(exactly: value) else { throw AdaptiveError("probe value exceeds tensor type") }
             values.append(x)
         }
-        return try NDArray(values, shape)
+        return values
     }
 }

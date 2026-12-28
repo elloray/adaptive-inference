@@ -29,7 +29,7 @@ public struct ProgramIntegerInput: Codable, Sendable, Equatable {
         guard complete, inputs.count == 2, integers.count == 1, outputs.count == 1,
             let (key, control) = integers.first, let maximum = control.type.probeIntegerMax,
             let data = inputs.first(where: { $0.key != key })?.value,
-            data.type == .float16 || data.type == .float32,
+            data.type.isProbeFloat,
             let output = outputs.values.first, output.type == data.type,
             [data, control, output].allSatisfy({
                 $0.shape.count <= 64 && $0.shape.allSatisfy { $0 > 0 && $0 <= Int(Int32.max) }

@@ -13,6 +13,7 @@ struct ProgramProbe: Sendable {
             let shape = spec.shape
             if let pattern {
                 switch spec.type {
+                case .bfloat16: return try pattern.bfloatTensor(shape: shape, seed: &seed)
                 case .float16: return try pattern.tensor(Float16.self, shape: shape, seed: &seed)
                 case .float32: return try pattern.tensor(Float.self, shape: shape, seed: &seed)
                 case .int8: return try pattern.tensor(Int8.self, shape: shape, seed: &seed)
@@ -35,7 +36,12 @@ struct ProgramProbe: Sendable {
                 let value = Float(seed >> 40) / 16_777_216
                 data.append(pass.isMultiple(of: 2) ? value * 2 - 1 : (value + 0.125) * 0.25)
             }
-            return try spec.type == .float16 ? NDArray(data.map { Float16($0) }, shape) : NDArray(data, shape)
+            switch spec.type {
+            case .bfloat16: return try NDArray(data.map { ProgramBFloat16(probe: $0) }, shape)
+            case .float16: return try NDArray(data.map { Float16($0) }, shape)
+            case .float32: return try NDArray(data, shape)
+            default: throw AdmissionFailure.unavailable
+            }
         }
     }
 
@@ -129,7 +135,7 @@ struct ProgramProbe: Sendable {
                 let pattern: IntegerPattern?
                 if let rule = probes.rule(entry: name, input: input, step: step) {
                     pattern = try rule.resolve(shape: spec.shape, inputs: shapes, prompt: prompt, step: step)
-                } else if spec.type == .float32 || spec.type == .float16 {
+                } else if spec.type.isProbeFloat {
                     pattern = nil
                 } else if let proof = inferred[input] {
                     pattern = proof.pattern
@@ -166,7 +172,7 @@ struct ProgramProbe: Sendable {
         self.ports = ports
         inferredIntegerInputs = evidence
         self.response = ProgramResponse(ports: outputs)
-        hasIntegerInputs = ports.contains { $0.spec.type != .float32 && $0.spec.type != .float16 }
+        hasIntegerInputs = ports.contains { !$0.spec.type.isProbeFloat }
         dynamicOutputBytes = dynamicBytes
         workingBytes = working
     }

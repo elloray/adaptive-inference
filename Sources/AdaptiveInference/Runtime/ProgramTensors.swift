@@ -7,11 +7,25 @@ extension Int16: Scalar { static let kind = NDArray.ScalarType.int16 }
 extension UInt32: Scalar { static let kind = NDArray.ScalarType.uint32 }
 extension UInt64: Scalar { static let kind = NDArray.ScalarType.uint64 }
 
+/// Only synthetic inputs are constructed from Float. Live bfloat16
+/// arrays are copied as bytes and widened only for numerical comparison.
+struct ProgramBFloat16: Scalar, Sendable {
+    static let kind = NDArray.ScalarType.bfloat16
+    static let zero = Self(bits: 0)
+    let bits: UInt16
+
+    init(bits: UInt16) { self.bits = bits }
+    init(probe: Float) { bits = UInt16(truncatingIfNeeded: probe.bitPattern >> 16) }
+    var value: Float { Float(bitPattern: UInt32(bits) << 16) }
+}
+
 extension NDArray.ScalarType {
+    var isProbeFloat: Bool { self == .float16 || self == .float32 || self == .bfloat16 }
+
     var probeWidth: Int? {
         switch self {
         case .int8, .uint8: 1
-        case .float16, .int16, .uint16: 2
+        case .float16, .bfloat16, .int16, .uint16: 2
         case .float32, .int32, .uint32: 4
         case .int64, .uint64: 8
         default: nil
@@ -143,7 +157,7 @@ struct ProgramBlocks {
         let valid = try value.rawView().withUnsafeBytes { lhs, _, _ in
             try truth.rawView().withUnsafeBytes { rhs, _, _ in
                 try blocks.visit { src, dst, size in
-                    if type != .float32 && type != .float16 {
+                    if !type.isProbeFloat {
                         return memcmp(lhs + src, rhs + dst, size) == 0
                     }
                     for i in stride(from: 0, to: size, by: blocks.width) {
@@ -151,6 +165,11 @@ struct ProgramBlocks {
                         if type == .float32 {
                             x = Double(lhs.loadUnaligned(fromByteOffset: src + i, as: Float.self))
                             y = Double(rhs.loadUnaligned(fromByteOffset: dst + i, as: Float.self))
+                        } else if type == .bfloat16 {
+                            let a = lhs.loadUnaligned(fromByteOffset: src + i, as: UInt16.self)
+                            let b = rhs.loadUnaligned(fromByteOffset: dst + i, as: UInt16.self)
+                            x = Double(ProgramBFloat16(bits: a).value)
+                            y = Double(ProgramBFloat16(bits: b).value)
                         } else {
                             x = Double(lhs.loadUnaligned(fromByteOffset: src + i, as: Float16.self))
                             y = Double(rhs.loadUnaligned(fromByteOffset: dst + i, as: Float16.self))

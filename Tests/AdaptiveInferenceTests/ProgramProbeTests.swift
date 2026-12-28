@@ -313,3 +313,23 @@ import Testing
     #expect(history.read(key)?.frames.count == ProgramTrace.maxSteps + 1)
     #expect(history.read(key)?.lengths.lengths == [25])
 }
+
+@Test func bfloatFeedbackCopiesRawBitsAndChecksFloatingError() throws {
+    let a = ProgramBFloat16(bits: 0x3f80)
+    let b = ProgramBFloat16(bits: 0xbf00)
+    let x = try NDArray([a, b], [1, 2])
+    var y = try NDArray([ProgramBFloat16.zero, .zero], [1, 2])
+    try ProgramBlocks.copy(x, into: &y)
+    let data = try y.values(ProgramBFloat16.self)
+    #expect(data.map(\.bits) == [0x3f80, 0xbf00])
+    #expect(data.map(\.value) == [1, -0.5])
+    #expect(try ProgramResponse.matches(["a": y], ["a": x]))
+    let nan = try NDArray([ProgramBFloat16(bits: 0x7fc0)], [1])
+    #expect(try !ProgramResponse.matches(["a": nan], ["a": nan]))
+    var seed: UInt64 = 123
+    let mask = try IntegerPattern.range(-128, -128).bfloatTensor(shape: [2], seed: &seed)
+    #expect(try mask.values(ProgramBFloat16.self).map(\.value) == [-128, -128])
+    #expect(throws: AdaptiveError.self) {
+        try IntegerPattern.range(257, 257).bfloatTensor(shape: [1], seed: &seed)
+    }
+}
