@@ -416,7 +416,7 @@ extension TextWorkload: TransitionModel {
         let limit = min(64 << 20, resources.available / 4)
         guard rows <= capacity, rows <= 8192, head < limit,
             let spec = try? streaming.footprint(
-                request, route: route, capacity: capacity, resources: resources, interface: .session),
+                request, route: route, capacity: capacity, resources: resources, interface: .lastRow, outputScratch: head),
             spec.peak <= resources.available / 3,
             UInt64(spec.peak) <= (identity.hardware.metalWorkingSet ?? 0)
         else { throw AdmissionFailure.insufficientMemory }
@@ -427,8 +427,10 @@ extension TextWorkload: TransitionModel {
             throw AdmissionFailure.unavailable
         }
         let local = try await streaming.bind(
-            request, route: "host", capacity: prompt + 3, resources: resources, continuingTo: capacity)
-        _ = try await streaming.bind(request, route: route, capacity: capacity, resources: resources)
+            request, route: "host", capacity: prompt + 3, resources: resources, interface: .lastRow,
+            outputScratch: head, continuingTo: capacity)
+        _ = try await streaming.bind(
+            request, route: route, capacity: capacity, resources: resources, interface: .lastRow, outputScratch: head)
         var samples = TransitionSamples()
         for pass in 0..<2 {
             try Task.checkCancellation()

@@ -313,7 +313,7 @@ struct StreamCompiler: Sendable {
         // encoded resources up to the next fence. Use only remaining headroom
         // to batch work, especially for single-token and small-width graphs.
         let batchBytes = placement.storage == .privateMetal ? min(16 << 20, stateHeadroom - bytes) : 0
-        let stepBytes = (program.inputWidth + out) * 4 + liveBytesPerRow * views + batchBytes
+        let stepBytes = outputScratch + (program.inputWidth + out) * 4 + liveBytesPerRow * views + batchBytes
         return Footprint(
             placement: placement, shapes: shapes, capacity: admitted, stateBytes: bytes,
             kvBytes: state.kv, largestSlot: state.largest, batchBytes: batchBytes, stepBytes: stepBytes,
@@ -326,7 +326,7 @@ struct StreamCompiler: Sendable {
         continuingTo limit: Int? = nil
     ) async throws -> StreamBinding {
         if let limit {
-            guard !allowGrowth, key.phase == Self.openPhase, interface == .session,
+            guard !allowGrowth, key.phase == Self.openPhase, interface != .closed,
                 limit >= capacity, limit <= maxRows else { throw AdmissionFailure.unavailable }
         }
         let plan = try footprint(
@@ -359,7 +359,8 @@ struct StreamCompiler: Sendable {
             return StreamBinding(
                 owner: owner, program: program, schema: schema, budget: budget, metal: metal, kernels: kernels,
                 placement: placement, capacity: admitted, growthLimit: limit ?? (allowGrowth ? maxRows : admitted),
-                promptRows: rows, bytes: plan.stateBytes, setupMS: setup,
+                promptRows: rows, bytes: plan.stateBytes, interface: interface, outputScratch: outputScratch,
+                setupMS: setup,
                 chunkRows: shapes[0], commandBudget: plan.batchBytes, stepBytes: plan.stepBytes,
                 prepared: prepared)
         } catch is CancellationError {
@@ -382,6 +383,8 @@ struct StreamBinding: Sendable {
     let kernels: MetalSequence?
     let placement: StreamCompiler.Placement
     let capacity, growthLimit, promptRows, bytes: Int
+    let interface: StreamCompiler.Interface
+    let outputScratch: Int
     let setupMS: Double
     let chunkRows, commandBudget, stepBytes: Int
     let prepared: [Int: [RegionExecutable]]

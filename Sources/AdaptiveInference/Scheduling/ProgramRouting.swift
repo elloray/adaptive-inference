@@ -45,7 +45,7 @@ struct ProgramRouting: Sendable {
                 history.publish(plan, for: key)
                 record = history.read(key)
             } catch is CancellationError { throw CancellationError() }
-            catch ProbeFailure.unavailable {
+            catch ProbeFailure.unavailable, AdmissionFailure.insufficientMemory {
                 return opening(.constrained, "comparison busy or temporarily constrained")
             } catch {
                 try Task.checkCancellation()
@@ -142,7 +142,12 @@ struct ProgramRouting: Sendable {
         offer.afterSteps = done
         trace.progress.last = offer
         let live = resources()
-        guard offer.profitable, live.permitsExploration(on: model.identity.hardware) else { return frame }
+        guard offer.profitable else { return frame }
+        guard live.permitsExploration(on: model.identity.hardware) else {
+            trace.reason = "power or pressure changed before transfer"
+            trace.progress.last?.reason = trace.reason
+            return frame
+        }
         // Reject even a profitable proposal if the projected live data
         // alone cannot fit. Actual padded reservations remain authoritative.
         let unchanged = bytes - frame.placement.live.updateBytes
@@ -151,6 +156,7 @@ struct ProgramRouting: Sendable {
         guard projected <= headroom, projected - unchanged <= headroom - projected,
             projected <= live.available / 2 else {
             trace.reason = "projected feedback exceeds current headroom"
+            trace.progress.last?.reason = trace.reason
             return frame
         }
         do {
@@ -167,10 +173,12 @@ struct ProgramRouting: Sendable {
             try Task.checkCancellation()
             if case AdmissionFailure.insufficientMemory = error {
                 trace.reason = "insufficient headroom for state transfer, retaining current preference"
+                trace.progress.last?.reason = trace.reason
                 return frame
             }
             trace.progress.stopped = true
             trace.reason = "state transfer declined before submission"
+            trace.progress.last?.reason = trace.reason
             if !(error is AdmissionFailure) { history.decline(trace.key, reason: trace.reason) }
             return frame
         }
@@ -179,6 +187,7 @@ struct ProgramRouting: Sendable {
     func failed(_ trace: ProgramTrace?, error: any Error) {
         guard let trace, !(error is CancellationError),
             trace.initial.rawValue != model.baseline || trace.progress.moves > 0 else { return }
+        if case AdmissionFailure.insufficientMemory = error { return }
         history.decline(trace.key, reason: "alternate program failed during execution")
     }
 }

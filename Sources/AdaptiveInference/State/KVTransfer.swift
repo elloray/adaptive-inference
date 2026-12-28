@@ -93,7 +93,8 @@ extension StreamCompiler {
         let limit = source.binding.growthLimit
         guard request.phase == Self.openPhase, accepts(request), source.valid,
             source.binding.owner == owner, source.binding.budget === budget,
-            source.binding.schema == schema, source.position >= source.binding.promptRows,
+            source.binding.schema == schema, source.binding.interface != .closed,
+            source.position >= source.binding.promptRows,
             source.position <= source.capacity, source.position < limit,
             request.shape.first == source.binding.promptRows, let destination = placements[route],
             destination.storage != source.binding.placement.storage
@@ -115,12 +116,14 @@ extension StreamCompiler {
             thermal: resources.thermal, load: resources.load, lowPower: resources.lowPower,
             powerSource: resources.powerSource)
         let plan = try footprint(
-            request, route: route, capacity: minimum, resources: available, interface: .session)
+            request, route: route, capacity: minimum, resources: available,
+            interface: source.binding.interface, outputScratch: source.binding.outputScratch)
         let size = try schema.fittingCapacity(
             minimum: minimum, preferred: preferred, limit: limit,
             storage: destination.storage, budget: min(budget.remaining, plan.stateHeadroom))
         let target = try await bind(
-            request, route: route, capacity: size.rows, resources: available, continuingTo: limit)
+            request, route: route, capacity: size.rows, resources: available,
+            interface: source.binding.interface, outputScratch: source.binding.outputScratch, continuingTo: limit)
         try Task.checkCancellation()
         // Upload directly into the larger target. On a download the old
         // Metal planes still have their original stride, even at capacity.

@@ -50,7 +50,7 @@ public struct ContinuationDecision: Codable, Sendable {
     /// crosses devices. The larger value affects projected read work.
     public internal(set) var projectedBytes: Int?
     public internal(set) var sourceCapacity, targetCapacity: Int?
-    public let reason: String
+    public internal(set) var reason: String
     public internal(set) var movedMS: Double?
 
     var profitable: Bool {
@@ -227,7 +227,9 @@ actor OpenRouting {
         offer.sourceCapacity = state.capacity
         progress.last = offer
         let live = readResources()
-        guard offer.profitable, live.permitsExploration(on: model.identity.hardware) else {
+        guard offer.profitable else { return (state, progress) }
+        guard live.permitsExploration(on: model.identity.hardware) else {
+            progress.last?.reason = "power or pressure changed before transfer"
             return (state, progress)
         }
         do {
@@ -248,7 +250,11 @@ actor OpenRouting {
             try Task.checkCancellation()
             // Another session may be holding the overlap budget. Keep
             // the normal backoff, and allow a later boundary to retry.
-            if case AdmissionFailure.insufficientMemory = error { return (state, progress) }
+            if case AdmissionFailure.insufficientMemory = error {
+                progress.last?.reason = "insufficient headroom for destination, staging and growth"
+                return (state, progress)
+            }
+            progress.last?.reason = "transfer failed before publication, retaining the current owner"
             progress.stopped = true
             if !(error is AdmissionFailure) { await decline(key) }
             return (state, progress)

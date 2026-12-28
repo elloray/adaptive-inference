@@ -225,11 +225,13 @@ import Testing
     let device = try #require(compiler.continuationTarget)
     let key = RequestClass(StreamCompiler.openPhase, shape: [10, 2])
     let live = Resources.current()
-    let binding = try await compiler.bind(key, route: "host", capacity: 13, resources: live, continuingTo: 48)
+    let binding = try await compiler.bind(
+        key, route: "host", capacity: 13, resources: live,
+        interface: .lastRow, outputScratch: 8192, continuingTo: 48)
     let x = try fixture(24, 2, seed: 912)
     let truth = try await TensorGraph(program: program).execute(x, route: "host").tensor
     var state = try binding.makeState()
-    _ = try await state.append(x.taking(0..<10))
+    _ = try await state.prefillLast { try x.taking($0) }
     for i in 10..<24 {
         if i == 13 || i == 18 {
             #expect(state.position == state.capacity)
@@ -246,6 +248,7 @@ import Testing
             }
             state = try await compiler.move(state, to: route, request: key, resources: live, through: end)
             #expect(state.position == i && state.capacity == end && state.binding.growthLimit == 48)
+            #expect(state.binding.interface == .lastRow && state.binding.outputScratch == 8192)
             #expect(state.growths == (i == 13 ? 1 : 2) && state.stateCopyBytes == 0)
             #expect(pool.reserved == state.reservedBytes)
         }

@@ -242,6 +242,7 @@ extension StreamState {
             position < target.capacity, target.capacity <= target.growthLimit, layout.position == position,
             layout.metalCapacity == (upload ? target.capacity : capacity), target.budget === binding.budget,
             target.growthLimit == binding.growthLimit, target.schema == binding.schema,
+            target.interface == binding.interface, target.outputScratch == binding.outputScratch,
             binding.placement.storage != target.placement.storage else { throw AdmissionFailure.unavailable }
         var result = try target.makeState()
         let device = upload ? result.buffers : buffers

@@ -85,6 +85,7 @@ struct ProgramFrame: Sendable {
             guard !decoding || next.live.retained == old.retained else {
                 throw AdaptiveError("inconsistent retained allocation")
             }
+            let hold = !decoding && next.live.retained > 0 ? try budget.reserve(next.live.retained) : retained
             if let provision {
                 guard provision.budget === budget, provision !== feedback else { throw AdmissionFailure.unavailable }
                 try provision.settle(next.live.feedback)
@@ -92,7 +93,7 @@ struct ProgramFrame: Sendable {
             } else if next.live.feedback > 0 {
                 feedback = try ProgramUpdateLease(next.live.feedback, in: budget)
             }
-            if !decoding && next.live.retained > 0 { retained = try budget.reserve(next.live.retained) }
+            retained = hold
             upcoming = nil
         }
         carry = values

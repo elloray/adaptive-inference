@@ -49,6 +49,7 @@ enum ProgramDimensions {
         guard !resolved.hasDynamicShape, resolved.shape == shape,
             resolved.scalarType == port.scalarType, resolved.minimumByteCount >= bytes
         else { throw AdaptiveError("unresolved dynamic state descriptor") }
+        guard resolved.minimumByteCount <= Int(Int32.max) else { throw AdmissionFailure.insufficientMemory }
         return resolved
     }
 }
