@@ -171,7 +171,7 @@ extension ONNX {
                 channels = 1
                 if node.op == "ReduceMean" { kernel = .mean }
                 else {
-                    let name = "reduce" + node.op.dropFirst(6)
+                    let name = "reduce" + String(node.op.dropFirst(6))
                     guard let op = TensorProgram.Reduction(rawValue: name) else {
                         throw AdaptiveError("unrecognized channel reduction")
                     }

@@ -1,3 +1,5 @@
+import Foundation
+
 extension ONNX.Lowering {
     /// Recognize a contraction of the last data channel against a constant
     /// matrix. Preserve every leading axis in its original order.
@@ -7,11 +9,11 @@ extension ONNX.Lowering {
             node.attributes.count == 1, case .string(let raw)? = node.attributes["equation"]
         else { throw AdaptiveError("expected an explicit ONNX channel contraction") }
         let text = raw.filter { $0 != " " }
-        let sides = text.split(separator: "->", omittingEmptySubsequences: false)
+        let sides = text.components(separatedBy: "->")
         guard sides.count == 2 else { throw AdaptiveError("expected explicit Einsum output") }
         let operands = sides[0].split(separator: ",", omittingEmptySubsequences: false)
         guard operands.count == 2, operands[1].count == 2 else { throw AdaptiveError("invalid Einsum operands") }
-        let input = operands[0], matrix = operands[1], output = sides[1]
+        let input = operands[0], matrix = operands[1], output = sides[1][...]
         let prefix = input.dropLast()
         guard let x = input.last, let y = output.last, x != y, output.dropLast() == prefix,
             prefix == "..." || (input.count == rank && Set(prefix).count == prefix.count
