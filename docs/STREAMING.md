@@ -193,7 +193,8 @@ let result = try await engine.run(request)
   whole prompt or one continuation row. A new prefill replaces the old
   request only after success, so both reservations may briefly coexist.
   Use `reset()` first to release the old request when space is limited.
-- The selected route and mutable storage stay pinned through all writes.
+- Each write completes on one owner. Only an eligible open KV stream can
+  [transfer ownership](#adapting-to-an-unknown-horizon) between completed writes.
   Interleaving different sessions is supported. Overlapping calls on one
   session fail admission. Invalid inputs are rejected before mutation.
   Failed partial writes require a fresh prefill. The engine cannot replay
@@ -267,14 +268,16 @@ precedence and honors explicit modes and learning settings.
   Charge submissions separately from a prior of 65,536 relative units
   per executor transition, including host input and output fences.
   A device view can avoid a copy and still require synchronization.
-  The state owner stays fixed across phases. No candidate can move live
-  state, bind a different program mid-request or reuse another prompt.
+  Each forecast assumes one owner throughout. The online policy below
+  prices an explicit transfer separately. Prompts never share live state.
 - **Generation.** The first token uses the last prompt row. The cost includes
   CPU embedding, final normalization, vocabulary projection and up to
-  `maximum - 1` single-row calls. A shortened generation contributes no
-  full-length timing or reuse count. The closed and interactive histories
-  are separate. Open sessions price only prefill and initial capacity.
-  They retain the baseline without matching continuation evidence.
+  `maximum - 1` single-row calls. Completed lengths can lower the predicted
+  work while the original maximum still determines capacity. Single-owner
+  service times use a common decode count and exclude routing checks.
+  A first-token stop informs length only. Mixed runs cannot supply timings
+  for a single owner. Open sessions price only prefill and initial capacity.
+  Closed and interactive histories are separate.
 - **Promotion.** The [forward safety gates](EDITABLE.md#what-happens-on-a-real-request)
   also apply to known horizons. Two generated sequences use fresh private
   state and compare each row to untiled host execution. Text checks use
@@ -301,6 +304,90 @@ precedence and honors explicit modes and learning settings.
 
 The coefficients are uncalibrated. All values are structural estimates.
 Use real paired timings and a trusted power source for latency and energy claims.
+
+## Adapting to an unknown horizon
+
+Use `model.session()` without `expectedSteps`, `model.stream()` on an
+editable graph or dense `generate` with a token limit. The current policy
+applies to dynamic, uncalibrated requests starting on the reference path.
+An installed plan, fixed or frozen selection, disabled learning and
+application sample collection keep their existing behavior.
+
+- **Learning the tail.** The engine keeps up to 16 completed lengths per
+  prompt shape and limit, for up to eight classes. Successful generation,
+  reset, successful prompt replacement or reaching the stream limit closes a
+  sample. Dropping an open session early supplies no completion. When the
+  next row arrives, discard histories that ended at or before this point.
+  Require three remaining observations and use their lower quartile, capped
+  by the current limit. The engine retains counts and timings only.
+- **Checking an alternative.** After three rows, periodically compare the
+  median of up to five recent append times with a checked alternative.
+  User pauses and shared text output work do not count. A first comparison
+  requires at least six predicted remaining steps and 2 ms of predicted
+  work. Up to four attempts per engine can run synchronously. Two generated
+  prefixes exercise ten steps each, moving to private Metal after three
+  and back to the CPU after eight. Check each row against full host
+  execution with relative L2 below 0.005. For text, check full-prefix logits
+  and require exact greedy IDs. Small budgets, incompatible schemas, failed
+  checks and resource pressure can prevent exploration.
+- **Moving the state.** Allow 15% headroom on target time and increase
+  projected cost as the live prefix grows. Estimated remaining savings
+  must exceed 1.5 times the estimated move cost. The latter includes a
+  direction-specific measured copy and fence, adjusted for live bytes
+  and previous transfers, plus the outbound comparison cost amortized
+  over completed requests weighted by the recent fraction reaching this
+  decision point. The length window does not cap the reuse count.
+  Only batch-one FP32 KV with an optional absolute position can move.
+  Reserve both owners and staging together. Copy occupied K and V planes,
+  preserve wrapped slots and the absolute cursor, and publish the target
+  after the fence. A failed transfer leaves the source usable. Failed
+  model writes are never replayed. Recurrent, convolutional and opaque
+  native states stay with their owners.
+- **Feedback.** A session may move out once and return once. A return or
+  two successive outbound runs saving at most 3% after transfer suspend
+  further outbound moves for that class. These comparisons use observed
+  service time and a projected counterfactual. They do not prove speedup.
+  Energy objectives fall back explicitly to latency without trusted power.
+
+`GraphSession.Status` reports the current route, `migrations`,
+`migratedBytes` and `migrationMS`. `Generation.transfers` lists completed
+moves in order. Each entry gives the target, completed decode steps,
+predicted remainder, logical bytes, estimated cost including
+`amortizedCheckMS`, estimated savings and actual `movedMS`. The latest
+priced proposal is available as `continuation` even if it did not move.
+`Generation.routingMS` includes checks and transfers inside the decode loop.
+End-to-end latency includes that work.
+
+## Program selection without samples
+
+On a dynamic `Adaptive.load(model: url)` with the default bundled learning
+policy, no plan and no samples, an eligible `.aimodel` starts on its
+reference preference. After three completed reference observations for an
+exact request class, a later call may pay for specialization and four
+paired, rotating comparisons on synthetic inputs. This is separate from
+the read-only descriptor estimate and does not install a plan.
+
+The [probe](../Sources/AdaptiveInference/Scheduling/ProgramProbe.swift)
+requires Float16 or Float32 public inputs, fixed-size visible outputs,
+at most 32 continuation calls and a combined tensor budget of 1,048,576
+elements. The engine never guesses an integer ID domain or replays caller
+data. Assets with guarded mutable slice updates skip discovery. A declared
+`adaptive.sequence` gets a fresh state per closed run. Compare public
+outputs at every step, including shape, dtype, exact integer values and
+relative L2 below 0.005 for floating outputs. Interactive native sessions
+stay on their original program.
+
+The [search](../Sources/AdaptiveInference/Scheduling/ProgramSearch.swift)
+considers available CPU, GPU and ANE preferences and at most one declared
+stateless composition per staged or mixed form. Mixed execution must beat
+every valid intact and staged control. Require three wins in four rounds
+and median relative gain above both 10% and twice its median absolute
+deviation. Observed reuse must cover preparation and comparison time.
+Three recent real service times with less than 3% median improvement veto
+continued use. `decision.programTrial` describes the comparison and
+`decision.route` identifies the actual selection. Preferences leave device
+assignment to Core AI. Synthetic timings cannot establish application
+correctness for all inputs or measure energy.
 
 ## Calibrating an unknown continuation length
 

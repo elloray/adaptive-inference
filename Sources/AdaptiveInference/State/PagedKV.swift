@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Synchronization
 
 /// Shared live KV storage, in bytes. Admission is atomic across all sessions.
@@ -110,6 +111,59 @@ public final class PagedKV: Sendable {
             let bytes = live.bytes
             live = State()
             budget.release(bytes)
+        }
+    }
+
+    /// A single stream stores physical slots in exactly the Metal ring's
+    /// order. Copy the occupied part of each plane, skipping CPU page tails.
+    func pack(into staging: any MTLBuffer, offset: Int, position: Int) throws {
+        let rowBytes = attention.kvWidth * 4
+        let rows = min(position, retained)
+        try state.withLock { live in
+            guard live.valid, live.batch == 1, position > 0, live.length == position,
+                offset >= 0, staging.length >= offset, rows <= (staging.length - offset) / 2 / rowBytes
+            else { throw AdmissionFailure.unavailable }
+            let target = staging.contents().advanced(by: offset)
+            for start in stride(from: 0, to: rows, by: pageSize) {
+                try Task.checkCancellation()
+                let page = live.pages[start / pageSize]
+                let n = min(pageSize, rows - start) * rowBytes
+                _ = page.keys.withUnsafeBytes { memcpy(target.advanced(by: start * rowBytes), $0.baseAddress!, n) }
+                _ = page.values.withUnsafeBytes {
+                    memcpy(target.advanced(by: (rows + start) * rowBytes), $0.baseAddress!, n)
+                }
+            }
+        }
+    }
+
+    /// Restore only into an unpublished, empty cache. The absolute cursor
+    /// is retained even when the visible window has already wrapped.
+    func unpack(from staging: any MTLBuffer, offset: Int, position: Int) throws {
+        let rowBytes = attention.kvWidth * 4
+        let rows = min(position, retained)
+        guard position > 0, position <= limit, offset >= 0, staging.length >= offset,
+            rows <= (staging.length - offset) / 2 / rowBytes else { throw AdmissionFailure.unavailable }
+        let count = (rows - 1) / pageSize + 1
+        let bytes = try product([count, pageSize, rowBytes, 2])
+        try state.withLock { live in
+            guard live.length == 0, live.valid else { throw AdmissionFailure.unavailable }
+            try budget.acquire(bytes)
+            var committed = false
+            defer { if !committed { budget.release(bytes) } }
+            var restored = [Page]()
+            let source = staging.contents().advanced(by: offset)
+            for start in stride(from: 0, to: rows, by: pageSize) {
+                try Task.checkCancellation()
+                var page = Page(elements: pageSize * attention.kvWidth)
+                let n = min(pageSize, rows - start) * rowBytes
+                _ = page.keys.withUnsafeMutableBytes { memcpy($0.baseAddress!, source.advanced(by: start * rowBytes), n) }
+                _ = page.values.withUnsafeMutableBytes {
+                    memcpy($0.baseAddress!, source.advanced(by: (rows + start) * rowBytes), n)
+                }
+                restored.append(page)
+            }
+            live = State(pages: restored, length: position, batch: 1, bytes: bytes, valid: true)
+            committed = true
         }
     }
 

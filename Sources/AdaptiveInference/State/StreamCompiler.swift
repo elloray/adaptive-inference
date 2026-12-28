@@ -1,6 +1,6 @@
 import Foundation
 
-/// A route pins state owners for a request. Only the stateless intervals are
+/// A binding fixes state owners until an explicit transfer. Only stateless intervals are
 /// specialized for bounded prompt chunks, a possible tail and a decode row.
 /// No graph compiler receives a mutable ANE buffer.
 struct StreamCompiler: Sendable {
@@ -24,6 +24,7 @@ struct StreamCompiler: Sendable {
     // measurements or numerical qualification from a prompt-only run.
     static let openPhase = "open-sequence"
     static let recompute = "sequence/recompute"
+    let owner = UUID()
     let program: TensorProgram
     let schema: GraphStateSchema
     let maxRows, chunkRows: Int
@@ -321,8 +322,13 @@ struct StreamCompiler: Sendable {
 
     func bind(
         _ key: RequestClass, route: String, capacity: Int, resources: Resources,
-        interface: Interface = .session, outputScratch: Int = 0, allowGrowth: Bool = false
+        interface: Interface = .session, outputScratch: Int = 0, allowGrowth: Bool = false,
+        continuingTo limit: Int? = nil
     ) async throws -> StreamBinding {
+        if let limit {
+            guard !allowGrowth, key.phase == Self.openPhase, interface == .session,
+                limit >= capacity, limit <= maxRows else { throw AdmissionFailure.unavailable }
+        }
         let plan = try footprint(
             key, route: route, capacity: capacity, resources: resources,
             interface: interface, outputScratch: outputScratch, allowGrowth: allowGrowth)
@@ -351,8 +357,8 @@ struct StreamCompiler: Sendable {
                 setup += item.setupMS
             }
             return StreamBinding(
-                program: program, schema: schema, budget: budget, metal: metal, kernels: kernels,
-                placement: placement, capacity: admitted, growthLimit: allowGrowth ? maxRows : admitted,
+                owner: owner, program: program, schema: schema, budget: budget, metal: metal, kernels: kernels,
+                placement: placement, capacity: admitted, growthLimit: limit ?? (allowGrowth ? maxRows : admitted),
                 promptRows: rows, bytes: plan.stateBytes, setupMS: setup,
                 chunkRows: shapes[0], commandBudget: plan.batchBytes, stepBytes: plan.stepBytes,
                 prepared: prepared)
@@ -368,6 +374,7 @@ struct StreamCompiler: Sendable {
 }
 
 struct StreamBinding: Sendable {
+    let owner: UUID
     let program: TensorProgram
     let schema: GraphStateSchema
     let budget: MemoryBudget

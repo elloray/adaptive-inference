@@ -183,3 +183,21 @@ private func writeDecoder(_ family: DenseDecoder.Family, to dir: URL) throws {
         try await handle.estimateGenerationPlacement(promptTokens: 64, maximum: 2)
     }
 }
+
+@Test func generatedTextTransitionsCheckBothOwnersAgainstFullPrefixes() async throws {
+    let dir = try folder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try writeDecoder(.mistral, to: dir)
+    let handle = try await Adaptive.load(model: dir, options: .init(plans: PlanDirectory(dir)))
+    guard case .text(let engine) = handle else { Issue.record("expected text"); return }
+    let model = engine.model
+    guard let compiler = model.transitionCompiler, let target = compiler.continuationTarget else { return }
+    let key = RequestClass(StreamCompiler.openPhase, shape: [4, model.model.width])
+    let rates = try await model.probeTransition(key, route: target, capacity: 24, resources: .current())
+    #expect(rates.uploadBytes == 96 && rates.downloadBytes == 96)
+    #expect(rates.hostMS > 0 && rates.deviceMS > 0 && rates.qualificationMS > 0)
+    #expect(compiler.budget.reserved == 0)
+    let prompt = Prompt([0, 1, 2, 3], maximum: 17)
+    let fixed = try await model.execute(prompt, route: model.baseline)
+    #expect(fixed.transfers.isEmpty && fixed.continuation == nil && fixed.routingMS == 0)
+}

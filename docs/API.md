@@ -70,8 +70,9 @@ Each `stream()` creates a separate history. For editable graphs, the
 is visible in `await stream.graphStatus?.decision`. Opaque streams expose
 their pinned `stream.preference`. Copying an existing handle
 shares that history. Calls use the same named input and output types
-across editable graphs, Core ML and Core AI. A stream pins the state
-owner and accepts only public inputs. For explicit control over an
+across editable graphs, Core ML and Core AI. A stream accepts only public
+inputs. An [open editable stream](STREAMING.md#adapting-to-an-unknown-horizon)
+may report a new state owner after a completed KV transfer. For explicit control over an
 editable stream's capacity or estimated steps, use `model.session()`.
 For opaque models with multiple possible owners, see the
 [state contracts](STREAMING.md#opaque-core-ai-assets).
@@ -167,7 +168,8 @@ The initial load waits for qualification and full-window measurements.
 Three rounds include at least 12 warmups, 450 ms of warmup time and
 2 seconds of measurement **per candidate per class per round**. This can
 take minutes. Prepare trusted models at installation or when idle.
-No inference call performs a sweep. A per-identity lock prevents competing
+Full calibration runs outside inference. The separate no-plan path can
+run bounded synthetic comparisons during a call. A per-identity lock prevents competing
 automatic writers. Another caller can use the reference in the meantime.
 A cancelled task does not publish partial measurements. A valid plan
 survives removal of the sample file. To replace it, run explicit calibration
@@ -183,6 +185,13 @@ For [stateful estimates](STREAMING.md#forecasting-a-fresh-sequence), inspect
 a descriptor estimate with unknown compute. `unqualified` contains diagnostic
 alternatives outside the ranking. A cold recommendation never establishes
 a measured latency, energy saving or device assignment.
+For a [Core AI comparison](STREAMING.md#program-selection-without-samples),
+`decision.programTrial` records synthetic timings, exclusions and the minimum
+reuse count. Check `decision.route` to see whether the candidate actually ran.
+A generation receipt identifies the starting route. Follow `decision.transfers`
+in order for completed moves. `Generation.continuation` and the graph session's
+`status?.continuation` describe the latest priced transfer, including a declined
+one. Only `movedMS` on a completed move records a transfer duration.
 `collecting` keeps the reference active. `deferred` indicates resource pressure
 or an unavailable store or lock. `invalidSamples`, `calibrationFailed` and
 `installFailed` distinguish setup failures. Failed explicit plans throw.

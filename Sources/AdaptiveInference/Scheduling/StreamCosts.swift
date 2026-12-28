@@ -16,6 +16,7 @@ extension StreamCompiler {
         guard accepts(key), program.steps.count <= 2048, rowAnalysis.peakBytes <= 64 << 20,
             key.shape[0] + key.expectedSteps <= 1 << 20 else { throw AdmissionFailure.unavailable }
         let prompt = key.shape[0], steps = key.expectedSteps
+        var pricedSteps = steps
         let capacity: Int, interface: Interface, growing: Bool
         switch scope {
         case .request:
@@ -23,6 +24,12 @@ extension StreamCompiler {
             capacity = prompt + steps
             interface = vocabulary == nil ? .closed : .lastRow
             growing = false
+        case .generation(let predicted):
+            guard vocabulary != nil, predicted >= 0, predicted <= steps else { throw AdmissionFailure.unavailable }
+            capacity = prompt + steps
+            interface = .lastRow
+            growing = false
+            pricedSteps = predicted
         case .session(let requested):
             capacity = requested ?? (prompt + 1)
             interface = .session
@@ -40,15 +47,18 @@ extension StreamCompiler {
                     outputScratch: scratch, allowGrowth: growing),
                 RegionCache.canRetainGroup(plan.placement.path, shapes: plan.shapes.count)
             else { continue }
-            let previous = cached?.streamBill(route: id, footprint: plan)
+            let previous = cached?.streamBill(route: id, footprint: plan, steps: pricedSteps)
             guard let cost = previous ?? (try? price(
-                key, plan: plan, id: id, form: form, hardware: hardware, vocabulary: vocabulary))
+                key, plan: plan, id: id, form: form, hardware: hardware, vocabulary: vocabulary, steps: pricedSteps))
             else { continue }
             if cost.preparation.allSatisfy({ ready.contains($0.id) }) { warm.insert(id) }
             bills.append(cost)
         }
         let hold: String?
-        let referencePasses = vocabulary == nil ? 1 : steps + 1
+        // Qualification still exercises the entire limit, even if a
+        // lower continuation quantile is used for production pricing.
+        let referencePasses = vocabulary == nil ? 1 :
+            (steps + 1) * ((steps + 1 + pricedSteps) / (pricedSteps + 1))
         let checkWork = (bills.first { $0.route == baseline }?.host ?? .infinity) * Double(referencePasses)
         if key.phase == Self.openPhase {
             hold = "unknown continuation, pricing prompt and initial reservation only"
@@ -68,10 +78,10 @@ extension StreamCompiler {
 
     private func price(
         _ key: RequestClass, plan: Footprint, id: String, form: GraphExecution,
-        hardware: HardwareProfile, vocabulary: Int?
+        hardware: HardwareProfile, vocabulary: Int?, steps: Int
     ) throws -> ColdCosts.Bill {
         let p = plan.placement, path = p.path
-        let prompt = key.shape[0], steps = key.expectedSteps
+        let prompt = key.shape[0]
         var bill = ColdCosts.Bill(route: id, execution: form)
         bill.peak = plan.peak
         let owner: Backend = p.storage == .privateMetal ? .metal : .accelerate

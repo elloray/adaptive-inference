@@ -95,9 +95,21 @@ public struct TensorStream: Sendable {
             switch owner {
             case .program(let stream): return stream.stateCost
             case .editable(let stream):
-                guard let status = await stream.status, let forecast = status.decision.coldStart else { return nil }
-                return status.decision.route == forecast.reference.route
-                    ? forecast.reference.state : forecast.recommendation.state
+                guard let status = await stream.status else { return nil }
+                if status.migrations == 0, let forecast = status.decision.coldStart {
+                    let owner = status.decision.route == forecast.reference.route
+                        ? forecast.reference : forecast.recommendation
+                    if owner.route == status.decision.route, owner.state?.capacity == status.capacity {
+                        return owner.state
+                    }
+                }
+                guard let shape = try? stream.schema.footprint(capacity: status.capacity, storage: status.storage)
+                else { return nil }
+                return .init(
+                    owner: status.storage == .privateMetal ? .metal : .accelerate,
+                    capacity: status.capacity, stateBytes: status.reservedBytes, kvBytes: shape.kv,
+                    kvReadBytes: nil, kvWriteBytes: nil, nativeBytes: nil, feedbackBytes: nil,
+                    retainedBytes: nil, decodeSteps: status.position - status.request.shape[0])
             case .coreML: return nil
             }
         }

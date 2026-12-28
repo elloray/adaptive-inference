@@ -10,6 +10,9 @@ public actor GraphSession {
         /// Completed capacity increases and logical bytes moved within Metal.
         public let growths, stateCopyBytes: Int
         public let storage: GraphStateSchema.Storage
+        public let continuation: ContinuationDecision?
+        public let migrations, migratedBytes: Int
+        public let migrationMS: Double
         public let decision: Decision
         public let declined: [String: String]
         public let residency: TensorResidency
@@ -25,6 +28,8 @@ public actor GraphSession {
     private var active: StreamState?
     private var busy = false
     private var serviceMS = 0.0
+    private var tracked: OpenRouting.Key?
+    private var progress = OpenProgress()
 
     init(engine: Engine<EditableModel>, capacity: Int?, goal: Goal?) throws {
         guard let compiler = engine.model.streaming else { throw AdaptiveError("graph is not streamable") }
@@ -42,7 +47,9 @@ public actor GraphSession {
         status = Status(
             request: key, position: state.position, capacity: state.capacity, reservedBytes: state.reservedBytes,
             growths: state.growths, stateCopyBytes: state.stateCopyBytes,
-            storage: state.binding.placement.storage, decision: decision, declined: declined,
+            storage: state.binding.placement.storage, continuation: progress.last,
+            migrations: progress.moves, migratedBytes: progress.bytes, migrationMS: progress.elapsed,
+            decision: decision, declined: declined,
             residency: state.traffic)
     }
 
@@ -89,7 +96,16 @@ public actor GraphSession {
             await engine.executionFailed(error, decision: decision, for: key, scope: .session(capacity: capacity))
             throw error
         }
-        serviceMS = milliseconds(.now - start)
+        let prefillMS = milliseconds(.now - start)
+        // Failed replacements must not contribute a spurious completion.
+        await finishOpen()
+        progress = OpenProgress()
+        if open, engine.openRouting != nil, decision.route == engine.model.baseline,
+            decision.coldStatus == .reference, KVTransfer.supports(schema)
+        {
+            tracked = OpenRouting.Key(request: key, limit: limit)
+        }
+        serviceMS = prefillMS
         publish(state, decision, for: key, declined: declined)
         if state.capacity == prompt.rows {
             await engine.completedSequence(key, decision: decision, elapsedMS: serviceMS)
@@ -130,13 +146,32 @@ public actor GraphSession {
             publish(state, status.decision, for: key, declined: status.declined)
             withExtendedLifetime(overlap) {}
         }
+        var decision = status.decision
+        let completed = state.position - key.shape[0]
+        if let tracked, let policy = engine.openRouting,
+            !progress.stopped, progress.moves < 2, completed >= progress.nextCheck {
+            let previous = progress.moves
+            (state, progress) = try await policy.reconsider(tracked, model: engine.model, state: state, progress: progress)
+            if progress.moves > previous, let offer = progress.last {
+                decision = Decision(
+                    route: offer.target, requested: decision.requested, objective: .performance,
+                    calibrated: false, reason: (decision.requested == .performance ? "" :
+                        "power uncalibrated, using latency policy. ") + offer.reason,
+                    switched: true, estimatedMS: nil, estimatedMJ: nil)
+                decision.transfers = progress.transfers
+                publish(state, decision, for: key, declined: status.declined)
+            }
+        }
+        try Task.checkCancellation()
         do {
             let start = ContinuousClock.now
             let y = try await state.append(input)
+            if tracked != nil { progress.completed(ms: milliseconds(.now - start)) }
             let output = try program.array(y)
             try Task.checkCancellation()
             serviceMS += milliseconds(.now - start)
-            publish(state, status.decision, for: key, declined: status.declined)
+            publish(state, decision, for: key, declined: status.declined)
+            if state.position == limit { await finishOpen() }
             if key.expectedSteps > 0 && state.position == key.shape[0] + key.expectedSteps {
                 // A sum of completed service intervals excludes user think time.
                 // There is no contiguous power window for an interactive call.
@@ -144,21 +179,36 @@ public actor GraphSession {
             }
             return output
         } catch {
-            if !state.valid || state.position != status.position { clear() }
+            if !state.valid || state.position != status.position {
+                let failed = progress.moves > 0 ? tracked : nil
+                clear()
+                if let failed, !(error is CancellationError) { await engine.openRouting?.decline(failed) }
+            }
             await engine.executionFailed(
-                error, decision: status.decision, for: key, scope: .session(capacity: state.capacity))
+                error, decision: decision, for: key, scope: .session(capacity: state.capacity))
             throw error
         }
     }
 
+    private func finishOpen() async {
+        guard let key = tracked, let status else { return }
+        tracked = nil
+        await engine.openRouting?.finish(key, steps: status.position - key.request.shape[0], progress: progress)
+    }
+
     private func clear() {
+        tracked = nil
+        progress = OpenProgress()
         active = nil
         status = nil
         serviceMS = 0
     }
 
-    public func reset() throws {
+    public func reset() async throws {
         guard !busy else { throw AdmissionFailure.busy }
+        busy = true
+        defer { busy = false }
+        await finishOpen()
         clear()
     }
 }

@@ -7,12 +7,16 @@ public struct BoundRoute<Input: Sendable, Output: Sendable>: Sendable {
     public let run: @Sendable (Input) async throws -> Output
     // Diagnostics travel with this invocation, even if a different request
     // finishes while this actor is suspended. Never store "last run" counters.
-    let reported: @Sendable (Input) async throws -> (output: Output, residency: TensorResidency?)
+    private let operation: @Sendable (Input, OpenRouting?) async throws -> (Output, TensorResidency?)
+
+    func reported(_ input: Input, policy: OpenRouting? = nil) async throws -> (output: Output, residency: TensorResidency?) {
+        try await operation(input, policy)
+    }
 
     public init(setupMS: Double = 0, run: @escaping @Sendable (Input) async throws -> Output) {
         self.setupMS = setupMS
         self.run = run
-        self.reported = { input in (try await run(input), nil) }
+        self.operation = { input, _ in (try await run(input), nil) }
     }
 
     init(
@@ -20,13 +24,22 @@ public struct BoundRoute<Input: Sendable, Output: Sendable>: Sendable {
         operation: @escaping @Sendable (Input) async throws -> (output: Output, residency: TensorResidency?)
     ) {
         setupMS = reportingSetupMS
-        reported = operation
+        self.operation = { input, _ in try await operation(input) }
         run = { input in try await operation(input).output }
+    }
+
+    init(
+        adaptiveSetupMS: Double,
+        operation: @escaping @Sendable (Input, OpenRouting?) async throws -> (Output, TensorResidency?)
+    ) {
+        setupMS = adaptiveSetupMS
+        self.operation = operation
+        run = { input in try await operation(input, nil).0 }
     }
 }
 
 /// A workload supplies legal routes and owns all model-specific interpretation.
-/// A route is pinned from the first state write through the final output fence.
+/// State stays with its owner unless a qualified transfer completes at a step boundary.
 public protocol Workload: Sendable {
     associatedtype Input: Sendable
     associatedtype Output: Sendable
@@ -132,6 +145,7 @@ public actor Engine<Model: Workload> {
     private var repeated: (request: RequestClass, count: Int)?
     private var scheduler: Scheduler
     private let coldRouter: ColdStartRouter?
+    nonisolated let openRouting: OpenRouting?
     private let resources: @Sendable () -> Resources
     private let meter: CumulativeEnergyMeter?
     private let sharedPower: Calibrator.Meter?
@@ -180,8 +194,10 @@ public actor Engine<Model: Workload> {
             let source = model as? any ColdStartSource
         {
             coldRouter = ColdStartRouter(source, resources: resources)
+            openRouting = source is any TransitionModel ? OpenRouting(resources: resources) : nil
         } else {
             coldRouter = nil
+            openRouting = nil
         }
         scheduler = try Scheduler(
             identity: model.identity, baseline: model.baseline,
@@ -291,6 +307,7 @@ public actor Engine<Model: Workload> {
                         estimatedMS: nil, estimatedMJ: nil)
                     fallback.coldStart = cold.coldStart
                     fallback.coldStatus = .declined
+                    fallback.programTrial = cold.programTrial
                     return (fallback, binding, declined)
                 }
             }
@@ -371,12 +388,13 @@ public actor Engine<Model: Workload> {
         }
         let candidates = await model.available(for: request)
         let workload = self.model
-        let (decision, bound, declined) = try await select(
+        let (initial, bound, declined) = try await select(
             request, goal: goal, live: live, candidates: candidates
         ) { id in
             try await workload.bind(request, route: id, resources: live)
         }
         try Task.checkCancellation()
+        var decision = initial
         let ready = ContinuousClock.now
         let before = meter?()
         let windowStart =
@@ -385,7 +403,12 @@ public actor Engine<Model: Workload> {
         let result: Model.Output
         let residency: TensorResidency?
         do {
-            (result, residency) = try await bound.reported(input)
+            let adaptive = decision.route == model.baseline
+                && (decision.coldStatus == .reference || decision.coldStatus == .awaitingReuse)
+            (result, residency) = try await bound.reported(input, policy: adaptive ? openRouting : nil)
+            if let generation = result as? Generation, !generation.transfers.isEmpty {
+                decision.transfers = generation.transfers
+            }
         } catch {
             await executionFailed(error, decision: decision, for: request)
             throw error
@@ -412,7 +435,8 @@ public actor Engine<Model: Workload> {
         }
         recordCompletion(decision, for: request)
         if decision.coldStatus != nil {
-            await coldRouter?.observe(decision, for: request, ms: executionMS, completedSteps: work?.units)
+            await coldRouter?.observe(
+                decision, for: request, ms: executionMS, work: work, routingMS: (result as? Generation)?.routingMS ?? 0)
         }
         completedRequest = true
         if let completedReference, decision.route == model.baseline,

@@ -232,3 +232,53 @@ extension StreamBinding {
         return (try Matrix(rows: count, columns: first.columns, elements), state.traffic)
     }
 }
+
+extension StreamState {
+    /// The source remains authoritative until the caller publishes the
+    /// return value. A failed transfer never mutates the source.
+    func transferred(_ layout: KVTransfer, to target: StreamBinding) throws -> StreamState {
+        guard let metal = binding.metal, target.owner == binding.owner, target.capacity == capacity,
+            target.growthLimit == binding.growthLimit, target.schema == binding.schema,
+            binding.placement.storage != target.placement.storage else { throw AdmissionFailure.unavailable }
+        var result = try target.makeState()
+        let upload = target.placement.storage == .privateMetal
+        let device = upload ? result.buffers : buffers
+        let staging = try metal.buffer(layout.bytes)
+        for part in layout.planes {
+            guard let memory = device[part.name], memory.length / 2 >= part.stride,
+                memory.device === metal.device else { throw AdmissionFailure.unavailable }
+            if upload {
+                guard let page = pages[part.name] else { throw AdmissionFailure.unavailable }
+                try page.pack(into: staging, offset: part.offset, position: position)
+            }
+        }
+        try Task.checkCancellation()
+        let command = try metal.commandBuffer()
+        guard let blit = command.makeBlitCommandEncoder() else { throw AdmissionFailure.unavailable }
+        for part in layout.planes {
+            let memory = device[part.name]!
+            for plane in 0..<2 {
+                let shared = part.offset + plane * part.bytes
+                let local = plane * part.stride
+                blit.copy(
+                    from: upload ? staging : memory, sourceOffset: upload ? shared : local,
+                    to: upload ? memory : staging, destinationOffset: upload ? local : shared, size: part.bytes)
+            }
+        }
+        blit.endEncoding()
+        try metal.finish(command)
+        try Task.checkCancellation()
+        if !upload {
+            for part in layout.planes {
+                guard let page = result.pages[part.name] else { throw AdmissionFailure.unavailable }
+                try page.unpack(from: staging, offset: part.offset, position: position)
+            }
+        }
+        result.position = position
+        result.growths = growths
+        result.stateCopyBytes = stateCopyBytes
+        result.traffic = traffic
+        result.traffic.sequenceSubmissions += 1
+        return result
+    }
+}

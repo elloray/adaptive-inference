@@ -123,8 +123,10 @@ output. A receipt still contains timing, shape, route and machine class.
 4. In dynamic mode the scheduler can respond to resource changes, admission
    failures and sustained observed regressions. For mixed shapes it can
    [keep devices in use](docs/API.md#consecutive-requests-with-different-shapes)
-   when a qualified resident option is competitive. A stateful sequence stays
-   on its owner. An explicit device failure is surfaced to the caller.
+   when a qualified resident option is competitive. An interactive Core AI
+   session keeps its original owner. Eligible [open KV streams](docs/STREAMING.md#adapting-to-an-unknown-horizon)
+   may transfer state between completed steps. An explicit device failure
+   is surfaced to the caller.
    Workload adapters can separate extra completed work from slower service.
    [Live energy feedback](docs/API.md#when-a-power-sample-spans-many-requests)
    accepts a reliable cumulative meter, or a chip-power reader for sustained
@@ -136,10 +138,11 @@ That step can take minutes. Prepare when idle, or use `learning: .disabled`
 for a deadline-sensitive load. Without samples the first call uses the
 reference. Visible graphs can then use the [cold-start policy](docs/EDITABLE.md#placement-without-a-timing-plan).
 [Sequence forecasts](docs/STREAMING.md#forecasting-a-fresh-sequence) include
-state residency, phase-specific transfers and synchronization. Compiled Core AI
-functions expose boundary costs only and retain the reference without qualification.
-One admission may pay for generated numerical checks. Disabled learning
-skips these checks and automatic calibration.
+state residency, phase-specific transfers and synchronization. For eligible
+[Core AI functions](docs/STREAMING.md#program-selection-without-samples),
+repeated calls can trigger a bounded comparison of device preferences on
+generated inputs. These checks can delay the triggering call. Disabled
+learning skips these checks and automatic calibration.
 Recording real requests requires explicit application opt-in. The CLI
 never records requests for learning. An application can also supply its
 own plan or run explicit calibration.

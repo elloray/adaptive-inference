@@ -72,7 +72,8 @@ public struct CoreWorkload: Workload {
     }
     public let summary: ProgramSummary
     public let sequenceContract: SequenceSession.Contract?
-    private let declared: NativeSequence?
+    let declared: NativeSequence?
+    let exploration: ProgramSearch?
     private let handles: [String: Program]
     let composedEntry: String?
     private let paths: [String: GraphPipeline]
@@ -98,7 +99,7 @@ public struct CoreWorkload: Workload {
     init(
         _ asset: Artifact, topology: ProgramTopology,
         preferences: Set<Preference>, optional: Set<Preference>, store: ProgramStore?,
-        certified: [RequestClass: Set<String>]?, stateBudget: MemoryBudget? = nil
+        certified: [RequestClass: Set<String>]?, stateBudget: MemoryBudget? = nil, explore: Bool = false
     ) async throws {
         try asset.verify()
         try require(!preferences.isEmpty, "no model preferences")
@@ -114,6 +115,8 @@ public struct CoreWorkload: Workload {
         var failures = [String: String]()
         var details = [String: ProgramLoading]()
         let pool = try store ?? ProgramStore()
+        exploration = explore && !asset.summary.hasMutableSliceUpdate
+            ? ProgramSearch(asset: asset, store: pool) : nil
         for unit in preferences.sorted(by: { $0.rawValue < $1.rawValue }) {
             do {
                 try asset.summary.checkRecurrent(on: unit)
@@ -200,6 +203,12 @@ public struct CoreWorkload: Workload {
     public func bind(_ request: RequestClass, route: String, resources: Resources) async throws
         -> BoundRoute<FunctionInput, [String: NDArray]>
     {
+        if let exploration, !resident.contains(route) {
+            guard let target = await exploration.target(route, for: request) else {
+                throw AdmissionFailure.unavailable
+            }
+            return try target.bind(model: self, request: request, resources: resources)
+        }
         try await admit(request, route: route, resources: resources)
         if request.phase == NativeSequence.phase {
             guard let declared, let program = handles[route] else { throw AdmissionFailure.unavailable }
@@ -318,9 +327,15 @@ extension Adaptive {
                 }
             }
             let optional = units.contains(topology.baseline) ? units.subtracting([topology.baseline]) : []
+            let explore: Bool
+            if case .dynamic = mode, setup.source == .baseline, case .bundled = options.learning {
+                explore = true
+            } else {
+                explore = false
+            }
             let model = try await CoreWorkload(
                 artifact, topology: topology, preferences: units, optional: optional,
-                store: store, certified: certified, stateBudget: options.stateBudget)
+                store: store, certified: certified, stateBudget: options.stateBudget, explore: explore)
             return try .graph(
                 setup.start(model, goal: goal, mode: mode, options: options, sample: LearningSample.graph))
         }

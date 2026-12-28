@@ -244,8 +244,8 @@ enum ProgramCosts {
     }
 }
 
-/// No synthetic bindings can be inferred from a compiled function's ABI.
-/// Only model-supplied or explicitly authorized calibration can promote it.
+/// Descriptors alone cannot qualify hidden computation. Eligible standalone
+/// assets have a separate, bounded ProgramSearch outside this forecast.
 protocol OpaqueColdSource: ColdStartSource {}
 
 extension OpaqueColdSource {

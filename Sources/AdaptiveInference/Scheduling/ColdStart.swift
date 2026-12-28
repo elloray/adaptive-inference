@@ -9,6 +9,7 @@ public enum ColdStartStatus: String, Codable, Sendable {
 enum ColdScope: Hashable, Sendable {
     case request
     case session(capacity: Int?)
+    case generation(predicted: Int)
 }
 
 struct ColdSnapshot: Sendable {
@@ -77,6 +78,7 @@ struct ColdHistory: Sendable {
     }
 
     mutating func admit(_ name: String) {
+        guard admitted != name else { return }
         admitted = name
         recent.removeAll()
     }
@@ -119,6 +121,9 @@ actor ColdStartRouter {
     private struct Entry {
         var cached: ColdCosts?
         var history = ColdHistory()
+        var lengths = ContinuationHistory()
+        var normalization: Int?
+        var programTrial: ProgramTrial?
     }
     private var entries = [Key: Entry]()
     private var order = [Key]()
@@ -138,8 +143,14 @@ actor ColdStartRouter {
         let key = Key(request: request, scope: scope)
         // Cache structural work only. The source refreshes the admission
         // footprint and warm components before every decision.
+        let planning: ColdScope
+        if source is TextWorkload, let expected = entries[key]?.lengths.remaining(after: 0) {
+            planning = .generation(predicted: min(expected, request.expectedSteps))
+        } else {
+            planning = scope
+        }
         guard let snapshot = try? await source.coldSnapshot(
-            request, scope: scope, resources: resources, cached: entries[key]?.cached)
+            request, scope: planning, resources: resources, cached: entries[key]?.cached)
         else { return nil }
         try Task.checkCancellation()
         if entries[key] == nil {
@@ -160,8 +171,11 @@ actor ColdStartRouter {
             resources: resources, uses: max(1, history.completed), excluding: excluded)
         else { return nil }
         let proposal = estimate.recommendation
-        func decision(_ status: ColdStartStatus, _ reason: String) -> Decision {
-            let actual = status == .admitted ? proposal.route : source.baseline
+        var programTrial = entries[key]?.programTrial
+        func decision(
+            _ status: ColdStartStatus, _ reason: String, programRoute: String? = nil
+        ) -> Decision {
+            let actual = status == .admitted ? (programRoute ?? proposal.route) : source.baseline
             let prefix = goal == .performance ? "" : "power uncalibrated, using latency policy. "
             var result = Decision(
                 route: actual, requested: goal, objective: .performance, calibrated: false,
@@ -169,6 +183,7 @@ actor ColdStartRouter {
                 estimatedMS: nil, estimatedMJ: nil)
             result.coldStart = estimate
             result.coldStatus = status
+            result.programTrial = programTrial
             return result
         }
         if let status = history.declined {
@@ -180,6 +195,45 @@ actor ColdStartRouter {
             || resources.lowPower != source.identity.hardware.lowPower
         {
             return decision(.constrained, "resource limits or power conditions preclude speculation")
+        }
+        if let model = source as? CoreWorkload, let search = model.exploration {
+            if programTrial == nil {
+                guard history.reference.count >= 3, history.completed >= 3 else {
+                    return decision(.awaitingReuse, "reference until repeated requests warrant a program comparison")
+                }
+                guard pending == nil else { return decision(.checking, "another comparison is in progress") }
+                guard checks < 8 else { return decision(.constrained, "automatic comparison budget exhausted") }
+                pending = key
+                checks += 1
+                defer { pending = nil }
+                do {
+                    let result = try await search.compare(
+                        model, key: request, forecast: estimate, resources: resources, current: readResources)
+                    try Task.checkCancellation()
+                    entries[key]?.programTrial = result
+                    programTrial = result
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try Task.checkCancellation()
+                    entries[key]?.history.decline(.declined)
+                    return decision(.declined, "unsupported generated inputs or unsuccessful program comparison")
+                }
+            }
+            guard let trial = programTrial, let target = trial.selected,
+                let minimum = trial.minimumUses else {
+                return decision(.reference, "no stable program advantage after comparison")
+            }
+            let current = readResources()
+            guard current.permitsExploration(on: model.identity.hardware),
+                estimate.reference.peakBytes <= current.available / 4 else {
+                return decision(.constrained, "resources changed after program comparison")
+            }
+            guard history.completed >= minimum else {
+                return decision(.awaitingReuse, "estimated reuse does not yet cover specialization and comparison")
+            }
+            entries[key]?.history.admit(target)
+            return decision(.admitted, "program passed generated comparisons and reuse gate", programRoute: target)
         }
         guard proposal.route != source.baseline else {
             return decision(.reference, estimate.reason)
@@ -208,7 +262,7 @@ actor ColdStartRouter {
             guard current.thermal < 2, current.pressure == 1, !current.lowPower,
                 current.powerSource == resources.powerSource, current.available >= proposal.peakBytes,
                 let refreshed = try? await source.coldSnapshot(
-                    request, scope: scope, resources: current, cached: entries[key]?.cached),
+                    request, scope: planning, resources: current, cached: entries[key]?.cached),
                 refreshed.resident.contains(proposal.route)
             else {
                 try Task.checkCancellation()
@@ -228,16 +282,29 @@ actor ColdStartRouter {
 
     func observe(
         _ decision: Decision, for request: RequestClass, ms: Double, scope: ColdScope = .request,
-        completedSteps: Int? = nil
+        work: VariableWork? = nil, routingMS: Double = 0
     ) {
         guard let status = decision.coldStatus, request.phase != StreamCompiler.openPhase else { return }
-        // A stop token can shorten generation. Do not mix incomplete
-        // sequences with the service time or reuse count of a full horizon.
-        if request.phase == "generation", (completedSteps ?? 0) != request.expectedSteps { return }
         let key = Key(request: request, scope: scope)
         let comparable = status == .admitted || status == .reference || status == .awaitingReuse
+        var service = ms
+        if source is TextWorkload, request.expectedSteps > 0 {
+            guard comparable, var entry = entries[key] else { return }
+            entry.lengths.record(work?.units ?? 0)
+            if entry.normalization == nil, let n = entry.lengths.remaining(after: 0), n > 0 {
+                entry.normalization = n
+            }
+            entries[key] = entry
+            // Compare fixed work plus a common number of steps. A first
+            // token stop informs the horizon but supplies no decode rate.
+            guard decision.transfers == nil, let work, let n = entry.normalization,
+                work.elapsedMS <= ms, routingMS >= 0, routingMS < work.elapsedMS else { return }
+            // Keep the full cost in the receipt. A one-off routing probe
+            // must not inflate the relative cost of the reference decoder.
+            service = ms - work.elapsedMS + Double(n) * (work.elapsedMS - routingMS) / Double(work.units)
+        }
         entries[key]?.history.observe(
-            route: decision.route, baseline: source.baseline, ms: ms, comparable: comparable)
+            route: decision.route, baseline: source.baseline, ms: service, comparable: comparable)
     }
 
     func failed(_ request: RequestClass, route: String, scope: ColdScope = .request) {

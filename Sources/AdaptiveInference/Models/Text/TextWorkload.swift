@@ -15,6 +15,9 @@ public struct Generation: Sendable {
     public let prefillMS: Double
     public let decodeMS: [Double]
     public let residency: TensorResidency?
+    public let transfers: [ContinuationDecision]
+    public let continuation: ContinuationDecision?
+    public let routingMS: Double
 }
 
 public struct TextWorkload: Workload {
@@ -198,9 +201,9 @@ public struct TextWorkload: Workload {
         -> BoundRoute<Prompt, Generation>
     {
         let prepared = try await prepare(request, route: route, resources: resources)
-        return BoundRoute(reportingSetupMS: prepared.binding?.setupMS ?? 0) { input in
+        return BoundRoute(adaptiveSetupMS: prepared.binding?.setupMS ?? 0) { input, policy in
             guard try self.classify(input) == request else { throw AdaptiveError("wrong generation class") }
-            let result = try await self.generate(input, prepared, compareLogits: false)
+            let result = try await self.generate(input, prepared, compareLogits: false, policy: policy)
             return (result, result.residency)
         }
     }
@@ -241,7 +244,8 @@ public struct TextWorkload: Workload {
     }
 
     private func generate(
-        _ input: Prompt, _ prepared: Prepared, compareLogits: Bool, probeFullHorizon: Bool = false
+        _ input: Prompt, _ prepared: Prepared, compareLogits: Bool, probeFullHorizon: Bool = false,
+        policy: OpenRouting? = nil
     ) async throws -> Generation {
         let start = ContinuousClock.now
         let cached: TextSession?, exported: TextProgramSession?, lease: MemoryBudget.Reservation?
@@ -280,6 +284,17 @@ public struct TextWorkload: Workload {
         }
         defer { withExtendedLifetime(lease) {} }
         let first = milliseconds(.now - start)
+        var progress = OpenProgress()
+        var routingMS = 0.0
+        let liveKey: OpenRouting.Key?
+        if policy != nil, let state = stream, state.binding.placement.route.id == "host",
+            KVTransfer.supports(streaming.schema), input.maximum > 1 {
+            liveKey = OpenRouting.Key(
+                request: RequestClass(StreamCompiler.openPhase, shape: [input.tokens.count, model.width]),
+                limit: state.capacity)
+        } else {
+            liveKey = nil
+        }
         var output = [Int](), times = [Double]()
         for i in 0..<input.maximum {
             try Task.checkCancellation()
@@ -302,9 +317,24 @@ public struct TextWorkload: Workload {
             let tick = ContinuousClock.now
             if compareLogits { context.append(token) }
             if var state = stream {
-                let hidden = try await state.append(model.embed([token]))
-                logits = try model.logits(hidden)
-                stream = state
+                if let policy, let liveKey, !progress.stopped, progress.moves < 2, i >= progress.nextCheck {
+                    let check = ContinuousClock.now
+                    (state, progress) = try await policy.reconsider(liveKey, model: self, state: state, progress: progress)
+                    routingMS += milliseconds(.now - check)
+                }
+                let row = try model.embed([token])
+                let before = ContinuousClock.now
+                do {
+                    let hidden = try await state.append(row)
+                    if liveKey != nil { progress.completed(ms: milliseconds(.now - before)) }
+                    logits = try model.logits(hidden)
+                    stream = state
+                } catch {
+                    if progress.moves > 0, let liveKey, !(error is CancellationError) {
+                        await policy?.decline(liveKey)
+                    }
+                    throw error
+                }
             } else if let cached {
                 logits = try await cached.decode(token)
             } else if let exported {
@@ -315,8 +345,11 @@ public struct TextWorkload: Workload {
             }
             times.append(milliseconds(.now - tick))
         }
-        return try Generation(
-            tokens: output, text: model.text(output), prefillMS: first, decodeMS: times, residency: stream?.traffic)
+        let text = try model.text(output)
+        if let liveKey { await policy?.finish(liveKey, steps: times.count, progress: progress) }
+        return Generation(
+            tokens: output, text: text, prefillMS: first, decodeMS: times, residency: stream?.traffic,
+            transfers: progress.transfers, continuation: progress.last, routingMS: routingMS)
     }
 }
 
@@ -324,7 +357,7 @@ extension TextWorkload: ColdStartSource {
     func coldSnapshot(
         _ request: RequestClass, scope: ColdScope, resources: Resources, cached: ColdCosts?
     ) async throws -> ColdSnapshot {
-        guard scope == .request, let key = streamKey(request) else { throw AdmissionFailure.unavailable }
+        guard let key = streamKey(request) else { throw AdmissionFailure.unavailable }
         var snapshot = try await streaming.forecast(
             key, scope: scope, hardware: identity.hardware, resources: resources,
             baseline: baseline, forms: graphExecutions, vocabulary: model.vocabSize, cached: cached)
@@ -365,5 +398,69 @@ extension TextWorkload: ColdStartSource {
             let prompt = Prompt(tokens, maximum: key.expectedSteps + 1)
             _ = try await generate(prompt, candidate, compareLogits: true, probeFullHorizon: true)
         }
+    }
+}
+
+extension TextWorkload: TransitionModel {
+    var transitionCompiler: StreamCompiler? { streaming }
+
+    func probeTransition(
+        _ request: RequestClass, route: String, capacity: Int, resources: Resources
+    ) async throws -> TransitionRates {
+        let start = ContinuousClock.now
+        guard streaming.accepts(request), request.phase == StreamCompiler.openPhase,
+            route == streaming.continuationTarget else { throw AdmissionFailure.unavailable }
+        let prompt = request.shape[0]
+        let rows = prompt + TransitionSamples.steps
+        let head = try product([model.vocabSize, 8])
+        let limit = min(64 << 20, resources.available / 4)
+        guard rows <= capacity, rows <= 8192, head < limit,
+            let spec = try? streaming.footprint(
+                request, route: route, capacity: capacity, resources: resources, interface: .session),
+            spec.peak <= resources.available / 3,
+            UInt64(spec.peak) <= (identity.hardware.metalWorkingSet ?? 0)
+        else { throw AdmissionFailure.insufficientMemory }
+        try checkEager(rows: rows, available: limit - head, fused: false)
+        let cost = try streaming.program.analyze(rows: rows)
+        let macs = cost.multiplyAccumulates.values.reduce(0.0, { $0 + Double($1) })
+        guard macs * Double(TransitionSamples.steps + 1) <= 4_294_967_296 else {
+            throw AdmissionFailure.unavailable
+        }
+        let local = try await streaming.bind(request, route: "host", capacity: capacity, resources: resources)
+        _ = try await streaming.bind(request, route: route, capacity: capacity, resources: resources)
+        var samples = TransitionSamples()
+        for pass in 0..<2 {
+            try Task.checkCancellation()
+            var seed: UInt64 = pass == 0 ? 45_017 : 389_219
+            let tokens = (0..<prompt).map { _ in
+                seed = seed &* 6_364_136_223_846_793_005 &+ 1
+                return Int((seed >> 32) % UInt64(model.vocabSize))
+            }
+            var context = tokens
+            var state = try local.makeState()
+            let hidden = try await state.prefillLast { [model] range in try model.embed(Array(tokens[range])) }
+            func check(_ prediction: Matrix) throws -> Int {
+                let logits = try model.logits(prediction)
+                let truth = try model.step(context, at: 0, pages: nil, on: .cpu, fused: false)
+                func greedy(_ x: Matrix) -> Int? {
+                    x.elements.indices.max { x.elements[$0] < x.elements[$1] }
+                }
+                guard try logits.relativeError(to: truth) < 0.005,
+                    let id = greedy(logits), id == greedy(truth) else {
+                    throw AdaptiveError("state transfer changed logits or greedy token")
+                }
+                return id
+            }
+            var token = try check(hidden)
+            try await samples.measure(
+                compiler: streaming, initial: state, request: request, route: route, resources: resources,
+                inputs: { _ in
+                    context.append(token)
+                    return try model.embed([token])
+                },
+                verify: { _, result in token = try check(result) })
+        }
+        return try samples.rates(
+            route: route, schema: streaming.schema, prompt: prompt, capacity: capacity, start: start)
     }
 }

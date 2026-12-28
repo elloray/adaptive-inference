@@ -323,6 +323,11 @@ public struct Decision: Codable, Sendable {
     /// estimatedMJ. The actual route can remain the reference during admission.
     public internal(set) var coldStart: ColdStartEstimate? = nil
     public internal(set) var coldStatus: ColdStartStatus? = nil
+    /// Generated comparisons on the current host. Never plan evidence.
+    public internal(set) var programTrial: ProgramTrial? = nil
+    /// The route on a generation receipt describes admission. Committed
+    /// changes of state owner follow in execution order.
+    public internal(set) var transfers: [ContinuationDecision]? = nil
     /// Estimated cost covers this sample distribution, not a known future length.
     public internal(set) var continuationMix: Calibration.ContinuationMix? = nil
 

@@ -158,9 +158,10 @@ struct ColdCosts: Sendable {
     /// The router keys the table by workload, request and interface.
     /// At a fixed capacity, changing the command batching limit also
     /// changes peak bytes. Both must match to reuse submission counts.
-    func streamBill(route: String, footprint: StreamCompiler.Footprint) -> Bill? {
+    func streamBill(route: String, footprint: StreamCompiler.Footprint, steps: Int) -> Bill? {
         bills.first {
             $0.route == route && $0.state?.capacity == footprint.capacity && $0.peak == footprint.peak
+                && ($0.state?.decodeSteps ?? 0) == steps
         }
     }
 
