@@ -67,21 +67,26 @@ struct ProgramPhase: Sendable {
     let traffic: ProgramTransport
     let comparison: ProgramTrial.PhaseComparison
 
-    /// Take the lower continuation quantile. Short or infrequently repeated
-    /// runs cannot pay for an unobserved tail.
-    func fits(_ frames: [ProgramStepShape], room: Int) -> Bool {
-        guard frames.count >= 2,
-            let a = try? bridge.original.statePeak(frames), let b = try? bridge.alternate.statePeak(frames),
-            max(a, b) <= room,
-            let prompt = try? bridge.original.resolving(frames[0].state, decoding: false),
-            let target = try? bridge.alternate.resolving(frames[0].state, decoding: false),
-            let next = try? bridge.alternate.resolving(
-                frames[1].state, decoding: true, previous: target.live),
-            prompt.bytes <= room, traffic.additional <= room - prompt.bytes else { return false }
-        let remaining = room - prompt.bytes - traffic.additional
-        return max(next.live.feedback, target.live.feedback) <= remaining
+    /// Compute the descriptor lower bound once during qualification. Live
+    /// preparation checks actual padding and atomically acquires each lease.
+    let requiredBytes: Int
+
+    static func minimumPeak(
+        _ bridge: ProgramTransfer, traffic: ProgramTransport, frames: [ProgramStepShape]
+    ) throws -> Int {
+        guard frames.count >= 2 else { throw AdmissionFailure.unavailable }
+        let a = try bridge.original.statePeak(frames), b = try bridge.alternate.statePeak(frames)
+        let prompt = try bridge.original.resolving(frames[0].state, decoding: false)
+        let target = try bridge.alternate.resolving(frames[0].state, decoding: false)
+        let next = try bridge.alternate.resolving(frames[1].state, decoding: true, previous: target.live)
+        let write = max(next.live.feedback, target.live.feedback)
+        guard traffic.additional >= 0, traffic.additional <= Int.max - prompt.bytes,
+            write <= Int.max - prompt.bytes - traffic.additional else { throw AdmissionFailure.insufficientMemory }
+        return max(a, b, prompt.bytes + traffic.additional + write)
     }
 
+    /// Take the lower continuation quantile. Short or infrequently repeated
+    /// runs cannot pay for an unobserved tail.
     func offer(steps: Int?, uses: Int, preparation: Double, observedMS: Double?) -> ContinuationDecision? {
         let rate = comparison
         guard let minimum = rate.minimumUses, uses >= minimum, let steps, steps >= rate.steps else { return nil }
@@ -112,6 +117,7 @@ extension ProgramRouting {
             frame.owner === phase.bridge.reference, let shape, plan.input(after: 1) == shape,
             plan.state(after: 0) == frame.placement.live.shapes,
             let record = history.read(trace.key), record.declined == nil, record.phaseLosses < 2,
+            record.plan?.qualification == plan.qualification,
             let offer = phase.offer(
                 steps: record.lengths.remaining(after: 0, nextRequested: true),
                 uses: record.lengths.projectedUses(after: 0), preparation: plan.trial.preparationAndChecksMS,
@@ -122,7 +128,7 @@ extension ProgramRouting {
         let budget = phase.bridge.budget
         let room = budget.limit - max(0, budget.reserved - frame.placement.bytes)
         guard live.permitsExploration(on: model.identity.hardware),
-            phase.fits(plan.frames, room: min(room, live.available / 4)) else {
+            phase.requiredBytes <= min(room, live.available / 4) else {
             trace.reason = "insufficient headroom at the phase boundary"
             trace.progress.last?.reason = trace.reason
             return frame

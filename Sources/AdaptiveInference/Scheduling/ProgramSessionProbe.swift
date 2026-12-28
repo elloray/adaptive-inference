@@ -301,10 +301,13 @@ extension ProgramSearch {
         var measured: SequenceProbe.Handoff?
         // A whole-session win does not authorize moving live state. Even
         // a slow starter can qualify as a faster continuation specialist.
+        // Screen an uninterrupted control and one live session. The actual
+        // handoff reserves only the nonshared groups and a successor write.
+        let room = budget.remaining
         if let next = best(decode: true) ?? winner, let candidate = programs[next],
             let peak = peaks[next], issues[next.rawValue] == nil, steps >= 3,
-            max(peak, stateBytes) <= comparisonLimit, stateBytes <= budget.remaining / 2,
-            peak <= budget.remaining - 2 * stateBytes {
+            max(peak, stateBytes) <= comparisonLimit, stateBytes <= room,
+            max(peak, stateBytes) <= room - stateBytes {
             do {
                 let bridge = try ProgramTransfer(
                     reference: reference, candidate: candidate, contract: key.contract,
@@ -335,7 +338,7 @@ extension ProgramSearch {
             do {
                 let room = budget.remaining
                 guard max(a, b, stateBytes) <= comparisonLimit, stateBytes <= room,
-                    a <= room - stateBytes, b <= room - stateBytes - a else {
+                    max(a, b) <= room - stateBytes else {
                     throw AdmissionFailure.insufficientMemory
                 }
                 let transfer = try ProgramTransfer(

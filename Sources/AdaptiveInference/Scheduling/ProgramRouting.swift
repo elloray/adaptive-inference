@@ -66,7 +66,7 @@ struct ProgramRouting: Sendable {
                 preparation: plan.trial.preparationAndChecksMS, observedMS: entry.phaseMoveMS) != nil {
             let live = resources()
             if live.permitsExploration(on: model.identity.hardware),
-                phase.fits(plan.frames, room: min(model.stateBudget.remaining, live.available / 4)) {
+                phase.requiredBytes <= min(model.stateBudget.remaining, live.available / 4) {
                 var ready = opening(
                     .admitted, "verified first entry, waiting for a matching decode", on: phase.bridge.original)
                 ready.1?.phasePending = true
@@ -140,7 +140,8 @@ struct ProgramRouting: Sendable {
         let analysis = ContinuousClock.now
         let outbound = frame.owner === link.reference
         guard outbound || frame.owner === link.candidate,
-            let evidence = history.read(trace.key), !outbound || evidence.declined == nil,
+            let evidence = history.read(trace.key), evidence.plan?.qualification == plan.qualification,
+            !outbound || evidence.declined == nil,
             let likely = evidence.lengths.remaining(after: done, nextRequested: true),
             let bytes = try? link.liveBytes(frame.placement),
             plan.state(after: done) == frame.placement.live.shapes else { return frame }

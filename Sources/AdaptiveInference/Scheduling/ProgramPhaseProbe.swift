@@ -16,7 +16,7 @@ struct ProgramPhaseProbe: Sendable {
         let bridge: ProgramTransfer
         let traffic: ProgramTransport
         let totalMS, controlMS, handoffMS: Double
-        let rounds: Int
+        let rounds, requiredBytes: Int
 
         func phase(steps: Int, preparation: Double) -> ProgramPhase {
             let minimum = ProgramTrial.PhaseComparison.uses(
@@ -27,7 +27,8 @@ struct ProgramPhaseProbe: Sendable {
                     first: pair.prompt, continuation: pair.decode, control: pair.control,
                     steps: steps, rounds: rounds, totalMS: totalMS,
                     controlMS: controlMS, handoffMS: handoffMS, forwardedBytes: traffic.forwarded,
-                    copiedBytes: traffic.copied, additionalStateBytes: traffic.additional, minimumUses: minimum))
+                    copiedBytes: traffic.copied, additionalStateBytes: traffic.additional, minimumUses: minimum),
+                requiredBytes: requiredBytes)
         }
     }
 
@@ -51,11 +52,17 @@ struct ProgramPhaseProbe: Sendable {
         let verified = try await sequence(start + 1).verify(
             reference: reference, startingOn: bridge.reference, budget: budget,
             phase: bridge, current: current, check: check)
-        guard let transport = verified.outbound else { throw AdmissionFailure.unavailable }
+        let second = try await sequence(start + 2).verify(
+            reference: reference, startingOn: bridge.reference, budget: budget,
+            phase: bridge, current: current, check: check)
+        guard let transport = verified.outbound, second.outbound == transport else {
+            throw AdmissionFailure.unavailable
+        }
+        let required = try ProgramPhase.minimumPeak(bridge, traffic: transport, frames: frames)
         var whole = [Double](), split = [Double](), fence = 0.0
         for round in 0..<rounds {
             try check()
-            let sample = try sequence(start + 2 + round)
+            let sample = try sequence(start + 3 + round)
             // Alternate order. Do not retain both measured executions'
             // state or reuse either measurement as the numerical oracle.
             let (_, truth) = try await sample.measure(reference, budget: budget, current: current, check: check)
@@ -78,7 +85,7 @@ struct ProgramPhaseProbe: Sendable {
         }
         return Result(
             pair: pair, bridge: bridge, traffic: transport, totalMS: median(split),
-            controlMS: median(whole), handoffMS: fence, rounds: rounds)
+            controlMS: median(whole), handoffMS: fence, rounds: rounds, requiredBytes: required)
     }
 
     enum PhaseRejection: Error { case noGain }

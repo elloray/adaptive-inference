@@ -56,6 +56,7 @@ struct ProgramStepShape: Sendable, Equatable {
 }
 
 struct ProgramStreamPlan: Sendable {
+    let qualification = UUID()
     let trial: ProgramTrial
     let frames: [ProgramStepShape]
     let fresh: ProgramPlacement?
@@ -211,6 +212,10 @@ final class ProgramHistory: Sendable {
             guard var entry = book.entries[key], entry.declined == nil, entry.plan == nil,
                 entry.probeFrames == plan.frames else { return }
             entry.plan = plan
+            entry.phaseMoveMS = nil
+            entry.phaseLosses = 0
+            entry.uploadMS = nil
+            entry.downloadMS = nil
             book.entries[key] = entry
         }
     }
@@ -249,6 +254,10 @@ final class ProgramHistory: Sendable {
                 entry.plan = nil
             }
             let progress = trace.progress
+            // A prompt alone informs the length distribution. It says
+            // nothing about the latency of a continuation never requested.
+            if trace.phasePending && trace.steps == 0 { return }
+            if let plan = trace.plan, plan.qualification != entry.plan?.qualification { return }
             if trace.initial == reference && progress.moves == 0 {
                 if trace.steps > 0 {
                     entry.reference.append((prefillMS, trace.decodeMS / Double(trace.steps)))
