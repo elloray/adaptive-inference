@@ -1,0 +1,29 @@
+{
+  "version": "routing-3.1",
+  "pairedRounds": 12,
+  "minimumWins": 10,
+  "minimumPercent": 3,
+  "dispersion": "median absolute deviation of paired percent gains",
+  "noise": "median absolute percent difference, fixed vs manual",
+  "metrics": {
+    "performance": "ms",
+    "energy": "mj"
+  },
+  "replication": "both panels must pass for a stable claim",
+  "comparisons": [
+    "reference",
+    "manual",
+    "fixed",
+    "frozen",
+    "challenger"
+  ],
+  "sameRoutes": "identical executed routes do not show a policy gain",
+  "randomization": "fixed Williams order, reverse, alternate goal order",
+  "warmups": 12,
+  "warmMS": 450,
+  "minimumMS": 2000,
+  "minimumSamples": 10,
+  "headTrimMS": 300,
+  "tailTrimMS": 100,
+  "maxEncoderErrorExclusive": 0.005
+}

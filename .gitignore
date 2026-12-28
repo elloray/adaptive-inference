@@ -9,3 +9,8 @@ __pycache__/
 /dist/
 *.safetensors
 *.aimodel
+*.so
+*.dylib
+/.build/
+/.swiftpm/
+*.xcuserstate

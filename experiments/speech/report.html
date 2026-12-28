@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline';style-src 'unsafe-inline'">
+<title>Adaptive · 本机语音推理实验</title>
+<style>
+:root{color-scheme:light;--text:#142635;--muted:#465968;--paper:#f9f9f6;--rule:#d3d9d9;--sea:#006759;--rust:#9c4529;--highlight:#e6f4f0}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--text);font:15px/1.65 system-ui,-apple-system,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main,header{width:min(1190px,93%);margin:auto}header{padding-top:2.6rem;border-top:6px solid var(--sea)}
+h1,h2,p{margin:0 0 .7em}h1{font-size:clamp(1.7rem,4vw,2.7rem);letter-spacing:-.03em;line-height:1.26}h2{font-size:1.22rem}
+small,footer,.sub{color:var(--muted);font-size:.87rem}footer{margin:2rem 0 4rem;overflow-wrap:anywhere}
+.kicker{font:600 .83rem/1.6 ui-monospace,monospace;letter-spacing:.07em;color:var(--sea);margin-bottom:1rem}
+section{margin-top:2rem;padding-top:1.4rem;border-top:1px solid var(--rule)}
+.controls{display:flex;gap:.85rem 1.6rem;flex-wrap:wrap;align-items:end;margin:1.3rem 0}
+label{color:var(--muted);font-size:.89rem}select,button{font:inherit;color:var(--text);background:white;border:1px solid #aeb8bf;padding:.38em .7em;border-radius:4px}
+select{display:block;min-width:9rem;font-weight:600;margin-top:.18rem}
+button{cursor:pointer;padding:.28rem .5rem;font-size:.86rem}button:focus-visible,select:focus-visible{outline:3px solid #008e78}
+button[aria-pressed=true]{color:white;border-color:var(--sea);background:var(--sea)}button:hover{border-color:var(--sea)}
+.scroll{overflow:auto}table{border-collapse:collapse;white-space:nowrap;width:100%;font-size:.91rem;text-align:right}
+td,th{padding:.68rem .65rem;border-bottom:1px solid var(--rule)}th{font-size:.82rem;color:var(--muted);font-weight:550}
+td:first-child,th:first-child{text-align:left;padding-left:.2rem}tr.focus{background:var(--highlight)}
+strong{font-weight:650}b{font-weight:650}a,.good{color:var(--sea)}.bad{color:var(--rust)}
+.gauge{width:24%;min-width:180px}.line{position:relative;height:10px;background:#dfe4e6;border-radius:1px}
+.fill{position:absolute;height:100%;left:0;top:0;background:#637887}.focus .fill{background:var(--sea)}
+.uncertainty{position:absolute;top:3px;height:4px;background:var(--text);min-width:1px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1.25rem;padding:1rem 0}
+.stats strong{display:block;font-size:1.5rem;line-height:1.4}
+.note{padding:.7rem 1rem;margin:1rem 0;border-left:3px solid var(--sea);background:#edf3f2}
+.warning{border-color:var(--rust);background:#f9eee8}
+details{margin-top:1rem}summary{cursor:pointer;color:var(--sea)}pre{font:13px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:600px){body{font-size:14px}td,th{padding:.5rem}header{padding-top:1.6rem}.controls{gap:.7rem}select{min-width:8rem}}
+</style>
+<header>
+<div class="kicker">ADAPTIVE / APPLE SILICON &nbsp;·&nbsp; SPEECH 01</div>
+<h1>自动调度能给语音推理省多少？</h1>
+<p id="subtitle"></p><nav id="studies"></nav><div id="default"></div>
+</header>
+<main>
+<section>
+<h2>独立复测 · 五组对照</h2>
+<p class="sub">每轮输入与顺序配对，轮换执行组次。表中为三轮的中位数。横条从零起，深色线段表示三轮最小至最大值，越短越好。正值代表节省。</p>
+<div class="controls">
+<label>优化目标<select id="goal"><option value="performance">性能优先</option><option value="energy">能耗优先</option></select></label>
+<label>对照组<select id="base"></select></label>
+<label>比较指标<select id="metric"><option value="ms">耗时 · ms / 次</option><option value="mj">芯片能耗 · mJ / 次</option></select></label>
+</div>
+<div class="scroll"><table id="compare"></table></div>
+<p class="note" id="insight" aria-live="polite"></p>
+<p class="sub">直连两组调用相同的 Swift 前后处理和原生推理，跳过调度器。固定最优方案仅用校准数据选择。自动组在独立进程重载同一份计划。动态组接收运行时资源和耗时，未接逐请求电表，能耗决策依据已校准的能量。</p>
+</section>
+<section>
+<h2 id="detail">逐轮读数</h2><p id="routes"></p>
+<div class="scroll"><table id="rounds"></table></div>
+<div class="stats" id="stages"></div>
+<p class="sub">解码包含整个生成序列。调度计时覆盖执行前的形状识别、资源采样、选路和准入。总耗时还包括绑定、状态和输出组装。阶段中位数相加可能有差异。</p>
+<details><summary>查看实际决策理由和窗口状态</summary><pre id="reasons"></pre></details>
+</section>
+<section>
+<h2>资格检查 · 输出一致性</h2>
+<div class="controls"><label>数据分组<select id="split"><option value="all">全部录音</option><option value="calibration">校准集</option><option value="qualification">资格集</option><option value="evaluation">复测集</option></select></label></div>
+<div class="scroll"><table id="probe"></table></div>
+<p class="sub">入围要求校准和资格输入的完整 token 序列均与直连参考一致。英文词错率按有标注的英文录音汇总插入、删除和替换。无人工文本的录音只检查 token 一致性。路线依次表示编码偏好、解码偏好、预填策略。</p>
+</section>
+<section>
+<h2>校准 · 同长度分组内比较</h2>
+<div class="controls"><label>编码窗口数<select id="length"></select></label></div>
+<div class="scroll"><table id="training"></table></div>
+<p id="coverage" class="sub"></p>
+</section>
+<section>
+<h2>实验边界与复核</h2>
+<p id="limits"></p><p id="cost"></p><p id="amortization" class="note"></p>
+<p>从已解码的内存 PCM 计到返回文本。每个正式窗口前完成至少 12 次、450 ms 预热，正式测量至少 2 秒。macmon 每 100 ms 采样，去掉窗口头 300 ms 和尾 100 ms，保留至少 10 个点。每轮芯片均功率 W 乘该轮平均耗时 ms 得 mJ / 次，未扣空闲功耗。吞吐和实时率使用整窗时间，P95 取最近秩。功率包含后台活动，不能据此归因到某个算子或确认物理设备。</p>
+<p class="sub">三轮极差只描述本次波动，不是置信区间。模型以已有资产加载，加载耗时受系统特化缓存影响。本实验未比较多模型或整机电池续航。</p>
+<details><summary>查看环境、资源保护与模型摘要</summary><pre id="meta"></pre></details>
+</section>
+<footer>离线结果 · 本地无外部请求 &nbsp; <a href="results.json">汇总 JSON</a> · <a href="windows.csv">窗口 CSV</a> · <a href="requests.csv">请求 CSV</a> · <a href="probe.csv">一致性 CSV</a><p id="seal"></p></footer>
+</main>
+<script>
+"use strict";
+const d=/*DATA*/null;
+const $=id=>document.getElementById(id);
+const put=(id,t)=>$(id).textContent=t;
+const n=(x,k=2)=>Number(x).toFixed(k);
+const pct=x=>(x>0?"+":"")+n(x,1)+"%";
+const names={reference:"直连参考",manual:"校准选出的固定路线",fixed:"框架固定",frozen:"冻结计划",dynamic:"动态调整"};
+const options=(id,map)=>Object.entries(map).forEach(([key,label])=>$(id).add(new Option(label,key)));
+function cell(row,s,tag="td",cl=""){
+  const col=document.createElement(tag);col.className=cl;
+  if(s instanceof Node)col.append(s);else col.textContent=s;
+  row.append(col);return col;
+}
+function table(id,head){
+  const t=$(id);t.replaceChildren();let top=t.createTHead().insertRow();head.forEach(h=>cell(top,h,"th"));
+  const body=t.createTBody();return (cells,select=false)=>{const r=body.insertRow();if(select)r.className="focus";cells.forEach(x=>cell(r,x));return r};
+}
+function chart(b,max){
+  const node=document.createElement("div");node.className="line";
+  for(const [cl,x,len] of [["fill",0,b.median],["uncertainty",b.min,b.max-b.min]]){
+    const piece=document.createElement("span");piece.className=cl;
+    piece.style.left=100*x/max+"%";piece.style.width=100*len/max+"%";node.append(piece)
+  }
+  node.title=n(b.min)+" – "+n(b.max);return node
+}
+const hw=d.identity.hardware, env=d.environment, groups=d.split.groups;
+const sum=arr=>arr.reduce((a,b)=>a+b,0);
+const duration=ids=>sum(ids.map(i=>d.split.seconds[i]));
+const all=d.summary.filter(s=>s.phase==="evaluation");
+const training=d.summary.filter(s=>s.phase==="training");
+const durationMS=p=>sum(d.windows.filter(w=>w.phase===p).map(w=>w.warmMS+w.windowMS));
+const defaults=d.baseline.split("/")[1]==="system";
+put("subtitle","Qwen3-ASR-1.7B · "+hw.chip+" · "+hw.memory/2**30+" GiB · macOS "+env.system+" · "+hw.powerSource+" · "+d.split.seconds.length+" 段录音，"+n(sum(d.split.seconds),1)+" 秒");
+if(d.supplement||d.extension){
+ const link=document.createElement("a");
+ link.href=d.extension?"../index.html":"long/index.html";
+ link.textContent=d.extension?"← 返回自然录音主实验":"查看长语音补充实验 →";
+ $("studies").append(link);
+}
+if(d.extension){
+ document.querySelector("h1").textContent="长语音能沿用短语音的路线吗？";
+ document.querySelector(".kicker").textContent="ADAPTIVE / APPLE SILICON · SPEECH 02";
+ put("subtitle","独立补充实验 · "+hw.chip+" · 每段拼接两至三条同分组录音，间隔 "+d.extension.pauseMS+" ms。既有短语音固定路线未通过此组资格检查，重新按长语音校准集确定对照。");
+}
+const m=$("default");m.className="note"+(defaults?"":" warning");
+m.textContent=defaults?"直连参考使用系统默认的编码和解码设备选择。":"受控对照使用 "+d.baseline+"，解码器固定为 "+d.baseline.split("/")[1].toUpperCase()+" 偏好。"+(d.defaultGuard?"全默认路径在 "+n(d.defaultGuard.seconds,1)+" 秒后被资源保护终止（"+d.defaultGuard.reason+"）。":"")+"本表不提供相对全默认 Core AI 的收益。";
+options("base",names);options("length",Object.fromEntries([...new Set(training.map(x=>x.bucket))].sort((a,b)=>a-b).map(b=>[b,(b-1)*8+" – "+Math.min(b*8,30)+" 秒"])));
+let active="dynamic";
+function draw(){
+ const goal=$("goal").value,k=$("metric").value,base=$("base").value;
+ const series=Object.keys(names).map(a=>all.find(r=>r.arm===a&&r.goal===goal));
+ const add=table("compare",["点击组名看详情","均值范围","均值 ms","P95 ms","芯片 mJ","配对节省","三轮节省范围","差异 / 请求"]);
+ const max=Math.max(...series.map(s=>s[k].max))*1.03;
+ for(const row of series){
+   const b=document.createElement("button");b.textContent=names[row.arm];b.setAttribute("aria-pressed",row.arm===active);
+   b.onclick=()=>{active=row.arm;draw();$("compare").querySelector('[aria-pressed="true"]').focus({preventScroll:true})};
+   const g=row.gains[base][k],same=row.arm===base;
+   const tr=add([b,chart(row[k],max),n(row.ms.median),n(row.p95.median),n(row.mj.median,1),same?"基准":pct(g.median),
+            same?"—":pct(g.min)+" 至 "+pct(g.max),row.mismatch+" / "+row.requests],active===row.arm);
+   tr.cells[1].className="gauge";tr.cells[5].className=same?"":g.min>0?"good":g.max<0?"bad":"";
+   if(row.mismatch)tr.cells[7].className="bad";
+ }
+ const s=series.find(s=>s.arm===active),g=s.gains[base][k],b=series.find(s=>s.arm===base);
+ let verdict=g.min>0?"三轮均降低":g.max<0?"三轮均增加":"三轮方向不一致";
+ put("insight",s.mismatch||b.mismatch?"存在输出差异，这组数据不用于收益判断。":active===base?"当前组也是比较基准。":names[active]+" 相对 "+names[base]+"，"+(k==="ms"?"耗时":"芯片能耗")+"的配对节省中位数为 "+pct(g.median)+"，"+verdict+"。");
+ put("detail",names[active]+" · 逐轮读数");put("routes","实际路线  "+Object.entries(s.routes).map(([v,c])=>v+" × "+c).join("　")+"。三轮窗口内，相邻请求有 "+s.classChanges+" 次长度类别变化，实际路线变化 "+s.adjacent+" 次。同一类别内策略切换 "+s.switched+" 次，含从预热到正式请求的首次切换。");
+ const automatic=series.find(s=>s.arm==="dynamic"), cost=d.calibrationCost;
+ const amortize=automatic.paybackRequests;
+ put("amortization","从首轮预热到最后一个校准窗口结束，共 "+n(cost.ms/1000,1)+" 秒，估算芯片能耗 "+n(cost.mj/1000,1)+" J。以动态组和直连参考组的"+(goal==="performance"?"平均延迟":"芯片能耗")+"同轮差额的中位数估算，"+(amortize?"约 "+amortize.toLocaleString("zh-CN")+" 次请求可摊回这部分成本。":"三轮未能全部节省，不给出回收次数。")+"未计资格探测、模型验证及加载。输入分布或设备状态变化会改变估算。");
+ const addR=table("rounds",["轮次","ms / 次","P95 ms","次 / 秒","实时率","芯片 W","CPU W","GPU W","ANE W","mJ / 次","采样数","最大间隔 ms"]);
+ const rounds=d.windows.filter(w=>w.phase==="evaluation"&&w.goal===goal&&w.arm===active);
+ for(const r of rounds)addR([r.round+1,n(r.ms),n(r.p95),n(r.throughput,3),n(r.rtf,3),n(r.chip),n(r.cpu),n(r.gpu),n(r.ane),n(r.mj,1),r.samples,n(r.maxGap*1000,1)]);
+ const box=$("stages");box.replaceChildren();
+ for(const [key,label] of Object.entries({featureMS:"声学特征",encoderMS:"编码",prefillMS:"预填",decodeMS:"解码",schedulerMS:"调度"})){
+   const t=document.createElement("div"),v=document.createElement("strong");
+   t.textContent=label+" · ms / 次";v.textContent=key==="schedulerMS"&&!Object.keys(s.reasons).length?"—":n(s[key].median,key==="schedulerMS"?3:2);t.append(v);box.append(t)
+ }
+ put("reasons",JSON.stringify({reasons:s.reasons,calibrated:s.calibrated,windows:rounds.map(r=>({index:r.index,load:r.load,pressure:r.pressure,thermal:r.thermal,warmMS:r.warmMS,windowMS:r.windowMS}))},null,2));
+ const addP=table("probe",["路线","入围","token 差异 / 录音","有标注","词错误 / 词数","英文 WER"]);
+ for(const r of d.probe.filter(r=>r.split===$("split").value)){
+   const tr=addP([r.route,r.qualified?"通过":"排除",r.mismatches+" / "+r.clips,r.labeled,r.errors+" / "+r.words,r.wer===null?"—":n(r.wer*100,2)+"%"],r.route===d.baseline);
+   if(!r.qualified)tr.cells[1].className="bad"
+ }
+ const addT=table("training",["路线","均值 ms","耗时范围 ms","芯片 W","mJ / 次","能耗范围 mJ","相对参考节省"]);
+ const rows=training.filter(r=>r.bucket===Number($("length").value)).sort((a,b)=>a[k].median-b[k].median);
+ for(const r of rows)addT([r.arm,n(r.ms.median),n(r.ms.min,1)+" – "+n(r.ms.max,1),n(r.chip.median),n(r.mj.median,1),n(r.mj.min,1)+" – "+n(r.mj.max,1),pct(r.gains[d.baseline][k].median)],r.arm===d.fixed[goal]);
+ put("coverage","高亮为本目标下的全局固定路线 "+d.fixed[goal]+"。仅在校准集和资格集都有覆盖的长度上建立计划。未覆盖的自动请求使用直连参考路线。");
+}
+for(const select of document.querySelectorAll("select"))select.onchange=draw;
+put("limits",(d.extension?"原始录音保持说话人分组，拼接输入可在同一组内部分复用，未跨组取材。校准 ":"按 "+d.split.speakers+" 个说话人分组，校准 ")+groups.calibration.length+" 段、资格检查 "+groups.qualification.length+" 段、复测 "+groups.evaluation.length+" 段（"+n(duration(groups.evaluation),2)+" 秒）。复测进程峰值 RSS "+n(d.guards.evaluation.peakMiB,0)+" MiB。正式窗口端点热状态最大值 "+Math.max(...d.windows.flatMap(w=>w.thermal))+"。");
+put("cost","资格探测进程耗时 "+n(d.guards.probe.seconds,1)+" 秒，校准预热与正式窗口共 "+n(durationMS("training")/1000,1)+" 秒。复测单独验证资产 "+n(d.cold.evaluation.verificationMS,1)+" ms，加载 "+n(d.cold.evaluation.loadMS,1)+" ms。这些一次性成本未摊入表格。");
+put("meta",JSON.stringify({environment:d.environment,hardware:hw,guard:d.guards,load:d.cold,defaultGuard:d.defaultGuard,model:d.identity.model,failures:d.failures},null,2));
+put("seal","计划 SHA-256  "+d.plan);draw();
+</script>
+</html>
