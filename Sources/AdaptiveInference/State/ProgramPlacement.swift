@@ -60,6 +60,7 @@ struct ProgramPlacement: Sendable {
     let owner: Program
     let fixed: ColdStartEstimate.StateCost
     let binding: ProgramStateBinding
+    let inputExtents: ProgramInputExtents
     let native, zeroed: [String: NDArrayDescriptor]
     let deferred: [String: ProgramCarryPort]
     private(set) var carry: [String: NDArrayDescriptor]
@@ -158,6 +159,7 @@ struct ProgramPlacement: Sendable {
         }
         self.owner = owner
         native = states
+        inputExtents = try ProgramInputExtents(states: states.mapValues(\.shape), facts: owner.facts)
         carry = targets
         zeroed = seed
         deferred = delayed

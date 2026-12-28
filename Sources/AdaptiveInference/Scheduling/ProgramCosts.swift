@@ -290,8 +290,8 @@ extension CoreWorkload {
         let id = program.preference.rawValue
         let bill: ColdCosts.Bill
         var alternatives = [ColdCosts.Bill]()
-        if request.phase == NativeSequence.phase, let contract = sequenceContract {
-            let session = try SequenceSession(program: program, contract: contract)
+        if request.phase == NativeSequence.phase, let declared {
+            let session = try SequenceSession(program: program, contract: declared.boundContract(for: request))
             guard session.stateBytes <= stateBudget.remaining else { throw AdmissionFailure.insufficientMemory }
             bill = try ProgramCosts.sequence(
                 program, session: session, route: id, steps: request.expectedSteps, collect: true,

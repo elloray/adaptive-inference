@@ -35,8 +35,9 @@ struct ProgramInterface: Sendable {
         }
 
         func matches(_ item: ProgramSummary.Entry) -> Bool {
-            Set(inputs.keys) == Set(item.inputs) && Set(outputs.keys) == Set(item.outputs)
-                && Set(states.keys) == Set(item.states)
+            inputs.count == item.inputs.count && outputs.count == item.outputs.count
+                && states.count == item.states.count && Set(inputs.keys) == Set(item.inputs)
+                && Set(outputs.keys) == Set(item.outputs) && Set(states.keys) == Set(item.states)
         }
     }
 
@@ -80,7 +81,8 @@ enum ProgramSymbols {
             }
             let acronym = i + 1 < letters.count && letters[i + 1].isLowercase
                 && !(word == "I" && c == "D" && letters[i + 1] == "s")
-            if !word.isEmpty && c.isUppercase && (lower || acronym) {
+            let numericBoundary = i > 0 && letters[i - 1].isNumber != c.isNumber
+            if !word.isEmpty && (numericBoundary || c.isUppercase && (lower || acronym)) {
                 result.append(word.lowercased())
                 word = ""
             }

@@ -62,18 +62,21 @@ struct ProgramProbe: Sendable {
         try self.init(
             program: model.stateOwner(), key: key, observed: observed, sequence: sequence ?? model.sequenceContract,
             function: entry, names: entry == model.composedEntry ? inputs.sorted() : inputs,
-            probes: model.probeRules, operations: model.summary.operations,
-            singleEntry: model.summary.entries.count == 1)
+            probes: model.probeRules, summary: model.summary)
     }
 
     init(
         program: Program, key: RequestClass, observed: ProgramResponse?, sequence: SequenceSession.Contract?,
-        function: String, names: [String], probes: ProgramProbes, operations: [String: Int], singleEntry: Bool
+        function: String, names: [String], probes: ProgramProbes, summary: ProgramSummary
     ) throws {
         let dimensions = key.shape
         guard dimensions.count <= 4096, (0...32).contains(key.expectedSteps) else {
             throw AdmissionFailure.unavailable
         }
+        // Keep the full roles even when feedback inputs or outputs are
+        // omitted from individual frames. Check the asset census once.
+        let signatures = program.interface.flatMap { $0.matches(summary.entries) ? $0 : nil }
+        let domains = signatures?.tokenDomains(facts: program.facts, operations: summary.operations) ?? [:]
         var evidence = [String: ProgramIntegerInput]()
         var offset = 0, remaining = ProgramResponse.maximumElements
         var ports = [Port](), outputs = [String: ProgramTensor]()
@@ -126,12 +129,13 @@ struct ProgramProbe: Sendable {
                 outputs[key] = spec
                 visible[output] = spec
             }
-            let complete = singleEntry && hidden.isEmpty && d.stateNames.isEmpty
+            let complete = signatures?.functions.count == 1 && hidden.isEmpty && d.stateNames.isEmpty
                 && Set(names) == Set(d.inputNames) && Set(visible.keys) == Set(d.outputNames)
             let inferred = try ProgramIntegerInput.infer(
-                operations: operations, inputs: inputs, outputs: visible, complete: complete)
-            let tokens = ProgramIntegerInput.tokens(
-                facts: program.facts, operations: operations, inputs: inputs, outputs: visible, complete: complete)
+                operations: summary.operations, inputs: inputs, outputs: visible, complete: complete)
+            let tokens = ProgramIntegerInput.confirmedTokens(
+                declared: domains[name] ?? [:], facts: program.facts, operations: summary.operations,
+                inputs: inputs, outputs: visible, complete: complete)
             for input in names {
                 guard let spec = inputs[input] else { throw AdmissionFailure.unavailable }
                 let pattern: IntegerPattern?

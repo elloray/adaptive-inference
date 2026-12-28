@@ -35,7 +35,7 @@ public struct GraphFamily: Sendable {
             return Route(v.id, stages: stages)
         }
         identity = try PlanIdentity(
-            model: digest, revision: "function-family-2", routes: routes, hardware: hardware)
+            model: digest, revision: "function-family-3", routes: routes, hardware: hardware)
         var verified = [String: Artifact](), descriptions = [String: ProgramSummary]()
         for spec in specs.flatMap({ $0.steps }) {
             guard spec.asset.hasSuffix(".aimodel") else { throw AdaptiveError("expected Core AI asset") }
@@ -187,8 +187,7 @@ extension FamilyWorkload: ProgramSource {
             let asset = family.assets[spec.asset] else { throw AdmissionFailure.unavailable }
         return try ProgramProbe(
             program: call.program, key: key, observed: observed, sequence: nil,
-            function: call.entry, names: family.inputs, probes: probeRules, operations: asset.summary.operations,
-            singleEntry: asset.summary.entries.count == 1)
+            function: call.entry, names: family.inputs, probes: probeRules, summary: asset.summary)
     }
 
     private struct Specialization: Hashable {

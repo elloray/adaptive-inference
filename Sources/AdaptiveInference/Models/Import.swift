@@ -146,7 +146,9 @@ public struct CoreWorkload: Workload {
         let inferred = ProgramInference.resolve(asset: asset, topology: topology, reference: reference)
         programInference = inferred.report
         sequenceContract = inferred.contract
-        declared = try inferred.contract.map { try NativeSequence($0, entries: asset.summary.entries) }
+        declared = try inferred.contract.map {
+            try NativeSequence($0, entries: asset.summary.entries, binding: inferred.binding)
+        }
         var paths = [String: GraphPipeline]()
         if let entry = topology.entry {
             let ids = certified.map { Set($0.values.joined()) }

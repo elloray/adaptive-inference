@@ -18,7 +18,7 @@ public struct ProgramInference: Sendable, Encodable {
     public enum Issue: String, Error, Sendable, Encodable {
         case incompleteInterface, unknownPhases, ambiguousPhases, ambiguousFeedback
         case incompatibleFeedback, incompatibleState, unavailablePlacement, missingInitialShape
-        case conflictingVocabulary, unboundVocabulary
+        case conflictingVocabulary, unboundVocabulary, needsPromptShape
     }
 
     public internal(set) var source: SequenceSource = .unavailable
@@ -26,6 +26,8 @@ public struct ProgramInference: Sendable, Encodable {
     public internal(set) var links = [String: LinkSource]()
     public internal(set) var stateShapes = [String: [Int]]()
     public internal(set) var shapeSources = [String: ShapeSource]()
+    /// Public prefill axes needed before a native state can be allocated.
+    public internal(set) var stateInputAxes = [String: [Int]]()
     /// If phase ordering is unknown, raw starts are still independently usable.
     public internal(set) var nativeStarts = [String: [String: [Int]]]()
     public internal(set) var unresolvedStarts = [String]()
@@ -41,7 +43,7 @@ extension ProgramInference {
     /// Automatic relationships require the complete reference interface.
     static func resolve(
         asset: Artifact, topology: ProgramTopology, reference: Program?
-    ) -> (contract: SequenceSession.Contract?, report: Self) {
+    ) -> (contract: SequenceSession.Contract?, report: Self, binding: ProgramPromptBinding?) {
         var report = Self()
         let entries = asset.summary.entries
         var contract = topology.sequence
@@ -55,15 +57,10 @@ extension ProgramInference {
         else { report.vocabularySize = facts.vocabulary }
         guard let program = reference, let interface = program.interface, interface.matches(entries) else {
             report.issues.append(.incompleteInterface)
-            return (contract, report)
+            return (contract, report, nil)
         }
         if report.vocabularySize != nil {
-            for (name, fn) in interface.functions {
-                let domains = ProgramIntegerInput.tokens(
-                    facts: facts, operations: asset.summary.operations, inputs: fn.inputs, outputs: fn.outputs,
-                    complete: entries.count == 1 && fn.states.isEmpty)
-                if !domains.isEmpty { report.tokenInputs[name] = domains }
-            }
+            report.tokenInputs = interface.tokenDomains(facts: facts, operations: asset.summary.operations)
             if report.tokenInputs.isEmpty { report.issues.append(.unboundVocabulary) }
         }
 
@@ -82,7 +79,7 @@ extension ProgramInference {
         }
         guard let proposed = contract else {
             report.describeStarts(program, entries)
-            return (nil, report)
+            return (nil, report, nil)
         }
         do {
             let placement = try ProgramPlacement(owner: program, contract: proposed)
@@ -97,16 +94,22 @@ extension ProgramInference {
                 }
                 if dynamic { pins[key] = shape }
             }
-            return (proposed.pinning(pins), report)
+            return (proposed.pinning(pins), report, nil)
         } catch {
+            if (error as? Issue) == .missingInitialShape,
+                let binding = ProgramPromptBinding(proposed, in: interface, facts: facts) {
+                report.stateInputAxes = binding.axes
+                report.issues.append(.needsPromptShape)
+                return (proposed, report, binding)
+            }
             report.issues.append(error as? Issue ?? .unavailablePlacement)
             if report.source == .declaration || report.source == .repeatedNative {
-                return (proposed, report)
+                return (proposed, report, nil)
             }
             report.source = .unavailable
             report.links = [:]
             report.describeStarts(program, entries)
-            return (nil, report)
+            return (nil, report, nil)
         }
     }
 

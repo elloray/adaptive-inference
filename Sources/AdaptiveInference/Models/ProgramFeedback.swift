@@ -25,7 +25,7 @@ struct ProgramFeedback {
             let state: Set<String> = ["state", "cache", "kv", "key", "value", "keys", "values", "k", "v", "memory"]
             let controls: Set<String> = [
                 "token", "tokens", "ids", "indices", "position", "positions", "mask", "masks", "logits",
-                "slot", "offset", "length", "lengths", "step", "count", "index", "timestamp",
+                "slot", "offset", "length", "lengths", "step", "count", "index", "id", "timestamp",
             ]
             control = !controls.isDisjoint(with: words)
             context = !Set(["prefix", "context", "encoder", "memory", "retained"]).isDisjoint(with: words)
@@ -39,6 +39,16 @@ struct ProgramFeedback {
                 }
                 if role != .plain { words.removeFirst() }
             }
+            // Exporters can put a phase marker after a namespace, as
+            // in layer3.past_key_values.7.key. Keep the namespace intact.
+            var start = 0
+            if role == .plain, named {
+                let markers = words.indices.filter { previous.contains(words[$0]) || updated.contains(words[$0]) }
+                if markers.count == 1, let index = markers.first, index + 1 < words.count {
+                    start = index
+                    role = previous.contains(words.remove(at: index)) ? .before : .after
+                }
+            }
             if role == .plain, named, let last = words.last {
                 if ["in", "input"].contains(last) { role = .before }
                 if ["out", "output"].contains(last) { role = .after }
@@ -46,8 +56,9 @@ struct ProgramFeedback {
             }
             // past_key_values.7.key and present.7.key refer to the same
             // indexed slot. Never drop the layer number or K/V distinction.
-            if words.count > 2, words.starts(with: ["key", "values"]) {
-                words.removeFirst(2)
+            if words.count > start + 2, words.dropFirst(start).starts(with: ["key", "values"]),
+                let tail = words.last, ["key", "value", "k", "v"].contains(tail) {
+                words.removeSubrange(start..<(start + 2))
             }
             direction = role
             if role != .plain || named {
@@ -115,8 +126,7 @@ struct ProgramFeedback {
         // input on that first invocation. Never synthesize a zero seed.
         for key in b.inputs.keys where a.inputs[key] != nil {
             let input = Name(key)
-            if !input.control, input.direction == .before && input.stateRole,
-                later.contains(where: { $0.direction == .after && input.accepts($0) }) {
+            if !input.control, input.direction == .before && input.stateRole {
                 extra.insert(key)
             }
         }
@@ -132,7 +142,7 @@ struct ProgramFeedback {
             let updates = later.filter { input.accepts($0) }
             guard initial.count <= 1, updates.count <= 1 else { throw Issue.ambiguousFeedback }
             guard let seed = initial.first else {
-                if !updates.isEmpty || input.direction == .before && input.recurrent {
+                if !updates.isEmpty || input.recurrent {
                     throw Issue.incompatibleFeedback
                 }
                 unmatched.insert(key)
@@ -171,8 +181,10 @@ struct ProgramFeedback {
             sources[key] = seed.raw == key && (updates.first?.raw ?? key) == key ? .sharedName : .pairedNames
         }
         if conventional, !unmatched.isEmpty {
-            let consumed = Set(links.values).union(prompt.values).union(retained.values)
-            let inferred = try structural(a, b, slots: unmatched, excluding: consumed)
+            let initial = links.merging(prompt) { _, seed in seed }
+            let inferred = try structural(
+                a, b, slots: unmatched, prompt: Set(initial.values).union(retained.values),
+                updates: Set(links.values))
             for (key, output) in inferred {
                 links[key] = output
                 sources[key] = .uniqueSignature
@@ -193,38 +205,63 @@ struct ProgramFeedback {
         return Self(contract: c, sources: sources)
     }
 
-    /// Anonymous slots need a complete structural witness. A public signal
-    /// changes extent between phases. The remaining recurrent outputs retain
-    /// exactly the same dynamic signature in both phases. Every slot must
-    /// have a distinct, unique producer. No best-effort or ordered pairing.
+    /// Exclude independently named prompt/update producers before comparing
+    /// the remaining public signatures. A changing public signal witnesses the
+    /// phase change. It must not be consumed as an anonymous state edge.
     private static func structural(
-        _ a: Function, _ b: Function, slots: Set<String>, excluding used: Set<String>
+        _ a: Function, _ b: Function, slots: Set<String>, prompt: Set<String>, updates: Set<String>
     ) throws -> [String: String] {
-        guard a.inputs.keys.allSatisfy({ b.inputs[$0] != nil }), a.outputs.keys == b.outputs.keys,
-            a.inputs.contains(where: { key, x in
+        let names = Set(a.outputs.keys).subtracting(prompt)
+        guard a.inputs.keys.allSatisfy({ b.inputs[$0] != nil }),
+            names == Set(b.outputs.keys).subtracting(updates) else { return [:] }
+        let signals = names.filter { name in
+            a.inputs.contains { key, x in
                 guard let y = b.inputs[key], x != y, x.type == y.type, x.shape.count == y.shape.count else {
                     return false
                 }
-                return a.outputs.contains { name, output in
-                    !used.contains(name) && output == x && b.outputs[name] == y
-                }
-            }) else { return [:] }
-        let candidates = a.outputs.filter { name, x in
-            !used.contains(name) && x == b.outputs[name] && x.type.isProbeFloat
-                && x.shape.count >= 2 && x.shape.contains(where: { $0 < 0 }) && !Name(name).control
+                return a.outputs[name] == x && b.outputs[name] == y
+            }
+        }
+        guard !signals.isEmpty else { return [:] }
+        let candidates = names.subtracting(signals).filter { name in
+            let role = Name(name)
+            guard !role.control, !role.recurrent, let output = b.outputs[name] else { return false }
+            return output.type.isProbeFloat && output.shape.count >= 2 && output.shape.contains(where: { $0 < 0 })
         }
         guard !candidates.isEmpty else { return [:] }
-        var result = [String: String]()
+        var options = [String: Set<String>]()
         for key in slots {
-            guard let input = b.inputs[key], input.type.isProbeFloat, input.shape.contains(where: { $0 < 0 }),
-                !Name(key).recurrent else { continue }
-            let matches = candidates.filter { $0.value == input && !Name($0.key).recurrent }
-            guard matches.count <= 1 else { throw Issue.ambiguousFeedback }
-            if let output = matches.keys.first { result[key] = output }
+            guard let input = b.inputs[key], input.type.isProbeFloat,
+                input.shape.contains(where: { $0 < 0 }), !Name(key).recurrent else { continue }
+            options[key] = Set(candidates.filter { name in
+                guard let seed = a.outputs[name], let update = b.outputs[name],
+                    seed.type == input.type, update.type == input.type,
+                    seed.shape.count == input.shape.count, update.shape.count == input.shape.count
+                else { return false }
+                // A fixed consumer axis cannot accept a producer wildcard.
+                // A dynamic input may admit a more specific producer.
+                return input.shape.indices.allSatisfy { i in
+                    let x = input.shape[i], y = seed.shape[i], z = update.shape[i]
+                    if x > 0 { return x == y && x == z }
+                    return y < 0 || z < 0 || y == z
+                }
+            })
         }
-        guard !result.isEmpty else { return [:] }
-        guard result.count == slots.count, result.count == candidates.count,
-            Set(result.values) == Set(candidates.keys) else { throw Issue.ambiguousFeedback }
+        guard options.values.contains(where: { !$0.isEmpty }) else { return [:] }
+        guard options.count == slots.count, options.count == candidates.count else {
+            throw Issue.ambiguousFeedback
+        }
+        // Every unique perfect matching has a forced edge. With no
+        // singleton left, there is either no solution or an alternating
+        // cycle. Both require an explicit contract, never a port-order tie.
+        var result = [String: String]()
+        while !options.isEmpty {
+            guard let forced = options.first(where: { $0.value.count == 1 }),
+                let output = forced.value.first else { throw Issue.ambiguousFeedback }
+            result[forced.key] = output
+            options.removeValue(forKey: forced.key)
+            for key in Array(options.keys) { options[key]?.remove(output) }
+        }
         return result
     }
 }

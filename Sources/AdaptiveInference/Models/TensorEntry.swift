@@ -79,7 +79,7 @@ public struct TensorStream: Sendable {
         case .editable(let engine):
             owner = .editable(try engine.session(), output: engine.model.summary.output)
         case .graph(let engine):
-            if let contract = model.sequenceContract {
+            if let contract = model.sequenceContract, engine.model.declared?.binding == nil {
                 owner = .program(try model.sequenceSession(contract))
             } else {
                 owner = .native(try NativeTensorStream(engine))
@@ -113,8 +113,11 @@ public struct TensorStream: Sendable {
     /// Resolved output-backed slots only. Native buffers and editable
     /// pages expose their costs separately and never escape as arrays.
     public var dynamicStateShapes: [String: [Int]] {
-        guard case .program(let stream) = owner else { return [:] }
-        return stream.dynamicStateShapes
+        switch owner {
+        case .program(let stream): return stream.dynamicStateShapes
+        case .native(let stream): return stream.dynamicStateShapes
+        default: return [:]
+        }
     }
 
     /// Core AI reports the current owner's live state reservation. Multi-entry

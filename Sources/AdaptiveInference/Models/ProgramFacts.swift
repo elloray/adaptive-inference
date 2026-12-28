@@ -14,6 +14,9 @@ struct ProgramFacts: Sendable {
     private var sizes = [String: Int]()
     private(set) var shapes = [String: [Axis]]()
     private(set) var invalidShapes = Set<String>()
+    private var inputShapes = [String: [Axis]]()
+    private var invalidInputShapes = Set<String>()
+    private var canUseInputShapes = true
     private(set) var invalidMetadata = false
     private(set) var embeddingComponent = false
     private(set) var packedLanguageCache = false
@@ -86,27 +89,24 @@ struct ProgramFacts: Sendable {
                 guard let object = Self.object(value) else { invalidMetadata = true; continue }
                 collect(object, depth: depth + 1)
             case "state_shapes", "mutable_buffers":
-                guard let object = Self.object(value), object.count <= 512 else {
-                    invalidMetadata = true
-                    continue
-                }
-                for (port, description) in object {
-                    let shape = Self.object(description)?["shape"] ?? description
-                    guard !port.isEmpty, port.utf8.count <= 512, let axes = Self.axes(shape),
-                        shapes[port] == nil || shapes[port] == axes else {
-                        invalidShapes.insert(port)
-                        continue
-                    }
-                    shapes[port] = axes
+                if !Self.collectShapes(value, into: &shapes, invalid: &invalidShapes) { invalidMetadata = true }
+            case "input_shapes":
+                if !Self.collectShapes(value, into: &inputShapes, invalid: &invalidInputShapes) {
+                    canUseInputShapes = false
                 }
             case "token_embedding_shape", "word_embedding_shape":
-                guard case .array(let shape) = value, shape.count == 2,
-                    let width = Self.number(shape[1]), width > 0 else {
-                    record("vocab_size", nil)
-                    continue
+                recordMatrix(value)
+            case "token_embedding", "word_embeddings":
+                // These names also occur as component paths. Only a
+                // described token matrix can supply hidden lookup bounds.
+                guard let table = Self.object(value) else { continue }
+                if let shape = table["weight_shape"] {
+                    recordMatrix(shape)
+                    if let rows = table["num_embeddings"] { record("vocab_size", Self.number(rows)) }
+                    if let width = table["embedding_dim"] { record("token_embedding_width", Self.number(width)) }
+                } else if let rows = table["num_embeddings"], let width = table["embedding_dim"] {
+                    recordMatrix(.array([rows, width]))
                 }
-                record("vocab_size", Self.number(shape[0]))
-                record("token_embedding_width", width)
             case "sliding_window", "sliding_window_size":
                 if Self.number(value) != 0 { hasSlidingWindow = true }
             case "num_kv_heads": record("num_key_value_heads", Self.number(value))
@@ -118,6 +118,41 @@ struct ProgramFacts: Sendable {
         }
     }
 
+    private mutating func recordMatrix(_ value: Value) {
+        guard case .array(let shape) = value, shape.count == 2,
+            let width = Self.number(shape[1]), width > 0 else {
+            record("vocab_size", nil)
+            return
+        }
+        record("vocab_size", Self.number(shape[0]))
+        record("token_embedding_width", width)
+    }
+
+    private static func collectShapes(
+        _ value: Value, into table: inout [String: [Axis]], invalid: inout Set<String>
+    ) -> Bool {
+        guard let object = Self.object(value), object.count <= 512 else { return false }
+        for (port, description) in object {
+            let shape = Self.object(description)?["shape"] ?? description
+            guard !port.isEmpty, port.utf8.count <= 512, let axes = Self.axes(shape),
+                table[port] == nil || table[port] == axes else {
+                invalid.insert(port)
+                continue
+            }
+            table[port] = axes
+        }
+        return true
+    }
+
+    func inputAxes(_ name: String) -> [Axis]? {
+        canUseInputShapes && !invalidInputShapes.contains(name) ? inputShapes[name] : nil
+    }
+
+    var linkedInputs: [String: [Axis]] {
+        guard !invalidMetadata, canUseInputShapes, !shapes.isEmpty else { return [:] }
+        return inputShapes.filter { !invalidInputShapes.contains($0.key) }
+    }
+
     private static func axes(_ value: Value) -> [Axis]? {
         guard case .array(let entries) = value, entries.count <= 64 else { return nil }
         var result = [Axis]()
@@ -125,7 +160,8 @@ struct ProgramFacts: Sendable {
             if let n = number(entry) {
                 guard n == -1 || n > 0 && n <= Int(Int32.max) else { return nil }
                 result.append(n == -1 ? .unknown : .fixed(n))
-            } else if case .string(let label) = entry, label.utf8.count <= 128, !key(label).isEmpty {
+            } else if case .string(let label) = entry, label.utf8.count <= 128,
+                label.contains(where: \.isLetter), !key(label).isEmpty {
                 result.append(.symbol(label))
             } else { return nil }
         }

@@ -92,6 +92,7 @@ public final class ProgramState: Sendable {
     }
 
     let cells: [String: Cell]
+    fileprivate let inputExtents: ProgramInputExtents
     private let allocation: MemoryBudget.Reservation?
     let owner: UUID
     let valid = Mutex(true)
@@ -100,12 +101,13 @@ public final class ProgramState: Sendable {
     /// Interactive frames reserve these buffers together with their carried
     /// state. Raw makeState callers may supply a separate budget instead.
     fileprivate init(
-        bound descriptors: [String: NDArrayDescriptor], owner: UUID,
+        placement: ProgramPlacement, owner: UUID,
         allocation: MemoryBudget.Reservation? = nil
     ) throws {
         self.owner = owner
         self.allocation = allocation
-        cells = try descriptors.mapValues { try Cell($0) }
+        inputExtents = placement.inputExtents
+        cells = try placement.native.mapValues { try Cell($0) }
     }
 
     static func validate(
@@ -205,19 +207,17 @@ public actor Program {
     public nonisolated func makeState(for entry: String, budget: MemoryBudget? = nil) throws -> ProgramState {
         let placement = try nativePlacement(for: entry)
         let lease = try budget?.reserve(placement.bytes)
-        return try ProgramState(bound: placement.native, owner: identity, allocation: lease)
+        return try ProgramState(placement: placement, owner: identity, allocation: lease)
     }
 
-    nonisolated func makeBoundState(
-        for entry: String, descriptors: [String: NDArrayDescriptor]
-    ) throws -> ProgramState {
-        guard let d = self.descriptors[entry], Set(d.stateNames) == Set(descriptors.keys) else {
+    nonisolated func makeBoundState(for entry: String, placement: ProgramPlacement) throws -> ProgramState {
+        guard placement.owner === self, let d = descriptors[entry], Set(d.stateNames) == Set(placement.native.keys) else {
             throw AdaptiveError("missing native state")
         }
-        for (key, state) in descriptors {
+        for (key, state) in placement.native {
             try ProgramState.validate(state, against: d.stateDescriptor(of: key))
         }
-        return try ProgramState(bound: descriptors, owner: identity)
+        return try ProgramState(placement: placement, owner: identity)
     }
 
     nonisolated func validateInputs(
@@ -245,6 +245,7 @@ public actor Program {
     ) throws {
         guard let d = descriptors[entry] else { throw ProgramFailure.entry(entry) }
         try validateInputs(entry, inputs: inputs)
+        try state?.inputExtents.validate { inputs[$0]?.shape }
         let cells = state?.cells ?? [:]
         try require(
             (state == nil || state?.owner == identity) && Set(cells.keys) == Set(d.stateNames),

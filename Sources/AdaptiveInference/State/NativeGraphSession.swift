@@ -78,6 +78,7 @@ public actor NativeGraphSession {
         }
         guard base.bytes <= budget.remaining else { throw AdmissionFailure.insufficientMemory }
         try program.validateInputs(firstEntry, inputs: input.tensors)
+        try base.inputExtents.validate { input.tensors[$0]?.shape }
         let names = descriptor.inputNames.sorted()
         let key = try input.request(ordered: names)
         let bill = try ProgramCosts.function(
@@ -107,6 +108,7 @@ public actor NativeGraphSession {
             try state.owner.validate(input.entry, inputs: input.tensors, state: state.native)
         } else {
             try program.validateInputs(input.entry, inputs: input.tensors)
+            try base.inputExtents.validate { input.tensors[$0]?.shape }
         }
         busy = true
         defer { busy = false }
@@ -207,6 +209,9 @@ public extension ModelHandle {
     func sequenceSession() throws -> SequenceSession {
         guard let contract = sequenceContract else {
             throw AdaptiveError("no resolved sequence, supply a sequence contract or select a native entry")
+        }
+        if programInference?.stateInputAxes.isEmpty == false {
+            throw AdaptiveError("use stream() to bind model-labelled dimensions from the prompt")
         }
         return try sequenceSession(contract)
     }

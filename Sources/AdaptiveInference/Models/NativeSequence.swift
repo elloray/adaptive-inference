@@ -63,16 +63,21 @@ struct NativeSequence: Sendable {
     static let phase = SequenceBindings.phase
     static let prefix = SequenceBindings.prefix
     let contract: SequenceSession.Contract
+    let binding: ProgramPromptBinding?
     private let prompt, token: [String]
     private let carry: Set<String>
     private let visiblePrefill, visibleDecode: Bool
 
-    init(_ contract: SequenceSession.Contract, entries: [ProgramSummary.Entry]) throws {
+    init(
+        _ contract: SequenceSession.Contract, entries: [ProgramSummary.Entry],
+        binding: ProgramPromptBinding? = nil
+    ) throws {
         guard let a = entries.first(where: { $0.name == contract.prefill }),
             let b = entries.first(where: { $0.name == contract.decode }),
             !entries.contains(where: { $0.name.hasPrefix(Self.prefix) })
         else { throw AdaptiveError("unresolved or conflicting adaptive.sequence entry") }
         self.contract = contract
+        self.binding = binding
         let owned = Set(contract.links.keys).union(contract.retained.keys)
         carry = owned
         let updated = Set(contract.links.values)
@@ -81,6 +86,23 @@ struct NativeSequence: Sendable {
         visibleDecode = b.outputs.contains { !updated.contains($0) }
         prompt = a.inputs.filter { !contract.zeroed.contains($0) }.sorted()
         token = b.inputs.filter { !owned.contains($0) }.sorted()
+    }
+
+    /// Decode the canonical prefill prefix only. Admission, pricing and
+    /// dispatch must agree on logical shapes across all preferences.
+    func boundContract(for request: RequestClass) throws -> SequenceSession.Contract {
+        guard let binding else { return contract }
+        guard request.phase == Self.phase else { throw AdmissionFailure.unavailable }
+        let dimensions = request.shape
+        var offset = 0, shapes = [String: [Int]]()
+        for name in prompt {
+            guard offset < dimensions.count, (1...65).contains(dimensions[offset]),
+                dimensions[offset] <= dimensions.count - offset else { throw AdmissionFailure.unavailable }
+            let end = offset + dimensions[offset]
+            shapes[name] = Array(dimensions[(offset + 1)..<end])
+            offset = end
+        }
+        return try binding.bind(contract, shapes: shapes)
     }
 
     private func accepts(_ steps: Int) -> Bool {
@@ -102,7 +124,7 @@ struct NativeSequence: Sendable {
         guard accepts(key, program: program) else { throw AdmissionFailure.unavailable }
         let validation: SequenceSession
         do {
-            validation = try SequenceSession(program: program, contract: contract)
+            validation = try SequenceSession(program: program, contract: boundContract(for: key))
         } catch { throw AdmissionFailure.unavailable }
         guard validation.stateBytes <= budget.remaining, validation.stateBytes <= resources.available else {
             throw AdmissionFailure.insufficientMemory
@@ -118,14 +140,17 @@ struct NativeSequence: Sendable {
         _ input: FunctionInput, on program: Program, budget: MemoryBudget, expected key: RequestClass
     ) async throws -> [String: NDArray] {
         guard try classify(input) == key else { throw AdaptiveError("wrong native sequence request class") }
-        let session = try SequenceSession(program: program, contract: contract, stateBudget: budget)
+        let session = try SequenceSession(program: program, contract: boundContract(for: key), stateBudget: budget)
         let initial = try SequenceBindings.read(input, prompt, "prefill/")
         try program.validateInputs(contract.prefill, inputs: initial, suppliedBySession: contract.zeroed)
+        let extents = session.base.inputExtents
+        try extents.validate { initial[$0]?.shape }
         // Reject malformed continuation shapes and dtypes before prefill.
         for i in 0..<key.expectedSteps {
             try Task.checkCancellation()
-            try program.validateInputs(
-                contract.decode, inputs: SequenceBindings.read(input, token, "decode/\(i)/"), suppliedBySession: carry)
+            let step = try SequenceBindings.read(input, token, "decode/\(i)/")
+            try program.validateInputs(contract.decode, inputs: step, suppliedBySession: carry)
+            try extents.validate { step[$0]?.shape }
         }
         var outputs = [String: NDArray]()
         let first = try await session.prefill(initial)

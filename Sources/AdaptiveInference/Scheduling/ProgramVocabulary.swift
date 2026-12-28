@@ -62,3 +62,35 @@ extension ProgramIntegerInput {
         return [name: Self(basis: .vocabulary, ranges: [range])]
     }
 }
+
+extension ProgramInterface {
+    /// Resolve roles before hiding any prompt, carried or retained ports.
+    /// Callers first check the complete loaded interface against the asset.
+    func tokenDomains(
+        facts: ProgramFacts, operations: [String: Int]
+    ) -> [String: [String: ProgramIntegerInput]] {
+        guard facts.vocabulary != nil, !facts.vocabularyConflict else { return [:] }
+        var result = [String: [String: ProgramIntegerInput]]()
+        for (name, fn) in functions {
+            let proof = ProgramIntegerInput.tokens(
+                facts: facts, operations: operations, inputs: fn.inputs, outputs: fn.outputs,
+                complete: functions.count == 1 && fn.states.isEmpty)
+            if !proof.isEmpty { result[name] = proof }
+        }
+        return result
+    }
+}
+
+extension ProgramIntegerInput {
+    /// A concrete frame may disqualify an inferred token range. Removing a
+    /// second role or a conflicting output must never create a new range.
+    static func confirmedTokens(
+        declared: [String: Self], facts: ProgramFacts, operations: [String: Int],
+        inputs: [String: ProgramTensor], outputs: [String: ProgramTensor], complete: Bool
+    ) -> [String: Self] {
+        guard !declared.isEmpty else { return [:] }
+        let visible = tokens(
+            facts: facts, operations: operations, inputs: inputs, outputs: outputs, complete: complete)
+        return declared.filter { visible[$0.key] == $0.value }
+    }
+}

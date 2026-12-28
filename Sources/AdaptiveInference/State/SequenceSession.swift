@@ -112,6 +112,7 @@ public actor SequenceSession {
         try require(contract.zeroed.isDisjoint(with: inputs.keys), "initial feedback is owned by the session")
         try Task.checkCancellation()
         try program.validateInputs(contract.prefill, inputs: inputs, suppliedBySession: contract.zeroed)
+        try base.inputExtents.validate { inputs[$0]?.shape ?? base.zeroed[$0]?.shape }
         busy = true
         defer { busy = false }
         if let meteredOwner {
@@ -174,6 +175,7 @@ public actor SequenceSession {
         try Task.checkCancellation()
         try frame.owner.validateInputs(
             contract.decode, inputs: inputs, suppliedBySession: Set(frame.carry.keys))
+        try frame.placement.inputExtents.validate { inputs[$0]?.shape ?? frame.carry[$0]?.shape }
         busy = true
         defer { busy = false }
         if let meteredOwner {

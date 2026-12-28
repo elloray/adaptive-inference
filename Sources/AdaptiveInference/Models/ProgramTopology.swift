@@ -51,10 +51,11 @@ struct ProgramTopology: Sendable {
         }
         paths = extra
         routes += extra
-        // Old plans did not key the phase-specific feedback or state binder.
+        // Feedback can also be inferred between stateless functions.
+        // Old plans predate the current binding and token-domain checks.
         let stateful = sequence != nil || asset.summary.entries.contains { !$0.states.isEmpty }
-        let revision = guarded ? "guarded-state-2"
-            : (stateful ? "program-state-2" : (entry == nil ? "program-1" : "composable-2"))
+        let revision = guarded ? "guarded-state-3"
+            : (stateful ? "program-state-3" : (entry == nil ? "program-2" : "composable-3"))
         identity = try PlanIdentity(
             model: asset.digest, revision: revision,
             routes: routes, hardware: hardware)

@@ -47,7 +47,7 @@ struct ProgramFrame: Sendable {
         self.budget = budget
         lease = try budget?.reserve(placement.fixed.stateBytes)
         native = descriptor.stateNames.isEmpty
-            ? nil : try placement.owner.makeBoundState(for: first, descriptors: placement.native)
+            ? nil : try placement.owner.makeBoundState(for: first, placement: placement)
         if let budget {
             if placement.live.retained > 0 { retained = try budget.reserve(placement.live.retained) }
             if placement.live.feedback > 0 {
