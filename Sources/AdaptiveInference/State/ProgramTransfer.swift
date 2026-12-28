@@ -5,19 +5,64 @@ import Synchronization
 /// One session's private bindings. A live frame and its tentative replacement
 /// hold separate leases until the session publishes the new owner.
 struct ProgramFrame: Sendable {
-    let placement: ProgramPlacement
+    private(set) var placement: ProgramPlacement
     var owner: Program { placement.owner }
     let native: ProgramState?
     var carry = [String: NDArray]()
     private let lease: MemoryBudget.Reservation?
+    private let budget: MemoryBudget?
+    private var retained: MemoryBudget.Reservation?
+    private var feedback = [MemoryBudget.Reservation]()
 
     init(_ placement: ProgramPlacement, first: String, budget: MemoryBudget?) throws {
         guard let descriptor = placement.owner.descriptors[first],
             placement.cost.owner == .coreAI(placement.preference) else { throw AdmissionFailure.unavailable }
         self.placement = placement
-        lease = try budget?.reserve(placement.bytes)
+        self.budget = budget
+        lease = try budget?.reserve(placement.fixed.stateBytes)
         native = descriptor.stateNames.isEmpty
             ? nil : try placement.owner.makeBoundState(for: first, descriptors: placement.native)
+        if let budget {
+            if placement.live.retained > 0 { retained = try budget.reserve(placement.live.retained) }
+            if placement.live.feedback > 0 { feedback = [try budget.reserve(placement.live.feedback)] }
+        }
+    }
+
+    /// The new explicit output coexists with the old input. Acquire at
+    /// least its known logical lower bound before submitting a decode.
+    func prepareUpdate() throws -> MemoryBudget.Reservation? {
+        guard placement.live.updateBytes > 0 else { return nil }
+        return try budget?.reserve(placement.live.updateBytes)
+    }
+
+    /// Validate every edge before committing any of them. A retained
+    /// tensor is charged once. Output-dependent padding and growth are
+    /// charged as soon as the runtime exposes them.
+    mutating func install(
+        _ values: [String: NDArray], decoding: Bool, provision: MemoryBudget.Reservation? = nil
+    ) throws {
+        let old = placement.live
+        var shapes = [String: [Int]]()
+        for name in placement.deferred.keys {
+            guard let tensor = values[name] else { throw AdaptiveError("missing dynamic feedback") }
+            shapes[name] = tensor.shape
+        }
+        let next = try placement.resolving(
+            shapes, decoding: decoding, previous: decoding ? old : nil, values: values)
+        guard values.count == next.carry.count else { throw AdaptiveError("incomplete recurrent output") }
+        for (name, value) in values { try next.validate(value, for: name) }
+        if let budget, !next.deferred.isEmpty {
+            var update = provision.map { [$0] } ?? []
+            let extra = next.live.feedback - (provision?.bytes ?? 0)
+            guard extra >= 0, !decoding || next.live.retained == old.retained else {
+                throw AdaptiveError("inconsistent feedback allocation")
+            }
+            if extra > 0 { update.append(try budget.reserve(extra)) }
+            if !decoding && next.live.retained > 0 { retained = try budget.reserve(next.live.retained) }
+            feedback = update
+        }
+        carry = values
+        placement = next
     }
 
     /// Used only by generated comparisons. Live session state is never
@@ -83,7 +128,14 @@ struct ProgramTransfer: Sendable {
             guard let target = to.carry[name] else { throw AdmissionFailure.unavailable }
             try charge(port, target)
         }
-        guard bytes > 0 else { throw AdmissionFailure.unavailable }
+        guard from.deferred.keys == to.deferred.keys, bytes > 0 || !from.deferred.isEmpty else {
+            throw AdmissionFailure.unavailable
+        }
+        for (name, spec) in from.deferred {
+            guard let other = to.deferred[name], spec.compatible(with: other) else {
+                throw AdmissionFailure.unavailable
+            }
+        }
         original = from
         alternate = to
         self.contract = contract
@@ -91,15 +143,49 @@ struct ProgramTransfer: Sendable {
         self.budget = budget
     }
 
-    func move(_ source: ProgramFrame, resources: Resources) throws -> ProgramFrame {
-        let target: ProgramPlacement
-        if source.owner === reference { target = alternate }
-        else if source.owner === candidate { target = original }
-        else { throw AdmissionFailure.unavailable }
+    /// The fixed contribution can be zero for an all-dynamic cache.
+    /// No move is priced from an unresolved descriptor.
+    func liveBytes(_ placement: ProgramPlacement) throws -> Int {
+        guard placement.owner === reference || placement.owner === candidate,
+            placement.live.shapes.count == original.deferred.count,
+            placement.live.logical <= Int.max - logicalBytes,
+            logicalBytes + placement.live.logical > 0 else { throw AdmissionFailure.unavailable }
+        return logicalBytes + placement.live.logical
+    }
 
-        guard Set(source.carry.keys) == Set(target.carry.keys)
+    /// A forecast is arithmetic on checked shapes only. It never asks
+    /// Core AI to resolve or allocate a speculative future tensor.
+    func projectedBytes(_ shapes: [String: [Int]]) throws -> Int {
+        guard shapes.count == original.deferred.count else { throw AdmissionFailure.unavailable }
+        var result = logicalBytes
+        for (name, shape) in shapes {
+            guard let port = original.deferred[name] else { throw AdmissionFailure.unavailable }
+            let spec = ProgramTensor(shape: shape, type: port.input.scalarType)
+            guard spec.matches(port.input), spec.matches(port.update ?? port.prompt) else {
+                throw AdmissionFailure.unavailable
+            }
+            let bytes = try spec.bytes
+            guard bytes <= min(Int(Int32.max), Int.max - result) else { throw AdmissionFailure.insufficientMemory }
+            result += bytes
+        }
+        return result
+    }
+
+    func move(
+        _ source: ProgramFrame, resources: Resources, nextUpdateBytes: Int = 0
+    ) throws -> ProgramFrame {
+        let base: ProgramPlacement
+        if source.owner === reference { base = alternate }
+        else if source.owner === candidate { base = original }
         else { throw AdmissionFailure.unavailable }
-        guard target.bytes <= budget.remaining, target.bytes <= resources.available / 2
+        let state = source.placement.live
+        let target = try base.resolving(state.shapes, decoding: state.decoding, previous: state)
+        guard source.carry.count == target.carry.count,
+            try liveBytes(source.placement) == liveBytes(target) else { throw AdmissionFailure.unavailable }
+        // The source is still leased. Admit the destination and a resumed
+        // update together. A lost race is retried only before submission.
+        let room = min(budget.remaining, resources.available / 2)
+        guard target.bytes <= room, max(nextUpdateBytes, target.live.updateBytes) <= room - target.bytes
         else { throw AdmissionFailure.insufficientMemory }
         try Task.checkCancellation()
         var next = try ProgramFrame(target, first: contract.prefill, budget: budget)
@@ -119,7 +205,7 @@ struct ProgramTransfer: Sendable {
         } else if next.native != nil { throw AdmissionFailure.unavailable }
 
         for (name, value) in source.carry {
-            guard let d = target.carry[name] else {
+            guard let d = target.carry[name], let src = source.placement.carry[name], Self.canCopy(src, d) else {
                 throw AdmissionFailure.unavailable
             }
             var output = try ProgramState.zeroed(d)

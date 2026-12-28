@@ -1,10 +1,9 @@
 import CoreAI
 
-/// Resolve one logical state slot before any allocation or device work.
-/// A dynamic axis must be fixed by another port or by the model's contract.
-/// No output-dependent growth, implicit truncation or inferred KV order.
+/// Mutable buffers and initial zeroes require a concrete binding before
+/// the first call. Output-backed slots may resolve after a successful call.
 enum ProgramDimensions {
-    static func unify(_ shapes: [[Int]], with declared: [Int]?) throws -> [Int] {
+    static func template(_ shapes: [[Int]], with declared: [Int]?) throws -> [Int] {
         guard let first = shapes.first, first.count <= 64 else {
             throw AdaptiveError("missing or unsupported state dimensions")
         }
@@ -21,6 +20,11 @@ enum ProgramDimensions {
                 result[i] = shape[i]
             }
         }
+        return result
+    }
+
+    static func unify(_ shapes: [[Int]], with declared: [Int]?) throws -> [Int] {
+        let result = try template(shapes, with: declared)
         guard result.allSatisfy({ $0 > 0 }) else {
             throw AdaptiveError("unresolved state dimensions, supply stateShapes")
         }
@@ -53,8 +57,19 @@ enum ProgramDimensions {
 /// together. A different preference can require a different byte count.
 struct ProgramPlacement: Sendable {
     let owner: Program
-    let cost: ColdStartEstimate.StateCost
-    let native, carry, zeroed: [String: NDArrayDescriptor]
+    let fixed: ColdStartEstimate.StateCost
+    let native, zeroed: [String: NDArrayDescriptor]
+    let deferred: [String: ProgramCarryPort]
+    private(set) var carry: [String: NDArrayDescriptor]
+    private(set) var live = ProgramCarryLayout()
+    var cost: ColdStartEstimate.StateCost {
+        guard !deferred.isEmpty else { return fixed }
+        return .init(
+            owner: fixed.owner, capacity: nil, stateBytes: fixed.stateBytes + live.bytes,
+            kvBytes: nil, kvReadBytes: nil, kvWriteBytes: nil, nativeBytes: fixed.nativeBytes,
+            feedbackBytes: (fixed.feedbackBytes ?? 0) + live.feedback,
+            retainedBytes: (fixed.retainedBytes ?? 0) + live.retained, decodeSteps: nil)
+    }
     var preference: Preference { owner.preference }
     var bytes: Int { cost.stateBytes }
 
@@ -86,6 +101,7 @@ struct ProgramPlacement: Sendable {
             return concrete
         }
 
+        var delayed = [String: ProgramCarryPort]()
         var states = [String: NDArrayDescriptor]()
         var targets = [String: NDArrayDescriptor]()
         var seed = [String: NDArrayDescriptor]()
@@ -102,26 +118,76 @@ struct ProgramPlacement: Sendable {
                 array(next.inputDescriptor(of: input)), array(first.outputDescriptor(of: output)),
                 array(next.outputDescriptor(of: output)),
             ]
-            if c.zeroed.contains(input) { ports.append(try array(first.inputDescriptor(of: input))) }
+            let initial = c.zeroed.contains(input) ? try array(first.inputDescriptor(of: input)) : nil
+            if c.stateShapes[input] == nil, initial?.hasDynamicShape != true,
+                let port = try ProgramCarryPort(input: ports[0], prompt: ports[1], update: ports[2]) {
+                if let initial {
+                    guard initial.scalarType == port.input.scalarType, initial.minimumByteCount > 0 else {
+                        throw AdaptiveError("invalid initial feedback input")
+                    }
+                    seed[input] = initial
+                }
+                delayed[input] = port
+                continue
+            }
+            if let initial { ports.append(initial) }
             let resolved = try resolve(input, ports)
             targets[input] = resolved[0]
             if c.zeroed.contains(input) { seed[input] = resolved.last }
         }
         let feedback = extent - nativeBytes
         for (input, output) in c.retained {
-            let ports = try resolve(input, [
-                array(next.inputDescriptor(of: input)), array(first.outputDescriptor(of: output)),
-            ])
+            let target = try array(next.inputDescriptor(of: input))
+            let initial = try array(first.outputDescriptor(of: output))
+            if c.stateShapes[input] == nil, let port = try ProgramCarryPort(input: target, prompt: initial) {
+                delayed[input] = port
+                continue
+            }
+            let ports = try resolve(input, [target, initial])
             targets[input] = ports[0]
         }
         self.owner = owner
         native = states
         carry = targets
         zeroed = seed
-        cost = .init(
+        deferred = delayed
+        fixed = .init(
             owner: .coreAI(owner.preference), capacity: nil, stateBytes: extent, kvBytes: nil,
             kvReadBytes: nil, kvWriteBytes: nil, nativeBytes: nativeBytes,
             feedbackBytes: feedback, retainedBytes: extent - nativeBytes - feedback, decodeSteps: nil)
+    }
+
+    var deferredSeedBytes: Int {
+        get throws {
+            var bytes = 0
+            for (name, spec) in zeroed where deferred[name] != nil {
+                guard spec.minimumByteCount <= Int.max - bytes else { throw AdmissionFailure.insufficientMemory }
+                bytes += spec.minimumByteCount
+            }
+            return bytes
+        }
+    }
+
+    /// Rebuild the input descriptors from the logical extents for this
+    /// particular preference. Never transplant source strides or padding.
+    func resolving(
+        _ shapes: [String: [Int]], decoding: Bool, previous: ProgramCarryLayout? = nil,
+        values: [String: NDArray]? = nil
+    ) throws -> Self {
+        guard shapes.count == deferred.count else { throw AdaptiveError("incomplete feedback geometry") }
+        guard !deferred.isEmpty else { return self }
+        var result = self
+        var next = ProgramCarryLayout()
+        next.decoding = decoding
+        for (name, spec) in deferred {
+            guard let shape = shapes[name] else { throw AdmissionFailure.unavailable }
+            let d = try next.bind(
+                spec, named: name, shape: shape, previous: previous, value: values?[name],
+                limit: Int.max - fixed.stateBytes)
+            result.carry[name] = d
+        }
+        result.live = next
+        return result
     }
 
     func validate(_ value: NDArray, for input: String) throws {

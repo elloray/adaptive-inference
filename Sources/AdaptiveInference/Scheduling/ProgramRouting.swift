@@ -40,7 +40,7 @@ struct ProgramRouting: Sendable {
         if let frames = record?.probeFrames {
             do {
                 let plan = try await search.compareStream(
-                    model, key: key, frames: frames, stateBytes: reference.bytes, current: resources)
+                    model, key: key, frames: frames, current: resources)
                 try Task.checkCancellation()
                 history.publish(plan, for: key)
                 record = history.read(key)
@@ -66,7 +66,8 @@ struct ProgramRouting: Sendable {
         }
         let live = resources()
         guard live.permitsExploration(on: model.identity.hardware),
-            candidate.bytes <= model.stateBudget.remaining, candidate.bytes <= live.available / 4 else {
+            let peak = try? candidate.statePeak(plan.frames),
+            peak <= model.stateBudget.remaining, peak <= live.available / 4 else {
             return opening(.constrained, "insufficient headroom for alternate program")
         }
         return opening(.admitted, "whole stream passed generated comparisons and reuse gate", on: candidate)
@@ -120,19 +121,36 @@ struct ProgramRouting: Sendable {
         guard outbound || frame.owner === link.candidate,
             let evidence = history.read(trace.key), !outbound || evidence.declined == nil,
             let likely = evidence.lengths.remaining(after: done, nextRequested: true),
+            let bytes = try? link.liveBytes(frame.placement),
+            plan.state(after: done) == frame.placement.live.shapes else { return frame }
+        let remaining = min(likely, trace.key.contract.limit - done)
+        guard remaining > 0, let shapes = plan.state(after: done + remaining),
+            let projected = try? link.projectedBytes(shapes),
+            let nextShapes = plan.state(after: done + 1), let next = try? link.projectedBytes(nextShapes),
+            next >= bytes, projected >= next,
             var offer = rates.offer(
                 toDevice: outbound, host: link.reference.preference.rawValue, recent: trace.progress.recent,
-                remaining: min(likely, trace.key.contract.limit - done), bytes: link.logicalBytes,
+                remaining: remaining, bytes: bytes,
                 uses: evidence.lengths.projectedUses(after: done),
-                observedMS: outbound ? evidence.uploadMS : evidence.downloadMS)
+                observedMS: outbound ? evidence.uploadMS : evidence.downloadMS, projectedBytes: projected)
         else { return frame }
         offer.afterSteps = done
         trace.progress.last = offer
         let live = resources()
         guard offer.profitable, live.permitsExploration(on: model.identity.hardware) else { return frame }
+        // Reject even a profitable proposal if the projected live data
+        // alone cannot fit. Actual padded reservations remain authoritative.
+        let unchanged = bytes - frame.placement.live.updateBytes
+        let inUse = link.budget.reserved
+        let headroom = link.budget.limit - max(0, inUse - frame.placement.bytes)
+        guard projected <= headroom, projected - unchanged <= headroom - projected,
+            projected <= live.available / 2 else {
+            trace.reason = "projected feedback exceeds current headroom"
+            return frame
+        }
         do {
             let tick = ContinuousClock.now
-            let moved = try link.move(frame, resources: live)
+            let moved = try link.move(frame, resources: live, nextUpdateBytes: next - unchanged)
             try Task.checkCancellation()
             trace.progress.moved(offer, ms: milliseconds(.now - tick), after: done)
             trace.progress.stopped = !outbound
@@ -142,6 +160,10 @@ struct ProgramRouting: Sendable {
         } catch is CancellationError { throw CancellationError() }
         catch {
             try Task.checkCancellation()
+            if case AdmissionFailure.insufficientMemory = error {
+                trace.reason = "insufficient headroom for state transfer, retaining current preference"
+                return frame
+            }
             trace.progress.stopped = true
             trace.reason = "state transfer declined before submission"
             if !(error is AdmissionFailure) { history.decline(trace.key, reason: trace.reason) }

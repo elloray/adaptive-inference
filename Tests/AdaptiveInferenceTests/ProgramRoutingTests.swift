@@ -201,15 +201,12 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
     #expect(pool.reserved == 0)
 }
 
-@Test(.enabled(if: hasFixtures)) func dynamicFeedbackRejectsAnUnboundedOrChangingSlot() async throws {
+@Test(.enabled(if: hasFixtures)) func declaredShapesStillPinOtherwiseDynamicFeedback() async throws {
     let asset = try Artifact.open(fixtures.appending(path: "family/dynamic.aimodel"))
     let store = try ProgramStore()
     let program = try await store.open(asset, preference: .cpu).program
     let alternate = try await store.open(asset, preference: .system).program
     let pool = try MemoryBudget(bytes: 1 << 20)
-    let unbounded = SequenceSession.Contract(
-        prefill: "add", decode: "add", limit: 3, links: ["x": "twice"])
-    #expect(throws: AdaptiveError.self) { try SequenceSession(program: program, contract: unbounded) }
     let contract = SequenceSession.Contract(
         prefill: "add", decode: "add", limit: 3, links: ["x": "twice"], stateShapes: ["x": [1, 8, 7]])
     let stream = try SequenceSession(program: program, contract: contract, stateBudget: pool)
@@ -227,4 +224,89 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
     #expect(try state.tensor("x").values(Float.self) == [Float](repeating: 4, count: 56))
     try await stream.reset()
     #expect(pool.reserved == 0)
+}
+
+@Test func dynamicFeedbackTracksOneGrowingAxisAndRejectsShapeDrift() throws {
+    let a = [1, 5, 2, 8], b = [1, 6, 2, 8]
+    #expect(try ProgramCarryLayout.growthAxis(from: a, to: b, prior: nil, retained: false) == 1)
+    #expect(try ProgramCarryLayout.growthAxis(from: b, to: b, prior: 1, retained: false) == 1)
+    #expect(throws: AdaptiveError.self) {
+        try ProgramCarryLayout.growthAxis(from: b, to: a, prior: 1, retained: false)
+    }
+    #expect(throws: AdaptiveError.self) {
+        try ProgramCarryLayout.growthAxis(from: a, to: b, prior: nil, retained: true)
+    }
+    #expect(throws: AdaptiveError.self) {
+        try ProgramCarryLayout.growthAxis(from: b, to: [1, 6, 3, 8], prior: 1, retained: false)
+    }
+    #expect(throws: AdaptiveError.self) {
+        try ProgramCarryLayout.growthAxis(from: a, to: [1, 6, 3, 8], prior: nil, retained: false)
+    }
+    let frames = (0...3).map { i in ["a": [1, 5 + i, 8], "b": [2, 4, 10 + i * 2], "c": [5, 4]] }
+    let series = try #require(ProgramGrowth(frames))
+    #expect(series.shapes(after: 20) == ["a": [1, 25, 8], "b": [2, 4, 50], "c": [5, 4]])
+    #expect(series.shapes(after: Int.max) == nil)
+    #expect(ProgramGrowth(Array(frames.prefix(3))) == nil)
+    #expect(ProgramGrowth(frames + [frames[3]]) == nil)
+}
+
+@Test(.enabled(if: hasFixtures)) func outputBoundFeedbackResolvesAgainAfterPromptReplacement() async throws {
+    let asset = try Artifact.open(fixtures.appending(path: "family/dynamic.aimodel"))
+    let store = try ProgramStore()
+    let program = try await store.open(asset, preference: .cpu).program
+    let alternate = try await store.open(asset, preference: .system).program
+    let pool = try MemoryBudget(bytes: 1 << 20)
+    let contract = SequenceSession.Contract(prefill: "add", decode: "add", limit: 3, links: ["x": "twice"])
+    let stream = try SequenceSession(program: program, contract: contract, stateBudget: pool)
+    let link = try ProgramTransfer(reference: program, candidate: alternate, contract: contract, budget: pool)
+    #expect(stream.stateBytes == 0 && stream.dynamicStateShapes.isEmpty)
+    let x = try NDArray([Float](repeating: 1, count: 56), [1, 8, 7])
+    let y = try NDArray([Float](repeating: 2, count: 84), [1, 12, 7])
+    try await stream.prefill(["x": x])
+    #expect(stream.dynamicStateShapes == ["x": [1, 8, 7]])
+    #expect(stream.stateBytes >= 56 * 4 && pool.reserved == stream.stateBytes)
+    do {
+        let hold = try pool.reserve(pool.remaining)
+        defer { withExtendedLifetime(hold) {} }
+        await #expect(throws: AdmissionFailure.self) { try await stream.prefill(["x": y]) }
+        await #expect(throws: AdmissionFailure.self) { try await stream.decode([:]) }
+        #expect(await stream.steps == 0)
+        #expect(stream.dynamicStateShapes == ["x": [1, 8, 7]])
+    }
+    let moved = try await stream.transferForProbe(link, resources: .current())
+    #expect(moved == 56 * 4 && stream.preference == .system)
+    _ = try await stream.decode([:])
+    let state = await stream.explicitState
+    #expect(try state.tensor("x").values(Float.self) == [Float](repeating: 4, count: 56))
+    try await stream.prefill(["x": y])
+    #expect(stream.dynamicStateShapes == ["x": [1, 12, 7]])
+    #expect(stream.stateBytes >= 84 * 4 && pool.reserved == stream.stateBytes)
+    try await stream.reset()
+    #expect(stream.dynamicStateShapes.isEmpty && stream.stateBytes == 0 && pool.reserved == 0)
+}
+
+@Test(.enabled(if: hasFixtures)) func explicitStateTransfersUseTheLiveStrideAndExtent() async throws {
+    // Supply completed output tensors directly to the frame ABI to exercise
+    // growth independently of the fixture's shape-preserving arithmetic.
+    let asset = try Artifact.open(fixtures.appending(path: "family/dynamic.aimodel"))
+    let store = try ProgramStore()
+    let a = try await store.open(asset, preference: .cpu).program
+    let b = try await store.open(asset, preference: .system).program
+    let pool = try MemoryBudget(bytes: 1 << 20)
+    let contract = SequenceSession.Contract(prefill: "add", decode: "add", limit: 8, links: ["x": "twice"])
+    let bridge = try ProgramTransfer(reference: a, candidate: b, contract: contract, budget: pool)
+    var frame = try ProgramFrame(bridge.original, first: "add", budget: pool)
+    for n in 5...10 {
+        let data = (0..<(7 * n)).map { Float($0 + n) }
+        let value = try NDArray(data, [1, n, 7])
+        try frame.install(["x": value], decoding: n > 5, provision: frame.prepareUpdate())
+        if n == 7 || n == 9 { frame = try bridge.move(frame, resources: .current()) }
+        #expect(try bridge.liveBytes(frame.placement) == 7 * n * 4)
+        #expect(try frame.carry.tensor("x").values(Float.self) == data)
+        #expect(frame.placement.bytes == pool.reserved)
+    }
+    #expect(frame.owner === a)
+    let shorter = try NDArray([Float](repeating: 0, count: 63), [1, 9, 7])
+    #expect(throws: AdaptiveError.self) { try frame.install(["x": shorter], decoding: true) }
+    #expect(frame.placement.live.shapes["x"] == [1, 10, 7])
 }

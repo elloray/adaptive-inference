@@ -7,9 +7,20 @@ private struct SequenceProbe: Sendable {
     let contract: SequenceSession.Contract
     let prompt: [String: NDArray]
     let tokens: [[String: NDArray]]
+    let frames: [ProgramStepShape]
 
-    init(_ input: FunctionInput, contract: SequenceSession.Contract, program: Program, steps: Int) throws {
-        guard let a = program.descriptors[contract.prefill], let b = program.descriptors[contract.decode] else {
+    private func checkState(_ stream: SequenceSession, after step: Int) throws {
+        guard stream.dynamicStateShapes == frames[step].state else {
+            throw AdaptiveError("generated request changed feedback extents")
+        }
+    }
+
+    init(
+        _ input: FunctionInput, contract: SequenceSession.Contract, program: Program, frames: [ProgramStepShape]
+    ) throws {
+        self.frames = frames
+        let steps = frames.count - 1
+        guard steps > 0, let a = program.descriptors[contract.prefill], let b = program.descriptors[contract.decode] else {
             throw AdmissionFailure.unavailable
         }
         self.contract = contract
@@ -32,6 +43,7 @@ private struct SequenceProbe: Sendable {
         let tick = ContinuousClock.now
         let first = try await stream.prefill(prompt)
         let prefillMS = milliseconds(.now - tick)
+        try checkState(stream, after: 0)
         var outputs = [String: NDArray]()
         for (name, tensor) in first { outputs["prefill/" + name] = tensor }
         var stepsMS = 0.0
@@ -40,6 +52,7 @@ private struct SequenceProbe: Sendable {
             let step = ContinuousClock.now
             let values = try await stream.decode(token)
             stepsMS += milliseconds(.now - step)
+            try checkState(stream, after: index + 1)
             for (name, tensor) in values { outputs["decode/\(index)/" + name] = tensor }
         }
         return (Sample(promptMS: prefillMS, decodeMS: stepsMS), outputs)
@@ -48,8 +61,11 @@ private struct SequenceProbe: Sendable {
     struct Handoff: Sendable {
         var up = 0.0, down = 0.0
         var firstUp = 0.0, firstDown = 0.0
+        var upBytes = 0, downBytes = 0
 
         mutating func record(_ sample: Self) {
+            upBytes = sample.upBytes
+            downBytes = sample.downBytes
             up = max(up, sample.up)
             down = max(down, sample.down)
             firstUp = max(firstUp, sample.firstUp)
@@ -74,6 +90,8 @@ private struct SequenceProbe: Sendable {
         try check()
         let expected = try await control.prefill(prompt)
         let actual = try await switched.prefill(prompt)
+        try checkState(control, after: 0)
+        try checkState(switched, after: 0)
         guard try ProgramResponse.matches(actual, expected) else { throw AdmissionFailure.unavailable }
         try await switched.verifyState(against: control)
         var sample = Handoff()
@@ -81,15 +99,23 @@ private struct SequenceProbe: Sendable {
             try check()
             if let bridge = transfer, i == 1 || i == tokens.count - 1 {
                 let start = ContinuousClock.now
-                try await switched.transferForProbe(bridge, resources: current())
+                let size = try await switched.transferForProbe(bridge, resources: current())
                 let elapsed = milliseconds(.now - start)
-                if i == 1 { sample.up = elapsed } else { sample.down = elapsed }
+                if i == 1 {
+                    sample.up = elapsed
+                    sample.upBytes = size
+                } else {
+                    sample.down = elapsed
+                    sample.downBytes = size
+                }
                 try await switched.verifyState(against: control)
             }
             let reference = try await control.decode(token)
             let start = ContinuousClock.now
             let result = try await switched.decode(token)
             let elapsed = milliseconds(.now - start)
+            try checkState(control, after: i + 1)
+            try checkState(switched, after: i + 1)
             if transfer != nil {
                 if i == 1 { sample.firstUp = elapsed }
                 if i == tokens.count - 1 { sample.firstDown = elapsed }
@@ -130,7 +156,7 @@ extension ProgramSearch {
 
     func compareStream(
         _ model: CoreWorkload, key: ProgramStreamKey, frames: [ProgramStepShape],
-        stateBytes: Int, current: @escaping @Sendable () -> Resources
+        current: @escaping @Sendable () -> Resources
     ) async throws -> ProgramStreamPlan {
         guard !comparing else { throw ProbeFailure.unavailable }
         guard streamChecks < 4, frames.count >= 2 else { throw AdmissionFailure.unavailable }
@@ -140,6 +166,8 @@ extension ProgramSearch {
         let steps = request.expectedSteps
         let reference = try model.stateOwner()
         let hardware = model.identity.hardware, budget = model.stateBudget
+        let base = try ProgramPlacement(owner: reference, contract: key.contract)
+        let stateBytes = try base.statePeak(frames)
         @Sendable func check() throws {
             try Task.checkCancellation()
             let live = current()
@@ -153,9 +181,8 @@ extension ProgramSearch {
         defer { comparing = false }
         let baseline = reference.preference
         let first = try probe.input(pass: 0)
-        let base = try SequenceSession(program: reference, contract: key.contract).base
-        guard base.bytes == stateBytes else { throw AdmissionFailure.unavailable }
         var placements = [baseline: base]
+        var peaks = [baseline: stateBytes]
         var issues = [String: String]()
         for unit in alternatives(for: model) {
             try check()
@@ -163,11 +190,13 @@ extension ProgramSearch {
                 try asset.summary.checkRecurrent(on: unit)
                 let pair = try await store.open(asset, preference: unit)
                 let stream = try SequenceSession(program: pair.program, contract: key.contract)
-                guard stream.stateBytes <= budget.remaining, stream.stateBytes <= current().available / 8,
+                let peak = try stream.base.statePeak(frames)
+                guard peak <= budget.remaining, peak <= current().available / 8,
                     compatible(pair.program, with: reference) else {
                     throw AdmissionFailure.unavailable
                 }
                 placements[unit] = stream.base
+                peaks[unit] = peak
             } catch is CancellationError { throw CancellationError() } catch {
                 issues[unit.rawValue] = "specialization or session ABI unavailable"
             }
@@ -180,7 +209,7 @@ extension ProgramSearch {
             try check()
             let sequence = try SequenceProbe(
                 round == 0 ? first : probe.input(pass: round),
-                contract: key.contract, program: reference, steps: steps)
+                contract: key.contract, program: reference, frames: frames)
             var values = [Preference: [String: NDArray]]()
             let offset = round % order.count
             for unit in Array(order.dropFirst(offset)) + Array(order.prefix(offset)) where issues[unit.rawValue] == nil {
@@ -219,13 +248,12 @@ extension ProgramSearch {
         var winner = best(decode: false)
         if let unit = winner, let candidate = programs[unit] {
             do {
-                guard let placement = placements[unit],
-                    max(placement.bytes, stateBytes) <= comparisonLimit,
-                    placement.bytes <= budget.remaining - stateBytes else {
+                guard let peak = peaks[unit], max(peak, stateBytes) <= comparisonLimit,
+                    peak <= budget.remaining - stateBytes else {
                     throw AdmissionFailure.insufficientMemory
                 }
                 let input = try SequenceProbe(
-                    probe.input(pass: rounds), contract: key.contract, program: reference, steps: steps)
+                    probe.input(pass: rounds), contract: key.contract, program: reference, frames: frames)
                 _ = try await input.verify(
                     reference: reference, startingOn: candidate, budget: budget, current: current, check: check)
             } catch is CancellationError { throw CancellationError() }
@@ -243,9 +271,9 @@ extension ProgramSearch {
         // A whole-session win does not authorize moving live state. Even
         // a slow starter can qualify as a faster continuation specialist.
         if let next = best(decode: true) ?? winner, let candidate = programs[next],
-            let target = placements[next], issues[next.rawValue] == nil, steps >= 3,
-            max(target.bytes, stateBytes) <= comparisonLimit, stateBytes <= budget.remaining / 2,
-            target.bytes <= budget.remaining - 2 * stateBytes {
+            let peak = peaks[next], issues[next.rawValue] == nil, steps >= 3,
+            max(peak, stateBytes) <= comparisonLimit, stateBytes <= budget.remaining / 2,
+            peak <= budget.remaining - 2 * stateBytes {
             do {
                 let bridge = try ProgramTransfer(
                     reference: reference, candidate: candidate, contract: key.contract,
@@ -253,7 +281,7 @@ extension ProgramSearch {
                 var worst = SequenceProbe.Handoff()
                 for pass in (rounds + 1)...(rounds + 2) {
                     let input = try SequenceProbe(
-                        probe.input(pass: pass), contract: key.contract, program: reference, steps: steps)
+                        probe.input(pass: pass), contract: key.contract, program: reference, frames: frames)
                     let sample = try await input.verify(
                         reference: reference, startingOn: reference, budget: budget,
                         transfer: bridge, current: current, check: check)
@@ -273,7 +301,7 @@ extension ProgramSearch {
                 route: link.candidate.preference.rawValue, hostMS: median(times(baseline, decode: true)),
                 deviceMS: median(times(link.candidate.preference, decode: true)),
                 uploadMS: measured.up, downloadMS: measured.down,
-                uploadBytes: link.logicalBytes, downloadBytes: link.logicalBytes, qualificationMS: elapsed,
+                uploadBytes: measured.upBytes, downloadBytes: measured.downBytes, qualificationMS: elapsed,
                 firstUploadStepMS: measured.firstUp, firstDownloadStepMS: measured.firstDown)
         } else { prices = nil }
         var fresh: ProgramPlacement?, minimum: Int?
@@ -288,6 +316,8 @@ extension ProgramSearch {
             reference: baseline.rawValue, selected: fresh?.preference.rawValue, mediansMS: totals, rejected: issues,
             preparationAndChecksMS: elapsed, minimumUses: minimum, rounds: rounds,
             hasIntegerInputs: probe.hasIntegerInputs, dynamicOutputBytes: probe.dynamicOutputBytes)
-        return ProgramStreamPlan(trial: trial, frames: frames, fresh: fresh, bridge: link, rates: prices)
+        return ProgramStreamPlan(
+            trial: trial, frames: frames, fresh: fresh, bridge: link, rates: prices,
+            growth: ProgramGrowth(frames.map(\.state)))
     }
 }

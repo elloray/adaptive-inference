@@ -22,6 +22,7 @@ struct ProgramStreamKey: Hashable, Sendable {
 struct ProgramStepShape: Sendable, Equatable {
     let input: [Int]
     let output: ProgramResponse
+    var state: [String: [Int]] = [:]
 
     static func dimensions(_ inputs: [String: NDArray]) -> [Int]? {
         guard inputs.count <= 256 else { return nil }
@@ -60,6 +61,7 @@ struct ProgramStreamPlan: Sendable {
     let fresh: ProgramPlacement?
     let bridge: ProgramTransfer?
     let rates: TransitionRates?
+    let growth: ProgramGrowth?
     var steps: Int { frames.count - 1 }
 }
 
@@ -81,31 +83,33 @@ struct ProgramTrace: Sendable {
     var compatible = true
     var recorded = false
 
-    mutating func record(input: [Int]?, output: [String: NDArray], ms: Double) {
+    mutating func record(
+        input: [Int]?, output: [String: NDArray], ms: Double, state: [String: [Int]] = [:]
+    ) {
         if prefillMS == nil { prefillMS = ms }
         else {
             steps += 1
             decodeMS += ms
             progress.completed(ms: ms)
         }
-        guard compatible, let input, let response = ProgramResponse(output) else {
+        guard compatible, let input, let response = ProgramResponse(output), state.count <= 512,
+            state.allSatisfy({ $0.key.utf8.count <= 1024 && $0.value.count <= 64 }),
+            state.values.reduce(0, { $0 + $1.count }) <= 4096 else {
             compatible = false
             return
         }
-        let row = ProgramStepShape(input: input, output: response)
-        if let plan {
-            if steps <= plan.steps {
-                if plan.frames[steps] != row { compatible = false }
-            } else if plan.frames.last != row {
-                // Growing masks can continue on a valid owner. A new
-                // shape after the sampled prefix cannot authorize a move.
+        let row = ProgramStepShape(input: input, output: response, state: state)
+        if let plan, !plan.matches(row, at: steps) {
+            if steps <= plan.steps { compatible = false }
+            else {
                 progress.stopped = true
+                reason = "unqualified public shape or feedback growth, keeping current preference"
             }
         }
         if steps <= Self.maxSteps { frames.append(row) }
     }
 
-    func report(owner: Preference) -> ProgramSessionStatus {
+    func report(owner: Preference, placement: ProgramPlacement? = nil) -> ProgramSessionStatus {
         let prefix = goal == .performance ? "" : "power uncalibrated, using latency policy. "
         var decision = Decision(
             route: owner.rawValue, requested: goal, objective: .performance, calibrated: false,
@@ -114,10 +118,14 @@ struct ProgramTrace: Sendable {
         decision.coldStatus = status
         decision.programTrial = plan?.trial
         decision.transfers = progress.transfers.isEmpty ? nil : progress.transfers
+        let liveBytes: Int?
+        if let bridge = plan?.bridge, let placement {
+            liveBytes = try? bridge.liveBytes(placement)
+        } else { liveBytes = plan?.bridge?.logicalBytes }
         return ProgramSessionStatus(
             decision: decision, continuation: progress.last, comparedSteps: plan?.steps,
             transferPreference: plan?.bridge?.candidate.preference,
-            transferableBytes: plan?.bridge?.logicalBytes, measuredOutboundMS: plan?.rates?.uploadMS,
+            transferableBytes: liveBytes, measuredOutboundMS: plan?.rates?.uploadMS,
             measuredReturnMS: plan?.rates?.downloadMS, steps: steps)
     }
 }

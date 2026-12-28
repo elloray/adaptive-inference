@@ -17,7 +17,9 @@ public actor SequenceSession {
         /// Explicit feedback inputs initialized to zero by the session.
         public let zeroed: Set<String>
         /// Concrete per-session shapes keyed by native buffer name or
-        /// feedback/retained decode input. Omit for resolvable descriptors.
+        /// feedback/retained decode input. Omit for resolvable descriptors
+        /// or output-backed state whose live extent comes from prefill.
+        /// Declaring a shape pins that slot for the entire session.
         public let stateShapes: [String: [Int]]
 
         public init(
@@ -44,12 +46,15 @@ public actor SequenceSession {
     private nonisolated let published: PublishedProgram
     public nonisolated var preference: Preference { published.current.preference }
     public nonisolated var stateCost: ColdStartEstimate.StateCost { published.current.cost }
+    /// Includes concrete output-backed storage after a successful call.
+    /// Before prefill only the fixed portion is known.
     public nonisolated var stateBytes: Int { stateCost.stateBytes }
+    public nonisolated var dynamicStateShapes: [String: [Int]] { published.current.live.shapes }
     public nonisolated let contract: Contract
     private let routing: ProgramRouting?
     private var trace: ProgramTrace?
     private var frame: ProgramFrame?
-    public var status: ProgramSessionStatus? { trace?.report(owner: preference) }
+    public var status: ProgramSessionStatus? { trace?.report(owner: preference, placement: frame?.placement) }
     private var busy = false
     public private(set) var steps: Int?
 
@@ -119,6 +124,9 @@ public actor SequenceSession {
         var replacement = try ProgramRouting.allocate(
             opening?.placement, reference: base, first: contract.prefill, budget: stateBudget, trace: &nextTrace)
         let owner = replacement.owner
+        let seedBytes = try replacement.placement.deferredSeedBytes
+        let seedLease = seedBytes > 0 ? try stateBudget?.reserve(seedBytes) : nil
+        defer { withExtendedLifetime(seedLease) {} }
         var prompt = inputs
         for (name, spec) in replacement.placement.zeroed {
             prompt[name] = try ProgramState.zeroed(spec)
@@ -126,15 +134,14 @@ public actor SequenceSession {
         let output: [String: NDArray]
         do {
             let result = try await owner.run(contract.prefill, inputs: prompt, state: replacement.native)
-            var (visible, next) = try split(result, on: replacement.placement)
+            var (visible, next) = try split(result)
             for (input, name) in contract.retained {
                 guard let value = visible.removeValue(forKey: name) else {
                     throw AdaptiveError("missing retained output")
                 }
-                try replacement.placement.validate(value, for: input)
                 next[input] = value
             }
-            replacement.carry = next
+            try replacement.install(next, decoding: false)
             output = visible
             try Task.checkCancellation()
         } catch {
@@ -142,7 +149,8 @@ public actor SequenceSession {
             throw error
         }
         nextTrace?.record(
-            input: ProgramStepShape.dimensions(inputs), output: output, ms: milliseconds(.now - start))
+            input: ProgramStepShape.dimensions(inputs), output: output, ms: milliseconds(.now - start),
+            state: replacement.placement.live.shapes)
         finish()
         frame = replacement
         trace = nextTrace
@@ -175,18 +183,24 @@ public actor SequenceSession {
             current = try routing.reconsider(current, trace: &active, entry: contract.decode, shape: shape)
             nextTrace = active
         }
+        let provision = try current.prepareUpdate()
         let token = inputs.merging(current.carry) { _, value in value }
         try current.owner.validate(contract.decode, inputs: token, state: current.native)
         try Task.checkCancellation()
         let start = ContinuousClock.now
         do {
             let result = try await current.owner.run(contract.decode, inputs: token, state: current.native)
-            let (output, next) = try split(result, on: current.placement)
-            for (key, value) in next { current.carry[key] = value }
-            nextTrace?.record(input: shape, output: output, ms: milliseconds(.now - start))
+            let (output, next) = try split(result)
+            let values = current.carry.merging(next) { _, updated in updated }
+            try current.install(values, decoding: true, provision: provision)
+            try Task.checkCancellation()
+            nextTrace?.record(
+                input: shape, output: output, ms: milliseconds(.now - start), state: current.placement.live.shapes)
             trace = nextTrace
             frame = current
-            if preference != current.owner.preference { published.publish(current.placement) }
+            if !base.deferred.isEmpty || preference != current.owner.preference {
+                published.publish(current.placement)
+            }
             steps = n + 1
             if n + 1 == contract.limit { finish() }
             return output
@@ -200,7 +214,7 @@ public actor SequenceSession {
     }
 
     private func split(
-        _ values: [String: NDArray], on placement: ProgramPlacement
+        _ values: [String: NDArray]
     ) throws -> ([String: NDArray], [String: NDArray]) {
         var output = values
         var next = [String: NDArray]()
@@ -208,7 +222,6 @@ public actor SequenceSession {
             guard let value = output.removeValue(forKey: name) else {
                 throw AdaptiveError("missing recurrent output")
             }
-            try placement.validate(value, for: input)
             next[input] = value
         }
         return (output, next)
@@ -217,13 +230,16 @@ public actor SequenceSession {
     var explicitState: [String: NDArray] { frame?.carry ?? [:] }
 
     // Only private synthetic sessions can be driven by the comparison harness.
-    func transferForProbe(_ transfer: ProgramTransfer, resources: Resources) throws {
+    @discardableResult
+    func transferForProbe(_ transfer: ProgramTransfer, resources: Resources) throws -> Int {
         guard routing == nil, !busy, transfer.contract == contract, let frame else {
             throw AdmissionFailure.unavailable
         }
+        let size = try transfer.liveBytes(frame.placement)
         let next = try transfer.move(frame, resources: resources)
         self.frame = next
         published.publish(next.placement)
+        return size
     }
 
     private func snapshotForProbe() throws -> ProgramFrame {
