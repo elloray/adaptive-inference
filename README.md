@@ -46,8 +46,8 @@ See [tensor calls and streams](docs/API.md#tensor-calls-and-streams).
 | Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
 | [Stateful Core AI program](docs/STREAMING.md#opaque-core-ai-assets) | `stream()`, `nativeSession()`, `sequenceSession()`, `call(.recurrent(prefill:decode:))` | Qualify a whole sequence or a compatible change of program between completed interactive steps |
 | [ONNX subset, editable JSON and graph-bearing Safetensors](docs/EDITABLE.md) | `call(FunctionInput)`, [`session()`](docs/STREAMING.md) | Typed Swift graph, inferred KV and recurrent state, generated CPU, Metal, MPSGraph and Core ML candidates |
-| [Encoder and decoder package](docs/ENCODER-DECODER.md) | `call(.encoderDecoder(source:prompt:continuation:))`, `stream()` | Joint placement of encoding, prefill and continuation, with a prefix or retained cross-attention memory. Device validation pending. |
-| [Shared and routed experts](docs/MOE.md) | `.mixture` in a Swift program or `moe` in an editable manifest | CPU, all-GPU or concurrent Core ML shared experts and Metal routed experts. Device validation pending. |
+| [Encoder and decoder package](docs/ENCODER-DECODER.md) | `call(.encoderDecoder(source:prompt:continuation:))`, `stream()` | Joint placement of encoding, prefill and continuation, with a prefix or retained cross-attention memory. |
+| [Shared and routed experts](docs/MOE.md) | `.mixture` in a Swift program or `moe` in an editable manifest | CPU, all-GPU or concurrent Core ML shared experts and Metal routed experts. |
 | Swift `TensorProgram` or `TensorGraph` | `Adaptive.load(model: program)` or `Engine.run(Matrix)` | Same region search, plus optional prebuilt Core AI variants for `TensorGraph` |
 | [Dense Qwen2, Qwen3, Llama or Mistral](docs/API.md#text) | `generate(Prompt)` | Shared causal graph, full and sliding KV, recomputation, fused projections and compatible device routes |
 | Supported quantized Qwen3-ASR export | `transcribe(Waveform)` | Accelerate features, joint encoder and decoder preferences, prefill strategy, one state owner per utterance |
@@ -72,9 +72,8 @@ For a supported ONNX sequence or [fixed NCHW image](docs/EDITABLE.md#fixed-size-
 with split placements without inference. Omit `--rows` for fixed shapes. The
 scores are dimensionless. They cannot establish latency or energy savings.
 
-The [native graph importer](docs/EDITABLE.md) and direct Core ML loader
-are under development and have not been built or validated on this branch. Supported ONNX files can use the
-same load call as other models. For a graph with one input named `X`, use
+Use `Adaptive.load(model:goal:)` for [supported ONNX graphs](docs/EDITABLE.md),
+editable packages and Core ML models. For an ONNX graph with one input named `X`, use
 `try await model.call(FunctionInput("forward", ["X": tensor]))`. Inspect the
 file for its input names, axis order, channel counts and state slots. For
 a causal sequence, use `let stream = try model.session()` followed by
@@ -179,6 +178,13 @@ source calibration collects latency. See the [API guide](docs/API.md) for
 the input formats, energy measurements, cache and concurrency contracts.
 
 ## Validation
+
+The Swift package and release CLI were checked on an Apple M4 running macOS
+27.0.1. The checks include synthetic graphs, an encoder and decoder package,
+expert routing, native and explicit state, and a small generated text model.
+Hardware-specific tests require the corresponding fixtures or environment
+flags. These correctness checks do not establish device overlap, physical
+zero-copy transfers, latency improvements or energy savings.
 
 - [Swift capabilities and limits](docs/CAPABILITIES.zh.md) maps the 40 research items to code and tests.
 - [Local results](docs/RESULTS.zh.md) separates accuracy, latency, energy and negative results.

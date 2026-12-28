@@ -641,6 +641,19 @@ prompt and the gated decoder's appended-current convention. These names
 belong only to the fixture. The library has no dependency on its authoring
 tools.
 
+```sh
+python experiments/variants.py build/native-kv 32 gated
+ADAPTIVE_GATED_MODEL="$PWD/build/native-kv/gated.aimodel" \
+  swift test --filter nativeKVSurvivesBothPreferenceChangesAndRawCalls
+```
+
+The test compares each uninterrupted preference with the system reference,
+then moves a private session to that preference and back. At least one round
+trip must pass. If a preference already disagrees without a transfer, the
+test requires its exclusion from the automatic plan. The same per-output
+relative L2 threshold of 0.005 applies throughout. On the M4 validation host
+the CPU control failed this check and the GPU preference passed.
+
 The optional [growing attention case](../Tests/AdaptiveInferenceTests/GrowingCacheTests.swift)
 uses a small asset with two different cache axes. It compares twelve
 successive outputs to an independent scalar calculation, exercises a CPU
@@ -654,8 +667,8 @@ ADAPTIVE_GROWING_MODEL="$PWD/build/growing/growing.aimodel" \
   swift test --filter growingAttentionKeepsEveryTokenAcrossTwoPreferenceChanges
 ```
 
-These are source-level cases. This revision has not been built, run or
-benchmarked. A preference change does not establish physical device placement.
+The growing-cache fixture passed the two preference changes on an Apple M4.
+A preference change does not establish physical device placement.
 
 ## Calibrating an unknown continuation length
 
@@ -1032,8 +1045,8 @@ The engine uses a separate request class per input shape sequence and step
 count. Without qualifying evidence it selects the safe baseline.
 
 The `feedback.aimodel` fixture uses a running sum. After generating fresh
-fixtures as described in the README, the example should return `6`, `14`
-and `24` in each channel. These are expected values, pending verification.
+fixtures as described in the README, the CPU call below returns `6`, `14`
+and `24` in each channel at prefill and the two successive decode steps.
 
 ```sh
 adaptive-inference inspect "$FIXTURES/feedback.aimodel"

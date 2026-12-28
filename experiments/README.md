@@ -10,7 +10,9 @@ For the current speech importer use the [routing comparison](speech/ROUTING.md).
 It compares five arms and a calibrated fixed control. Use revision
 `c2ad3e1` to reproduce the older speech-v1 and speech-v2 experiments,
 including the strict, transfer and duplicate-control plans below.
-A current default speech engine requires a freshly qualified speech-v3 plan.
+The default speech engine uses a freshly qualified speech-v4 plan for joint
+placement. Pass the original `--decoder` preference to reuse a matching
+speech-v3 plan. See [migration](../docs/MIGRATION.md#requalify-once).
 
 The last complete implementation of the earlier research code is available
 in the parent history at `79b5c0cbfae1c9cdee49273a76ff4e9be92837b4`. Use

@@ -5,8 +5,9 @@ Adaptive chooses the encoder, decoder prefill and continuation implementations
 together. The application supplies the model and a goal. Each stream has one
 decoder state owner. A different request can choose a different owner.
 
-This feature is under development. The source and test cases have not been
-built or executed. There are no device timings for these changes.
+The prefix and cross-attention examples below were checked through the
+release CLI on an Apple M4. The optional generated pair test exercises
+both complete requests and streaming. It makes no performance claim.
 
 ## Small package
 

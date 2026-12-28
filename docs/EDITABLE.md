@@ -1,6 +1,5 @@
 # Importing visible tensor graphs
 
-This draft describes a Swift importer and tests that have **not yet been built or run**.
 The format is intended for teaching and small graphs where the scheduler can see
 every operation. For existing Core AI assets, use the separate `.aimodel` importer.
 

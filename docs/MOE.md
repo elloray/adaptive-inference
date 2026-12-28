@@ -1,7 +1,9 @@
 # Shared and routed experts
 
-**Source implementation, pending build and device validation.** There are no
-performance, energy or physical overlap measurements for this path.
+The [expert tests](../Tests/AdaptiveInferenceTests/MixtureTests.swift) cover
+routing, shared inputs and synchronization on eligible hosts. They check
+results and visible transfers. Physical overlap, latency and energy savings
+require separate measurements.
 
 An editable graph can include any number of `.mixture` steps alongside
 attention, normalization, residuals or other supported operators. The model
