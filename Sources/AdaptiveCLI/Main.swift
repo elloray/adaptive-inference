@@ -5,6 +5,7 @@ import Foundation
 private let help = """
     adaptive-inference profile [--save FILE]
     adaptive-inference inspect MODEL [--digest SHA256]
+    adaptive-inference estimate MODEL [--rows N] [--uses N] [--digest SHA256] [--save FILE]
     adaptive-inference run MODEL CALL.json [--goal performance|energy|balanced] [--plan FILE]
         [--unit UNIT | --route ID] [--digest SHA256] [--report FILE] [--private]
         [--learning bundled|disabled] [--power-file JSONL]
@@ -170,6 +171,18 @@ struct CLI {
         let root = URL(fileURLWithPath: first)
         let digest = args.flags["digest"]
         switch args.command {
+        case "estimate":
+            try args.validate(1, ["digest", "rows", "uses", "save"])
+            guard EditableModel.format(at: root) != nil else {
+                throw AdaptiveError("estimation requires a visible tensor graph")
+            }
+            let model = try EditableModel(at: root, trustedDigest: digest)
+            let size = args.flags["rows"] ?? model.summary.rows.map { String($0) }
+            guard let size, let rows = Int(size), rows > 0, rows <= model.summary.maxRows,
+                let uses = Int(args.flags["uses"] ?? "1"), uses > 0
+            else { throw AdaptiveError("expected positive --uses and a supported --rows for a dynamic model") }
+            let estimate = try await model.graph.estimatePlacement(rows: rows, expectedUses: uses)
+            try write(estimate, file: args.url("save"))
         case "inspect":
             try args.validate(1, ["digest"])
             if CoreMLWorkload.recognizes(root) {

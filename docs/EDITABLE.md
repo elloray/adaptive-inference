@@ -312,6 +312,83 @@ not successful compilation. The host can pin one with `--route` for diagnosis.
 Core AI unit overrides are rejected for these packages. Opaque `.aimodel`
 assets continue to use their existing Core AI path.
 
+## Placement without a timing plan
+
+Use the structural forecast before collecting measurements. The command
+reads the graph and current hardware and does not compile a device graph,
+run inference, read a sample file or save a timing plan.
+
+```sh
+adaptive-inference estimate example.onnx --rows 128 --uses 1
+adaptive-inference estimate example.onnx --rows 128 --uses 32 --save estimate.json
+adaptive-inference estimate image.onnx --uses 16
+```
+
+```swift
+let estimate = try await handle.estimatePlacement(rows: 128, expectedUses: 32)
+print(estimate.recommendation.route, estimate.reason)
+if let split = estimate.split {
+    print(split.boundaryBytes, split.layoutBytes, split.packedWeightBytes)
+    print(estimate.splitControl.route, estimate.splitMargin as Any)
+}
+```
+
+For static images, Swift takes the pixel count and the CLI infers it. The
+normal `call` path gets the shape directly from the user tensors. A forecast
+never certifies a route. An existing timing plan takes precedence even when
+it has no row for the requested shape.
+
+### Interpreting a score
+
+The [cost model](../Sources/AdaptiveInference/Scheduling/ColdCosts.swift)
+counts logical work in relative units. These priors have not been fitted to
+device timings. They are intentionally visible and may be wrong.
+
+| Component | Current rule |
+| --- | --- |
+| Arithmetic | Use the larger of logical element traffic and estimated work divided by parallelism. Scale the host dense term by twice the CPU core count, clamped to 4–32. Price standalone GPU and generated GPU products at 4× that parallelism, ANE-preferred products at 5×. The serial filters and row transforms have separate rules. |
+| Boundaries | Track host, row and channel copies per value. Charge each materialization once. Standalone MPS products pack weights each time, submit and wait separately, even for adjacent GPU stages. Generated regions charge their public boundaries. |
+| Specialization | Each cold GPU or ANE-preferred region adds a fixed prior plus parameter bytes. Divide by estimated uses. For a partially resident path, charge only missing blocks. Each shape has distinct residency. |
+| Admission | Check activation and attention scratch, loaded weights, staging buffers, MPS row alignment, memory pressure, device availability and power conditions. The peak is a logical estimate, excluding private driver overhead. |
+| Uncertainty | Increase the device term by 35%, or 65% with ANE preference, transfer and submission costs by 50% and setup by 100%. A split must still save more than 10% over the cheapest nominal intact route. Otherwise prefer the host or an intact route clearing the same host margin. |
+
+`reference` is the CPU control. `whole` is the conservative intact choice.
+`splitControl` is the cheapest nominal intact route including the host.
+`splitMargin` is one minus the conservative split score divided by the
+nominal intact control score. `minimumUsesForCheck` counts repetitions
+needed to cover two comparisons plus cold setup against the host at the
+current residency. It is not a forecast of future demand. Supplied opaque
+functions, other attention strategies and host fusion rewrites require a
+measured plan. The forecast currently covers visible `forward` calls only.
+
+### What happens on a real request
+
+For a dynamic, plan-free engine the first call uses the host. A bounded
+in-memory history counts completed calls per shape. It stores no user
+tensors. At least three host timings and enough estimated reuse to amortize
+the checks are required. No route changes while another check is pending.
+The chosen candidate runs on two deterministic generated matrices, including
+in-range indices. Each result must agree with the host at relative L2
+below 0.005 **on every row**. A check can add compilation and four model
+executions to one admission. Only one candidate is checked at a time,
+at most eight checks per engine. Generated data cannot establish correctness
+on every possible input. The actual user request executes once.
+
+After acceptance, compare the checked route with the host. A loss of
+residency or unsafe resources keeps the reference available. The median of
+the latest three candidate service times must improve on the median of up
+to five prior host times by more than 3%. Otherwise return to the host for
+that class. This veto uses unpaired production times, so it cannot establish
+a benchmark result. An error after submission propagates without replay.
+
+`receipt.decision.coldStart` carries the forecast. `coldStatus` and `route`
+show what happened. `calibrated` remains false. `graph`, `estimatedMS`,
+`estimatedMJ` and `measuredGoal` stay nil. An energy or balanced request
+reports the latency fallback. The advisor does not infer watts. Fixed or
+frozen mode, `learning: .disabled`, an active local collector, a preparation
+failure or an installed plan bypass this automatic path. The estimate
+command remains available independently.
+
 ## Calibration and trust
 
 The SHA-256 identity covers the ONNX or JSON bytes and the external weight
@@ -340,12 +417,13 @@ containing `{"version":1,"model":"<model SHA-256>","batches":[...]}` where
 `batches` holds the array from `sets.json`. This optional sidecar identifies its
 target model. Authenticate the sidecar separately if its source is untrusted.
 `--learning disabled` skips automatic enrollment and still permits matching
-cached plans. Without samples or a matching plan, ordinary requests stay on the
-baseline. Local learning from application inputs requires explicit opt-in via
+cached plans. Without a plan the reference runs first. Eligible forward
+calls in dynamic mode may subsequently use the analytical route described
+above. Local learning from application inputs requires explicit opt-in via
 the Swift API. The CLI never collects requests for training.
 
-Each generated route must agree with the host on both development and
-qualification examples for its shape. Failure to prepare a specialization
+For measured enrollment, each generated route must agree with the host
+on both development and qualification examples for its shape. Failure to prepare a specialization
 excludes that shape from the comparison. The reference stays available.
 Steady-state timing excludes compilation. The cost model charges measured
 preparation time to cold candidates, using consecutive completed calls of
@@ -355,4 +433,4 @@ complete steady-state energy observations, two or more eligible warm
 alternatives can still be compared. Without reliable power data, an energy
 request can use measured latency.
 The receipt distinguishes the requested objective, the measured objective
-and an unmeasured baseline. No performance or energy result is claimed here.
+and any unmeasured placement. No performance or energy result is claimed here.

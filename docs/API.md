@@ -174,8 +174,11 @@ survives removal of the sample file. To replace it, run explicit calibration
 or choose a fresh plan directory.
 
 `Receipt.planSource` reports `bundled`, `local`, `cached`, `explicit` or
-`fixed`. With no evidence the reference runs. `baseline` and `collecting`
-identify normal reference operation. `deferred` indicates resource pressure
+`fixed`. Without evidence the reference runs first. `baseline` describes
+initial loading. For repeated editable forward shapes, inspect
+`decision.coldStart` and `decision.coldStatus` for the separate
+[analytical policy](EDITABLE.md#placement-without-a-timing-plan).
+`collecting` keeps the reference active. `deferred` indicates resource pressure
 or an unavailable store or lock. `invalidSamples`, `calibrationFailed` and
 `installFailed` distinguish setup failures. Failed explicit plans throw.
 Always check `decision.calibrated` and `decision.objective` as well. A

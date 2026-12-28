@@ -131,6 +131,7 @@ public actor Engine<Model: Workload> {
     private var cooldown = [RequestClass: [String: Int]]()
     private var repeated: (request: RequestClass, count: Int)?
     private var scheduler: Scheduler
+    private let coldRouter: ColdStartRouter?
     private let resources: @Sendable () -> Resources
     private let meter: CumulativeEnergyMeter?
     private let sharedPower: Calibrator.Meter?
@@ -154,7 +155,8 @@ public actor Engine<Model: Workload> {
         _ model: Model, goal: Goal, mode: ExecutionMode, calibration: Calibration?,
         resources: @escaping @Sendable () -> Resources = { .current() },
         meter: CumulativeEnergyMeter?, sharedPower: Calibrator.Meter?, planSource: PlanSource?,
-        completedReference: (@Sendable (Model.Input, RequestClass) async -> Void)?
+        completedReference: (@Sendable (Model.Input, RequestClass) async -> Void)?,
+        allowColdChecks: Bool = true
     ) throws {
         self.planSource = planSource
         self.completedReference = completedReference
@@ -173,6 +175,14 @@ public actor Engine<Model: Workload> {
         }
         try require(meter == nil || sharedPower == nil, "choose either cumulative or whole-chip feedback")
         self.sharedPower = live ? sharedPower : nil
+        if live, allowColdChecks, calibration == nil, completedReference == nil,
+            planSource == nil || planSource == .baseline,
+            let source = model as? any ColdStartSource
+        {
+            coldRouter = ColdStartRouter(source.visibleGraph, resources: resources)
+        } else {
+            coldRouter = nil
+        }
         scheduler = try Scheduler(
             identity: model.identity, baseline: model.baseline,
             calibration: calibration, adaptive: live, graphExecutions: model.graphExecutions)
@@ -255,6 +265,30 @@ public actor Engine<Model: Workload> {
                 cooldown[request]?[id] = remaining > 1 ? remaining - 1 : nil
             }
             if cooldown[request]?.isEmpty == true { cooldown.removeValue(forKey: request) }
+            if let coldRouter, request.phase == "forward",
+                let cold = try await coldRouter.choose(
+                    request, goal: goal, resources: live, allowed: allowed)
+            {
+                do {
+                    let binding = try await prepare(cold.route)
+                    try Task.checkCancellation()
+                    return (cold, binding, declined)
+                } catch let failure as AdmissionFailure {
+                    // A checked route can still be evicted or lose its
+                    // workspace before binding. No user operation ran yet.
+                    guard cold.route != model.baseline else { throw failure }
+                    declined[cold.route] = String(describing: failure)
+                    await coldRouter.failed(request, route: cold.route)
+                    let binding = try await prepare(model.baseline)
+                    var fallback = Decision(
+                        route: model.baseline, requested: goal, objective: .performance, calibrated: false,
+                        reason: "analytical route declined at admission", switched: !cold.switched,
+                        estimatedMS: nil, estimatedMJ: nil)
+                    fallback.coldStart = cold.coldStart
+                    fallback.coldStatus = .declined
+                    return (fallback, binding, declined)
+                }
+            }
             let resident = await model.residentRoutes(for: request)
             // Extrapolate only from consecutive completed calls of this shape.
             // No examples are retained and frozen plans stay deterministic.
@@ -344,6 +378,9 @@ public actor Engine<Model: Workload> {
             (result, residency) = try await bound.reported(input)
         } catch {
             executionFailed(error, decision: decision, for: request)
+            if decision.coldStatus == .admitted && !(error is CancellationError) {
+                await coldRouter?.failed(request, route: decision.route)
+            }
             throw error
         }
         let completed = ContinuousClock.now
@@ -367,6 +404,9 @@ public actor Engine<Model: Workload> {
                 decision, for: request, ms: executionMS, mj: energy, work: work)
         }
         recordCompletion(decision, for: request)
+        if decision.coldStatus != nil {
+            await coldRouter?.observe(decision, for: request, ms: executionMS)
+        }
         completedRequest = true
         if let completedReference, decision.route == model.baseline,
             decision.estimatedMS == nil, !Task.isCancelled

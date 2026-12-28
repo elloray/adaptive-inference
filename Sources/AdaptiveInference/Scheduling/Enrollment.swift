@@ -32,10 +32,12 @@ struct Enrollment: Sendable {
         } else {
             handler = nil
         }
+        let allowChecks: Bool
+        if case .disabled = options.learning { allowChecks = false } else { allowChecks = true }
         return try Engine(
             model, goal: goal, mode: mode, calibration: plan, meter: options.meter,
             sharedPower: options.sharedPower, planSource: source,
-            completedReference: handler)
+            completedReference: handler, allowColdChecks: allowChecks)
     }
 }
 

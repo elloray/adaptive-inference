@@ -129,13 +129,20 @@ struct RegionCache: Sendable {
     private let pool: PreparationPool<Key, Entry>
     private let grouped: Bool
     private static let limit = 192 << 20
+    private static let capacity = 16
+
+    /// A visible forward path should fit together. A partial residency
+    /// cannot recover a one-time setup cost over repeated requests.
+    static func canRetain(_ path: GeneratedPath) -> Bool {
+        path.blocks.count <= capacity && path.blocks.reduce(0) { $0 + $1.weightBytes } <= limit
+    }
 
     /// A forward pass may share arbitrary intervals. Streaming reuses whole
     /// sets of blocks for a shape, so an LRU eviction cannot leave a partial
     /// decoder that recompiles earlier layers while evicting later ones.
     init(grouped: Bool = false) throws {
         self.grouped = grouped
-        pool = try PreparationPool(capacity: 16, budget: Self.limit, cost: { $0.bytes })
+        pool = try PreparationPool(capacity: Self.capacity, budget: Self.limit, cost: { $0.bytes })
     }
 
     func resident(rows: Int) async -> Set<String> {

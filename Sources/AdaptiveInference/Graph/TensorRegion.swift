@@ -111,6 +111,10 @@ extension TensorProgram {
     /// never a performance claim or an unmeasured change of device.
     func streamingPath(on backend: Backend, fused: Bool = false) -> GeneratedPath {
         let spans = intervals(gpu: backend == .metal, ane: backend == .coreMLNeuralEngine, streaming: true)
+        return covering(spans, on: backend, fused: fused)
+    }
+
+    private func covering(_ spans: [Span], on backend: Backend, fused: Bool = false) -> GeneratedPath {
         let widths = graph.shapes.mapValues { $0.dimensions.last! }
         let byEnd = Dictionary(grouping: spans, by: \.end)
         var covered = [0], launches = [0], choice = [Span?]()
@@ -185,6 +189,16 @@ extension TensorProgram {
         }
         if let all = spans.first(where: { $0.count == n }) { offer(all) }
         guard n > 1, result.count < limit else { return result }
+
+        // A host-only window, index lookup or reduction can separate two
+        // expensive regions. Cover both without requiring a single closed
+        // prefix/suffix pair. Keep the individual spans as alternatives.
+        for backend in [Backend.metal, .coreMLNeuralEngine] {
+            let legal = spans.filter { backend == .metal ? $0.gpu : $0.ane }
+            guard !legal.isEmpty, !legal.contains(where: { $0.count == n }) else { continue }
+            let path = covering(legal, on: backend)
+            if path.blocks.count > 1 && RegionCache.canRetain(path) { propose(path.blocks) }
+        }
 
         // Try cheap interfaces first, then balanced depths. These are
         // proposal priorities, never estimates of device execution time.

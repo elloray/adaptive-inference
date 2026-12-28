@@ -355,7 +355,11 @@ public struct TensorGraph: Workload {
     public func residentRoutes(for request: RequestClass) async -> Set<String> {
         guard let rows = request.shape.first else { return resident }
         let warm = await compiled.resident(rows: rows)
-        return resident.union(placements.compactMap { id, placement -> String? in
+        return residentRoutes(readyBlocks: warm)
+    }
+
+    func residentRoutes(readyBlocks warm: Set<String>) -> Set<String> {
+        resident.union(placements.compactMap { id, placement -> String? in
             guard let path = placement.generated, path.blocks.allSatisfy({ warm.contains($0.id) }) else {
                 return nil
             }
@@ -558,5 +562,35 @@ public struct TensorGraph: Workload {
             tensor: result, reused: reused, fusedGroups: fusedGroups, boundaries: placement.cuts,
             residency: values.traffic)
         return (output, times)
+    }
+}
+
+extension TensorGraph {
+    /// Compare implementations whose work and memory boundaries are known.
+    /// Opaque substitutions, alternate attention kernels and host rewrites
+    /// with a different schedule still require their own measured plans.
+    func analyticalLayouts(_ request: RequestClass) -> [ColdLayout] {
+        identity.routes.compactMap { route in
+            guard let p = placements[route.id], p.region == nil, !p.fused, !p.pointwise,
+                p.attention == .streamed, let scratch = scores(request, on: route.id)
+            else { return nil }
+            let path = p.generated ?? .empty
+            guard RegionCache.canRetain(path) else { return nil }
+            return ColdLayout(route: route, generated: path, scoreBytes: scratch * 4)
+        }
+    }
+
+    func residentBlocks(rows: Int) async -> Set<String> { await compiled.resident(rows: rows) }
+
+    /// Does not compile, execute, access user tensors or install a plan.
+    /// The estimate includes admission costs at the current residency.
+    public func estimatePlacement(
+        rows: Int, expectedUses: Int = 1, resources: Resources = .current()
+    ) async throws -> ColdStartEstimate {
+        let request = RequestClass("forward", shape: [rows, program.inputWidth])
+        let table = try ColdCosts(self, request: request)
+        let ready = await residentBlocks(rows: rows)
+        return try table.rank(
+            resources: resources, resident: resident, expectedUses: expectedUses, residentBlocks: ready)
     }
 }

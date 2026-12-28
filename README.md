@@ -20,8 +20,10 @@ print(decision.route, decision.measuredGoal?.rawValue ?? "unmeasured", decision.
 
 The system-only default starts no power sampler. With an energy plan for
 this model, hardware and request class, `measuredGoal` is `.energy`.
-With only latency evidence it is `.performance`. Without a matching plan
-the reference runs and `measuredGoal` is `nil`. See [the decision receipt](docs/API.md#reading-a-decision).
+With only latency evidence it is `.performance`. With no plan, the first
+request runs the reference and `measuredGoal` stays `nil`. Repeated visible
+forward graphs may use [an analytical placement](docs/EDITABLE.md#placement-without-a-timing-plan)
+after generated numerical checks. See [the decision receipt](docs/API.md#reading-a-decision).
 
 Use `model.transcribe(waveform, goal: .performance)` for an occasional
 latency-sensitive request. This reuses the loaded model and in-memory plan.
@@ -61,6 +63,11 @@ intact graph as well as the reference. A mixed placement must also beat
 a qualified pipeline that uses one preference. See [the comparison in the
 decision receipt](docs/API.md#when-to-split-a-graph) for matched savings,
 noise and the reason a boundary was accepted or rejected.
+
+For a supported ONNX sequence or [fixed NCHW image](docs/EDITABLE.md#fixed-size-images),
+`adaptive-inference estimate MODEL --rows N --uses K` compares a whole graph
+with split placements without inference. Omit `--rows` for fixed shapes. The
+scores are dimensionless. They cannot establish latency or energy savings.
 
 The [native graph importer](docs/EDITABLE.md) and direct Core ML loader
 are under development and have not been built or validated on this branch. Supported ONNX files can use the
@@ -106,8 +113,8 @@ output. A receipt still contains timing, shape, route and machine class.
    then look up a plan keyed by the model, implementation revision, hardware,
    OS build, power conditions and route definitions.
 2. On each call, classify the input without reading future results. Match
-   phase, dimensions and requested generation length. Use only a complete,
-   qualified set of paired measurements. Keep the baseline on close results
+   phase, dimensions and requested generation length. A measured choice
+   requires a complete, qualified set of paired measurements. Keep the baseline on close results
    unless both latency and energy improve in every round and their paired
    product clears the noise margin.
 3. Choose `.performance` for mean latency or `.energy` for chip energy per
@@ -126,7 +133,10 @@ output. A receipt still contains timing, shape, route and machine class.
 A dynamic load with no installed plan looks for [bundled samples](docs/API.md#first-use-and-learning).
 Where supplied, the first load waits for local qualification and measurement.
 That step can take minutes. Prepare when idle, or use `learning: .disabled`
-for a deadline-sensitive load. With no samples the reference runs.
+for a deadline-sensitive load. Without samples the first call uses the
+reference. Visible forward graphs can then use the [cold-start policy](docs/EDITABLE.md#placement-without-a-timing-plan).
+One admission may pay for generated numerical checks. Disabled learning
+skips these checks and automatic calibration.
 Recording real requests requires explicit application opt-in. The CLI
 never records requests for learning. An application can also supply its
 own plan or run explicit calibration.

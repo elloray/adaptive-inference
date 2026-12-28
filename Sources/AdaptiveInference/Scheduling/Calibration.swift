@@ -319,6 +319,10 @@ public struct Decision: Codable, Sendable {
     /// Paired comparisons from calibration, separate from the final
     /// online choice. Absent for unmeasured, pinned and non-graph calls.
     public internal(set) var graph: GraphDecision? = nil
+    /// Structural estimates never populate graph evidence, estimatedMS or
+    /// estimatedMJ. The actual route can remain the reference during admission.
+    public internal(set) var coldStart: ColdStartEstimate? = nil
+    public internal(set) var coldStatus: ColdStartStatus? = nil
     /// Estimated cost covers this sample distribution, not a known future length.
     public internal(set) var continuationMix: Calibration.ContinuationMix? = nil
 
