@@ -3,7 +3,7 @@ import Foundation
 
 /// Only synthesized frames enter this harness. Each pass allocates private
 /// state and exercises the same prefill/decode code as an application stream.
-private struct SequenceProbe: Sendable {
+struct SequenceProbe: Sendable {
     let contract: SequenceSession.Contract
     let prompt: [String: NDArray]
     let tokens: [[String: NDArray]]
@@ -30,13 +30,11 @@ private struct SequenceProbe: Sendable {
         tokens = try (0..<steps).map { try SequenceBindings.read(input, names, "decode/\($0)/") }
     }
 
-    struct Sample {
-        let promptMS, decodeMS: Double
-        var total: Double { promptMS + decodeMS }
-    }
+    typealias Sample = ProgramPhase.Sample
 
     func measure(
-        _ program: Program, budget: MemoryBudget, check: @Sendable () throws -> Void
+        _ program: Program, budget: MemoryBudget, phase: ProgramTransfer? = nil,
+        current: @Sendable () -> Resources, check: @Sendable () throws -> Void
     ) async throws -> (Sample, [String: NDArray]) {
         try check()
         let stream = try SequenceSession(program: program, contract: contract, stateBudget: budget)
@@ -46,7 +44,16 @@ private struct SequenceProbe: Sendable {
         try checkState(stream, after: 0)
         var outputs = [String: NDArray]()
         for (name, tensor) in first { outputs["prefill/" + name] = tensor }
-        var stepsMS = 0.0
+        var moveMS = 0.0, stepsMS = 0.0
+        var transport: ProgramTransport?
+        if let phase {
+            guard program === phase.reference, phase.budget === budget else { throw AdmissionFailure.unavailable }
+            try check()
+            let start = ContinuousClock.now
+            transport = try await stream.handoffForProbe(
+                phase, resources: current(), nextState: frames[1].state)
+            moveMS = milliseconds(.now - start)
+        }
         for (index, token) in tokens.enumerated() {
             try check()
             let step = ContinuousClock.now
@@ -55,7 +62,7 @@ private struct SequenceProbe: Sendable {
             try checkState(stream, after: index + 1)
             for (name, tensor) in values { outputs["decode/\(index)/" + name] = tensor }
         }
-        return (Sample(promptMS: prefillMS, decodeMS: stepsMS), outputs)
+        return (Sample(promptMS: prefillMS, decodeMS: stepsMS, moveMS: moveMS, transport: transport), outputs)
     }
 
     struct Handoff: Sendable {
@@ -81,7 +88,8 @@ private struct SequenceProbe: Sendable {
     /// separate comparison that actually changes owner in both directions.
     func verify(
         reference: Program, startingOn owner: Program, budget: MemoryBudget,
-        transfer: ProgramTransfer? = nil, current: @Sendable () -> Resources,
+        transfer: ProgramTransfer? = nil, phase: ProgramTransfer? = nil,
+        current: @Sendable () -> Resources,
         check: @Sendable () throws -> Void
     ) async throws -> Handoff {
         if let transfer {
@@ -98,6 +106,14 @@ private struct SequenceProbe: Sendable {
         guard try ProgramResponse.matches(actual, expected) else { throw AdmissionFailure.unavailable }
         try await switched.verifyState(against: control)
         var sample = Handoff()
+        if let phase {
+            guard transfer == nil, phase.reference === owner, phase.budget === budget else {
+                throw AdmissionFailure.unavailable
+            }
+            sample.outbound = try await switched.handoffForProbe(
+                phase, resources: current(), nextState: frames[1].state)
+            try await switched.verifyState(against: control)
+        }
         for (i, token) in tokens.enumerated() {
             try check()
             if let bridge = transfer, i == 1 || i == tokens.count - 1 {
@@ -230,7 +246,7 @@ extension ProgramSearch {
             for unit in Array(order.dropFirst(offset)) + Array(order.prefix(offset)) where issues[unit.rawValue] == nil {
                 guard let program = programs[unit] else { continue }
                 do {
-                    let (sample, result) = try await sequence.measure(program, budget: budget, check: check)
+                    let (sample, result) = try await sequence.measure(program, budget: budget, current: current, check: check)
                     guard ProgramResponse(result) == response else { throw ProbeFailure.unknownOutput }
                     values[unit] = result
                     samples[unit, default: []].append(sample)
@@ -308,6 +324,36 @@ extension ProgramSearch {
             catch ProbeFailure.unavailable { throw ProbeFailure.unavailable }
             catch { issues[next.rawValue + "/transfer"] = "state not portable or round trip failed" }
         }
+        // Phase times nominate one ordered pair. They never qualify a
+        // change of owner, even if both whole programs passed individually.
+        var phased: ProgramPhaseProbe.Result?
+        let eligible = samples.filter { issues[$0.key.rawValue] == nil && $0.value.count == rounds }
+        if key.contract.prefill != key.contract.decode,
+            let pair = ProgramPhase.Pair.propose(eligible),
+            let prompt = programs[pair.prompt], let decode = programs[pair.decode],
+            let control = programs[pair.control], let a = peaks[pair.prompt], let b = peaks[pair.decode] {
+            do {
+                let room = budget.remaining
+                guard max(a, b, stateBytes) <= comparisonLimit, stateBytes <= room,
+                    a <= room - stateBytes, b <= room - stateBytes - a else {
+                    throw AdmissionFailure.insufficientMemory
+                }
+                let transfer = try ProgramTransfer(
+                    reference: prompt, candidate: decode, contract: key.contract, budget: budget)
+                phased = try await ProgramPhaseProbe(
+                    pair: pair, bridge: transfer, control: control, reference: reference,
+                    frames: frames, probe: probe
+                ).compare(start: rounds + 3, rounds: rounds, current: current, check: check)
+            } catch is CancellationError { throw CancellationError() }
+            catch ProbeFailure.unavailable { throw ProbeFailure.unavailable }
+            catch ProgramPhaseProbe.PhaseRejection.noGain {
+                issues[pair.label] = "complete two-phase requests did not beat intact control"
+            } catch AdmissionFailure.insufficientMemory {
+                issues[pair.label] = "insufficient headroom for phase verification"
+            } catch {
+                issues[pair.label] = "phase boundary, state or outputs failed independent checks"
+            }
+        }
         try check()
         let elapsed = milliseconds(.now - start)
         let prices: TransitionRates?
@@ -328,13 +374,15 @@ extension ProgramSearch {
                 minimum = max(3, Int(threshold) + 1)
             }
         }
+        let phase = phased?.phase(steps: steps, preparation: elapsed)
         let trial = ProgramTrial(
             reference: baseline.rawValue, selected: fresh?.preference.rawValue, mediansMS: totals, rejected: issues,
             preparationAndChecksMS: elapsed, minimumUses: minimum, rounds: rounds,
             hasIntegerInputs: probe.hasIntegerInputs, dynamicOutputBytes: probe.dynamicOutputBytes,
-            inferredIntegerInputs: probe.inferredIntegerInputs.isEmpty ? nil : probe.inferredIntegerInputs)
+            inferredIntegerInputs: probe.inferredIntegerInputs.isEmpty ? nil : probe.inferredIntegerInputs,
+            phases: phase?.comparison)
         return ProgramStreamPlan(
             trial: trial, frames: frames, fresh: fresh, bridge: link, rates: prices,
-            growth: ProgramGrowth(trace: frames))
+            growth: ProgramGrowth(trace: frames), phase: phase)
     }
 }

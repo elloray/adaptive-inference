@@ -16,6 +16,8 @@ public struct ProgramTrial: Codable, Sendable {
     /// Safe generated ranges by qualified port, excluding any user
     /// override or sample values. Nothing is learned from tensor contents.
     public internal(set) var inferredIntegerInputs: [String: ProgramIntegerInput]?
+    /// A separately timed first-entry / continuation candidate, if qualified.
+    public internal(set) var phases: PhaseComparison?
 
     static func beats(_ candidate: [Double], _ control: [Double]) -> Bool {
         guard candidate.count >= 4, candidate.count == control.count,

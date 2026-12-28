@@ -60,6 +60,19 @@ struct ProgramRouting: Sendable {
         if entry.forecastLimit != nil && !reference.deferred.isEmpty {
             return opening(.reference, "observed growth diverged, price only a qualified prefix")
         }
+        if let phase = plan.phase, entry.phaseLosses < 2,
+            phase.offer(
+                steps: entry.lengths.remaining(after: 0), uses: entry.lengths.projectedUses(after: 0),
+                preparation: plan.trial.preparationAndChecksMS, observedMS: entry.phaseMoveMS) != nil {
+            let live = resources()
+            if live.permitsExploration(on: model.identity.hardware),
+                phase.fits(plan.frames, room: min(model.stateBudget.remaining, live.available / 4)) {
+                var ready = opening(
+                    .admitted, "verified first entry, waiting for a matching decode", on: phase.bridge.original)
+                ready.1?.phasePending = true
+                return ready
+            }
+        }
         guard let candidate = plan.fresh, let minimum = plan.trial.minimumUses else {
             return opening(.reference, "no stable whole-stream advantage")
         }
@@ -89,6 +102,7 @@ struct ProgramRouting: Sendable {
             } catch AdmissionFailure.insufficientMemory {
                 try Task.checkCancellation()
                 trace?.initial = reference.preference
+                trace?.phasePending = false
                 trace?.status = .constrained
                 trace?.reason = "alternate reservation lost headroom before submission"
             }
@@ -111,6 +125,9 @@ struct ProgramRouting: Sendable {
             } else { trace.compatible = false }
         }
         let done = trace.steps
+        if done == 0 && trace.phasePending {
+            return try beginContinuation(frame, trace: &trace, shape: shape)
+        }
         guard trace.compatible, let plan = trace.plan, let link = plan.bridge, let rates = plan.rates,
             trace.status != .constrained, trace.status != .declined,
             !trace.progress.stopped, done >= trace.progress.nextCheck, trace.progress.moves < 2 else { return frame }

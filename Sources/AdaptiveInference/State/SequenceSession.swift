@@ -61,6 +61,9 @@ public actor SequenceSession {
     private let routing: ProgramRouting?
     private var trace: ProgramTrace?
     private var frame: ProgramFrame?
+    // Synthetic transitions retain the source until the first resumed step,
+    // just as a live call does while its replacement is still tentative.
+    private var probeSource: ProgramFrame?
     public var status: ProgramSessionStatus? { trace?.report(owner: preference, placement: frame?.placement) }
     private var busy = false
     public private(set) var steps: Int?
@@ -101,6 +104,7 @@ public actor SequenceSession {
 
     private func clear() {
         frame = nil
+        probeSource = nil
         trace = nil
         steps = nil
         published.publish(base)
@@ -161,6 +165,7 @@ public actor SequenceSession {
             state: replacement.placement.live.shapes)
         finish()
         frame = replacement
+        probeSource = nil
         trace = nextTrace
         published.publish(replacement.placement)
         steps = 0
@@ -207,6 +212,7 @@ public actor SequenceSession {
                 input: shape, output: output, ms: milliseconds(.now - start), state: current.placement.live.shapes)
             trace = nextTrace
             frame = current
+            probeSource = nil
             if !base.deferred.isEmpty || preference != current.owner.preference {
                 published.publish(current.placement)
             }
@@ -260,6 +266,7 @@ public actor SequenceSession {
             return bytes - (size - frame.placement.live.updateBytes)
         }
         let next = try prepared.move(resources: resources, nextUpdateBytes: provision)
+        probeSource = nextState == nil ? nil : frame
         self.frame = next
         published.publish(next.placement)
         return prepared.traffic

@@ -544,6 +544,32 @@ the reference's public and internal tensors in an independent uninterrupted
 run. The lower quartile of the recent lengths and observed reuse must
 justify the cost before starting a new prompt on that candidate.
 
+### Different owners for the first entry and continuation
+
+For two connected functions of the same verified asset, the first function
+may be an encoder or prefill. The name is immaterial. The automatic
+interactive policy can nominate one pair from complementary phase times.
+It then checks the first owner as an intact fallback, verifies the handoff
+and every subsequent output and private state against an uninterrupted
+reference, and retimes four full requests in alternating order against
+the fastest intact control. The timers include the actual one-time handoff,
+the first resumed decode and subsequent calls. Initial phase sums never
+qualify a pair.
+
+`programStatus?.decision.programTrial?.phases` describes this separate
+comparison. `minimumUses` includes the preparation cost and extra margin
+for the slowest observed handoff. The split must pass the usual paired
+noise rule and the lower continuation-length estimate must cover the
+compared prefix. On the first real decode, recheck the shape, exact
+transport, power conditions and reservation headroom. There is no move
+if the caller stops after the first entry. The destination stays fixed
+for the rest of that stream. Its completed move has `afterSteps == 0`.
+Two consecutive losses suspend this split independently of intact routes.
+The policy never treats two arbitrary assets as interchangeable or claims
+that prefill always corresponds to a separate encoder network.
+
+### Moving an established stream
+
 A change **during** a stream requires additional evidence. When the prefix
 includes at least three decode steps, two synthetic sessions each move away from
 the reference after the first step and return before the last. Compare

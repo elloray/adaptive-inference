@@ -154,7 +154,7 @@ struct OpenProgress: Sendable {
     }
 
     mutating func moved(_ offer: ContinuationDecision, ms: Double, after steps: Int) {
-        if moves == 0 { priorMS = median(recent) }
+        if moves == 0 && !recent.isEmpty { priorMS = median(recent) }
         var completed = offer
         completed.movedMS = ms
         last = completed

@@ -62,6 +62,7 @@ struct ProgramStreamPlan: Sendable {
     let bridge: ProgramTransfer?
     let rates: TransitionRates?
     let growth: ProgramGrowth?
+    var phase: ProgramPhase?
     var steps: Int { frames.count - 1 }
 }
 
@@ -80,6 +81,7 @@ struct ProgramTrace: Sendable {
     var prefillMS: Double?
     var decodeMS = 0.0
     var progress = OpenProgress()
+    var phasePending = false
     var compatible = true
     var recorded = false
     // At most eight signatures survive a request. One scalar also
@@ -141,15 +143,17 @@ struct ProgramTrace: Sendable {
         decision.coldStatus = status
         decision.programTrial = plan?.trial
         decision.transfers = progress.transfers.isEmpty ? nil : progress.transfers
+        let phased = phasePending || progress.transfers.first?.afterSteps == 0
+        let bridge = phased ? plan?.phase?.bridge : plan?.bridge
         let liveBytes: Int?
-        if let bridge = plan?.bridge, let placement {
+        if let bridge, let placement {
             liveBytes = try? bridge.liveBytes(placement)
-        } else { liveBytes = plan?.bridge?.logicalBytes }
+        } else { liveBytes = bridge?.logicalBytes }
         return ProgramSessionStatus(
             decision: decision, continuation: progress.last, comparedSteps: plan?.steps,
-            transferPreference: plan?.bridge?.candidate.preference,
-            transferableBytes: liveBytes, measuredOutboundMS: plan?.rates?.uploadMS,
-            measuredReturnMS: plan?.rates?.downloadMS, steps: steps)
+            transferPreference: bridge?.candidate.preference, transferableBytes: liveBytes,
+            measuredOutboundMS: phased ? plan?.phase?.comparison.handoffMS : plan?.rates?.uploadMS,
+            measuredReturnMS: phased ? nil : plan?.rates?.downloadMS, steps: steps)
     }
 }
 
@@ -166,6 +170,8 @@ final class ProgramHistory: Sendable {
         var uploadMS: Double?
         var downloadMS: Double?
         var losses = 0
+        var phaseLosses = 0
+        var phaseMoveMS: Double?
         var forecastLimit: Int?
 
         var probeFrames: [ProgramStepShape]? {
@@ -248,6 +254,19 @@ final class ProgramHistory: Sendable {
                     entry.reference.append((prefillMS, trace.decodeMS / Double(trace.steps)))
                     if entry.reference.count > 5 { entry.reference.removeFirst() }
                 }
+                return
+            }
+            if progress.transfers.first?.afterSteps == 0, let phase = trace.plan?.phase {
+                // Charge the actual one-time handoff and compare a matching
+                // length with the fastest intact control when available.
+                entry.phaseMoveMS = progress.elapsed
+                guard entry.reference.count >= 3 else { return }
+                var projected = median(entry.reference.map { $0.prefill + Double(trace.steps) * $0.step })
+                if trace.steps == phase.comparison.steps {
+                    projected = min(projected, phase.comparison.controlMS)
+                }
+                let spent = prefillMS + progress.elapsed + trace.decodeMS
+                entry.phaseLosses = spent >= 0.97 * projected ? entry.phaseLosses + 1 : 0
                 return
             }
             let projected: Double
