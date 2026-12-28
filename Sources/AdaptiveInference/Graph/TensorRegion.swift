@@ -249,10 +249,18 @@ extension TensorProgram {
             // Both sides consume the exact same producer output. Let the
             // scheduler compare a common layout with an explicit transpose.
             // A single row or channel has identical linear offsets already.
-            if rows != 1 && widths[suffix.input] != 1 {
-                for pair in pairs { propose(pair.map { $0.matchingANE() }) }
+            let distinct = rows != 1 && widths[suffix.input] != 1
+            // A long list of fusions and attention tiles must not crowd out
+            // the opposite direction or the ordinary row-major control.
+            for plain in [true, false] {
+                let group = pairs.filter { pair in
+                    pair.allSatisfy { $0.target == .gpu || $0.target == .ane } == plain
+                }
+                if distinct {
+                    for pair in group { propose(pair.map { $0.matchingANE() }) }
+                }
+                for pair in group { propose(pair) }
             }
-            for pair in pairs { propose(pair) }
             for variant in before + after { propose([variant]) }
             if result.count >= limit { return result }
         }

@@ -174,7 +174,8 @@ import Testing
     let input = try fixture(5, 6, seed: 47)
     let program = try TensorProgram(
         input: "input", inputWidth: 6, steps: [
-            .init("norm", .normalize(.layerNorm, gain: "g", bias: "b", epsilon: 0.00001), inputs: ["input"]),
+            .init("head", .normalize(.headRMSNorm, gain: "g", bias: nil, epsilon: 0.00001), inputs: ["input"]),
+            .init("norm", .normalize(.layerNorm, gain: "scale", bias: "b", epsilon: 0.00001), inputs: ["head"]),
             .init("offset", .channel(.subtract, weight: "offset", left: true), inputs: ["norm"]),
             .init("mean", .mean, inputs: ["offset"]),
             .init("centered", .binary(.subtract), inputs: ["offset", "mean"]),
@@ -183,7 +184,10 @@ import Testing
             .init("sum", .cumulativeSum(exclusive: false), inputs: ["joined"]),
             .init("y", .unary(.logSoftmax), inputs: ["sum"]),
         ],
-        weights: ["g": fixture(1, 3), "b": fixture(1, 3, seed: 51), "offset": fixture(1, 6, seed: 61)],
+        weights: [
+            "g": fixture(1, 3), "scale": fixture(1, 6, seed: 50),
+            "b": fixture(1, 6, seed: 51), "offset": fixture(1, 6, seed: 61),
+        ],
         output: "y")
     let graph = try TensorGraph(program: program, metal: metal)
     let expected = try await graph.execute(input, route: "host").tensor
