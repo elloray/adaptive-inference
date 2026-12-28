@@ -249,7 +249,7 @@ struct StreamCompiler: Sendable {
     struct Footprint {
         let placement: Placement
         let shapes: [Int]
-        let capacity, stateBytes, kvBytes, largestSlot, batchBytes, stepBytes, peak: Int
+        let capacity, stateBytes, kvBytes, largestSlot, batchBytes, stepBytes, peak, stateHeadroom: Int
     }
 
     // One admission calculation for forecasting and binding. There is no
@@ -317,7 +317,7 @@ struct StreamCompiler: Sendable {
         return Footprint(
             placement: placement, shapes: shapes, capacity: admitted, stateBytes: bytes,
             kvBytes: state.kv, largestSlot: state.largest, batchBytes: batchBytes, stepBytes: stepBytes,
-            peak: resources.available - stateHeadroom + bytes + batchBytes)
+            peak: resources.available - stateHeadroom + bytes + batchBytes, stateHeadroom: stateHeadroom)
     }
 
     func bind(

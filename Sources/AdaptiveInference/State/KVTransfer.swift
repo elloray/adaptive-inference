@@ -21,6 +21,9 @@ struct KVTransfer: Sendable {
         let shared, device, bytes: Int
     }
 
+    // Both planes live in the Metal owner's coordinate system. The
+    // length of the packed live prefix never determines the V offset.
+    let metalCapacity, position: Int
     let parts: [Part]
     let segments: [Segment]
     let bytes: Int
@@ -70,6 +73,8 @@ struct KVTransfer: Sendable {
             }
             result.append(Part(name: slot.node, content: content, offset: origin, bytes: offset - origin))
         }
+        metalCapacity = capacity
+        self.position = position
         bytes = offset
         parts = result
         segments = spans
@@ -79,29 +84,49 @@ struct KVTransfer: Sendable {
 extension StreamCompiler {
     /// The target is prepared in the same compiler, with the same weights,
     /// context horizon and chunk ABI. Never borrow another model's binding.
+    /// A forecast is a minimum amount of work the migration must cover
+    /// without another allocation. A missing forecast only requires one row.
     func move(
-        _ source: StreamState, to route: String, request: RequestClass, resources: Resources
+        _ source: StreamState, to route: String, request: RequestClass, resources: Resources,
+        through forecast: Int? = nil
     ) async throws -> StreamState {
-        guard request.phase == Self.openPhase, source.valid, source.binding.owner == owner, source.binding.budget === budget,
+        let limit = source.binding.growthLimit
+        guard request.phase == Self.openPhase, accepts(request), source.valid,
+            source.binding.owner == owner, source.binding.budget === budget,
             source.binding.schema == schema, source.position >= source.binding.promptRows,
-            source.position < source.capacity, request.shape.first == source.binding.promptRows,
-            let destination = placements[route],
+            source.position <= source.capacity, source.position < limit,
+            request.shape.first == source.binding.promptRows, let destination = placements[route],
             destination.storage != source.binding.placement.storage
         else { throw AdmissionFailure.unavailable }
-        let transfer = try KVTransfer(schema: schema, position: source.position, capacity: source.capacity)
-        guard transfer.bytes <= resources.available, transfer.bytes <= budget.remaining else {
-            throw AdmissionFailure.insufficientMemory
-        }
-        let plan = try footprint(
-            request, route: route, capacity: source.capacity, resources: resources, interface: .session)
-        guard plan.stateBytes <= budget.remaining - transfer.bytes,
-            plan.peak <= resources.available - transfer.bytes else { throw AdmissionFailure.insufficientMemory }
-        let lease = try budget.reserve(transfer.bytes)
+        let required = forecast ?? (source.position + 1)
+        guard required > source.position, required <= limit else { throw AdmissionFailure.unavailable }
+        let minimum = max(source.capacity, required)
+        let preferred = forecast == nil && source.position == source.capacity
+            ? source.capacity + min(limit - source.capacity, source.capacity) : minimum
+
+        // Staging packs valid rows only. Hold it in both budgets before
+        // computing the target's headroom, including its command batch.
+        let packed = try KVTransfer(schema: schema, position: source.position, capacity: source.capacity)
+        guard packed.bytes <= resources.available else { throw AdmissionFailure.insufficientMemory }
+        let lease = try budget.reserve(packed.bytes)
         defer { withExtendedLifetime(lease) {} }
+        let available = Resources(
+            available: resources.available - packed.bytes, pressure: resources.pressure,
+            thermal: resources.thermal, load: resources.load, lowPower: resources.lowPower,
+            powerSource: resources.powerSource)
+        let plan = try footprint(
+            request, route: route, capacity: minimum, resources: available, interface: .session)
+        let size = try schema.fittingCapacity(
+            minimum: minimum, preferred: preferred, limit: limit,
+            storage: destination.storage, budget: min(budget.remaining, plan.stateHeadroom))
         let target = try await bind(
-            request, route: route, capacity: source.capacity, resources: resources,
-            continuingTo: source.binding.growthLimit)
+            request, route: route, capacity: size.rows, resources: available, continuingTo: limit)
         try Task.checkCancellation()
-        return try source.transferred(transfer, to: target)
+        // Upload directly into the larger target. On a download the old
+        // Metal planes still have their original stride, even at capacity.
+        let layout = destination.storage == .privateMetal && size.rows != source.capacity
+            ? try KVTransfer(schema: schema, position: source.position, capacity: size.rows) : packed
+        guard layout.bytes == packed.bytes else { throw AdmissionFailure.unavailable }
+        return try source.transferred(layout, to: target)
     }
 }

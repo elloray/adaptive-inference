@@ -426,7 +426,8 @@ extension TextWorkload: TransitionModel {
         guard macs * Double(TransitionSamples.steps + 1) <= 4_294_967_296 else {
             throw AdmissionFailure.unavailable
         }
-        let local = try await streaming.bind(request, route: "host", capacity: capacity, resources: resources)
+        let local = try await streaming.bind(
+            request, route: "host", capacity: prompt + 3, resources: resources, continuingTo: capacity)
         _ = try await streaming.bind(request, route: route, capacity: capacity, resources: resources)
         var samples = TransitionSamples()
         for pass in 0..<2 {

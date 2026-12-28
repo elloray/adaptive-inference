@@ -237,11 +237,13 @@ extension StreamState {
     /// The source remains authoritative until the caller publishes the
     /// return value. A failed transfer never mutates the source.
     func transferred(_ layout: KVTransfer, to target: StreamBinding) throws -> StreamState {
-        guard let metal = binding.metal, target.owner == binding.owner, target.capacity == capacity,
+        let upload = target.placement.storage == .privateMetal
+        guard valid, let metal = binding.metal, target.owner == binding.owner, target.capacity >= capacity,
+            position < target.capacity, target.capacity <= target.growthLimit, layout.position == position,
+            layout.metalCapacity == (upload ? target.capacity : capacity), target.budget === binding.budget,
             target.growthLimit == binding.growthLimit, target.schema == binding.schema,
             binding.placement.storage != target.placement.storage else { throw AdmissionFailure.unavailable }
         var result = try target.makeState()
-        let upload = target.placement.storage == .privateMetal
         let device = upload ? result.buffers : buffers
         let staging = try metal.buffer(layout.bytes)
         let copies = try layout.segments.map { span -> (KVTransfer.Segment, any MTLBuffer) in
@@ -264,7 +266,7 @@ extension StreamState {
         try Task.checkCancellation()
         if !upload { try result.restore(layout, from: staging, at: position) }
         result.position = position
-        result.growths = growths
+        result.growths = growths + (target.capacity > capacity ? 1 : 0)
         result.stateCopyBytes = stateCopyBytes
         result.traffic = traffic
         result.traffic.sequenceSubmissions += 1

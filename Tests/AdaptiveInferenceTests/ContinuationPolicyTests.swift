@@ -203,3 +203,68 @@ import Testing
         uses: 3, observedMS: nil))
     #expect(back.resumeOverheadMS == 0 && back.estimatedMoveMS == 1)
 }
+
+@Test func handoffGrowsTheDestinationAndKeepsWrappedAndFullKVInSync() async throws {
+    let heads = try Attention(heads: 1, kvHeads: 1, width: 2)
+    let program = try TensorProgram(
+        input: "z", inputWidth: 2, steps: [
+            .init("local", .attention(heads, causal: true, window: 4), inputs: ["z", "z", "z"]),
+            .init("global", .attention(heads, causal: true), inputs: ["z", "local", "z"]),
+        ], weights: [:], output: "global")
+    let schema = try #require(program.stateSchema)
+    let up = try KVTransfer(schema: schema, position: 13, capacity: 18)
+    let down = try KVTransfer(schema: schema, position: 18, capacity: 18)
+    #expect(up.bytes == (4 + 13) * 16 && down.bytes == (4 + 18) * 16)
+    #expect(up.segments.filter { $0.name == "global" }.map(\.device) == [0, 18 * 8])
+    #expect(up.segments.filter { $0.name == "local" }.map(\.device) == [0, 4 * 8])
+    guard let metal = try? MetalExecutor() else { return }
+    let pool = try MemoryBudget(bytes: 1 << 20)
+    let compiler = try StreamCompiler(
+        program: program, schema: schema, maxRows: 48, budget: pool, metal: metal,
+        allowANE: false, chunkLimit: 5)
+    let device = try #require(compiler.continuationTarget)
+    let key = RequestClass(StreamCompiler.openPhase, shape: [10, 2])
+    let live = Resources.current()
+    let binding = try await compiler.bind(key, route: "host", capacity: 13, resources: live, continuingTo: 48)
+    let x = try fixture(24, 2, seed: 912)
+    let truth = try await TensorGraph(program: program).execute(x, route: "host").tensor
+    var state = try binding.makeState()
+    _ = try await state.append(x.taking(0..<10))
+    for i in 10..<24 {
+        if i == 13 || i == 18 {
+            #expect(state.position == state.capacity)
+            let route = i == 13 ? device : "host"
+            let end = i == 13 ? 18 : 24
+            do {
+                let original = state
+                let hold = try pool.reserve(pool.remaining - down.bytes)
+                defer { withExtendedLifetime(hold) {} }
+                await #expect(throws: AdmissionFailure.self) {
+                    try await compiler.move(original, to: route, request: key, resources: live, through: end)
+                }
+                #expect(original.valid && original.position == i)
+            }
+            state = try await compiler.move(state, to: route, request: key, resources: live, through: end)
+            #expect(state.position == i && state.capacity == end && state.binding.growthLimit == 48)
+            #expect(state.growths == (i == 13 ? 1 : 2) && state.stateCopyBytes == 0)
+            #expect(pool.reserved == state.reservedBytes)
+        }
+        let row = try await state.append(x.taking(i..<(i + 1)))
+        #expect(try row.worstRowError(to: truth.taking(i..<(i + 1))) < 0.005)
+    }
+}
+
+@Test func forecastChargesGrowingReadsOnlyOnceAndCanVetoAnEarlyWin() throws {
+    let rates = TransitionRates(
+        route: "target", hostMS: 1, deviceMS: 0.35, uploadMS: 0.5, downloadMS: 1,
+        uploadBytes: 64, downloadBytes: 128, qualificationMS: 0)
+    func quote(_ projection: Int) throws -> ContinuationDecision {
+        try #require(rates.offer(
+            toDevice: true, host: "source", recent: [1, 1, 1], remaining: 12, bytes: 128,
+            uses: 3, observedMS: nil, projectedBytes: projection))
+    }
+    let fixed = try quote(128), growing = try quote(512)
+    #expect(fixed.profitable && !growing.profitable)
+    #expect(growing.projectedBytes == 512 && growing.logicalBytes == 128)
+    #expect(fixed.estimatedMoveMS == growing.estimatedMoveMS && growing.estimatedMoveMS == 1)
+}

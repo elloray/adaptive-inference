@@ -138,18 +138,12 @@ public actor GraphSession {
         let program = engine.model.program
         let input = try program.matrix(token, limit: 1)
         try Task.checkCancellation()
-        if state.position == state.capacity {
-            // Reserve and copy before the first state write. A budget denial
-            // leaves the previous prefix intact and can be retried later.
-            let live = await engine.streamResources()
-            let overlap = try state.grow(resources: live)
-            publish(state, status.decision, for: key, declined: status.declined)
-            withExtendedLifetime(overlap) {}
-        }
+        // At a full boundary, give a qualified owner a chance to take
+        // over and grow in one copy. Otherwise grow on the current owner.
         var decision = status.decision
         let completed = state.position - key.shape[0]
         if let tracked, let policy = engine.openRouting,
-            !progress.stopped, progress.moves < 2, completed >= progress.nextCheck {
+            progress.due(after: completed, atCapacity: state.position == state.capacity) {
             let previous = progress.moves
             (state, progress) = try await policy.reconsider(tracked, model: engine.model, state: state, progress: progress)
             if progress.moves > previous, let offer = progress.last {
@@ -161,6 +155,14 @@ public actor GraphSession {
                 decision.transfers = progress.transfers
                 publish(state, decision, for: key, declined: status.declined)
             }
+        }
+        if state.position == state.capacity {
+            // Reserve and copy before the first state write. A budget denial
+            // leaves the previous prefix intact and can be retried later.
+            let live = await engine.streamResources()
+            let overlap = try state.grow(resources: live)
+            publish(state, decision, for: key, declined: status.declined)
+            withExtendedLifetime(overlap) {}
         }
         try Task.checkCancellation()
         do {

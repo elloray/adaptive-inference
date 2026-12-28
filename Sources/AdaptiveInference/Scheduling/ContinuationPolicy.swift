@@ -46,6 +46,10 @@ public struct ContinuationDecision: Codable, Sendable {
     /// ordinary step time. Included once in estimatedMoveMS.
     public internal(set) var resumeOverheadMS: Double?
     public internal(set) var afterSteps: Int?
+    /// Logical state at the last priced boundary. Only the current prefix
+    /// crosses devices. The larger value affects projected read work.
+    public internal(set) var projectedBytes: Int?
+    public internal(set) var sourceCapacity, targetCapacity: Int?
     public let reason: String
     public internal(set) var movedMS: Double?
 
@@ -64,14 +68,15 @@ struct TransitionRates: Sendable {
 
     func offer(
         toDevice: Bool, host: String, recent: [Double], remaining: Int, bytes: Int,
-        uses: Int, observedMS: Double?
+        uses: Int, observedMS: Double?, projectedBytes: Int? = nil
     ) -> ContinuationDecision? {
         guard recent.count >= 3, recent.allSatisfy({ $0.isFinite && $0 > 0 }),
             remaining > 0, bytes > 0, uses > 0 else { return nil }
         let current = median(recent)
         // Longer live prefixes can also increase read work per output.
         // Do not extrapolate a cheap early decode unchanged to a long tail.
-        let growth = max(1, Double(bytes) / Double(max(1, downloadBytes)))
+        let future = max(bytes, projectedBytes ?? bytes)
+        let growth = max(1, Double(future) / Double(max(1, downloadBytes)))
         let next = (toDevice ? deviceMS : hostMS) * growth
         guard next > 0 && next.isFinite else { return nil }
         let size = toDevice ? uploadBytes : downloadBytes
@@ -88,7 +93,8 @@ struct TransitionRates: Sendable {
         return ContinuationDecision(
             target: toDevice ? route : host, remaining: remaining, logicalBytes: bytes,
             estimatedMoveMS: cost, estimatedSavingMS: saving, amortizedCheckMS: setup,
-            resumeOverheadMS: resume, reason: saving > 1.5 * cost ? "remaining work covers transfer and uncertainty"
+            resumeOverheadMS: resume, projectedBytes: projectedBytes,
+            reason: saving > 1.5 * cost ? "remaining work covers transfer and uncertainty"
                 : "insufficient savings after state transfer")
     }
 }
@@ -106,7 +112,18 @@ struct OpenProgress: Sendable {
     var afterSteps = 0
     var last: ContinuationDecision?
     var nextCheck = 3
+    private var lastCheck = 0
     var stopped = false
+
+    func due(after steps: Int, atCapacity: Bool) -> Bool {
+        !stopped && moves < 2 && recent.count >= 3
+            && (steps >= nextCheck || (atCapacity && steps - lastCheck >= 3))
+    }
+
+    mutating func checked(after steps: Int) {
+        lastCheck = steps
+        nextCheck = steps + min(32, max(3, steps / 2))
+    }
 
     mutating func completed(ms: Double) {
         if moves == 1 && ms > 0 && ms.isFinite {
@@ -199,14 +216,15 @@ actor OpenRouting {
         _ key: Key, model: any TransitionModel, state: StreamState, progress prior: OpenProgress
     ) async throws -> (StreamState, OpenProgress) {
         let done = state.position - key.request.shape[0]
-        guard !prior.stopped, prior.moves < 2, done >= prior.nextCheck,
+        guard prior.due(after: done, atCapacity: state.position == state.capacity),
             let compiler = model.transitionCompiler else { return (state, prior) }
         var progress = prior
-        progress.nextCheck = done + min(32, max(3, done / 2))
+        progress.checked(after: done)
         guard var offer = try await self.offer(
             key, model: model, position: state.position, capacity: state.capacity,
             progress: progress, resources: readResources()) else { return (state, progress) }
         offer.afterSteps = done
+        offer.sourceCapacity = state.capacity
         progress.last = offer
         let live = readResources()
         guard offer.profitable, live.permitsExploration(on: model.identity.hardware) else {
@@ -216,7 +234,9 @@ actor OpenRouting {
             let start = ContinuousClock.now
             let returning = offer.target == model.baseline
             let next = try await compiler.move(
-                state, to: returning ? "host" : offer.target, request: key.request, resources: live)
+                state, to: returning ? "host" : offer.target, request: key.request, resources: live,
+                through: state.position + offer.remaining)
+            offer.targetCapacity = next.capacity
             try Task.checkCancellation()
             let ms = milliseconds(.now - start)
             progress.moved(offer, ms: ms, after: done)
@@ -226,6 +246,9 @@ actor OpenRouting {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
+            // Another session may be holding the overlap budget. Keep
+            // the normal backoff, and allow a later boundary to retry.
+            if case AdmissionFailure.insufficientMemory = error { return (state, progress) }
             progress.stopped = true
             if !(error is AdmissionFailure) { await decline(key) }
             return (state, progress)
@@ -251,7 +274,7 @@ actor OpenRouting {
             // Qualification competes with the work it is meant to save.
             // Avoid even preparing a candidate on tiny or infrequent tails.
             guard outbound, pending == nil, checks < 4, remaining >= 6,
-                capacity - key.request.shape[0] >= TransitionSamples.steps,
+                key.limit - key.request.shape[0] >= TransitionSamples.steps,
                 progress.recent.count >= 3, median(progress.recent) * Double(remaining) >= 2,
                 let route = compiler.continuationTarget else { return nil }
             pending = key
@@ -259,7 +282,8 @@ actor OpenRouting {
             defer { pending = nil }
             do {
                 rates = try await model.probeTransition(
-                    key.request, route: route, capacity: capacity, resources: resources)
+                    key.request, route: route,
+                    capacity: key.request.shape[0] + TransitionSamples.steps, resources: resources)
                 try Task.checkCancellation()
                 entries[key]?.rates = rates
             } catch is CancellationError {
@@ -274,10 +298,16 @@ actor OpenRouting {
             let ready = await compiler.resident(key.request)
             guard ready.contains(rates.route), entries[key]?.declined == false else { return nil }
         }
+        // Price at most one new allocation interval. Never rely on
+        // savings after another, as yet unadmitted growth. A fixed window
+        // naturally saturates even when absolute positions keep growing.
+        let horizon = min(remaining, key.limit - position, max(capacity - position, compiler.chunkRows))
+        guard horizon > 0, let future = try? KVTransfer(
+            schema: compiler.schema, position: position + horizon - 1, capacity: max(capacity, position + horizon))
+        else { return nil }
         return rates.offer(
             toDevice: outbound, host: model.baseline, recent: progress.recent,
-            remaining: min(remaining, key.limit - position), bytes: layout.bytes,
-            uses: entry.history.projectedUses(after: done),
-            observedMS: outbound ? entry.uploadMS : entry.downloadMS)
+            remaining: horizon, bytes: layout.bytes, uses: entry.history.projectedUses(after: done),
+            observedMS: outbound ? entry.uploadMS : entry.downloadMS, projectedBytes: future.bytes)
     }
 }

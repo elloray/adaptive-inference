@@ -42,7 +42,8 @@ extension EditableModel: TransitionModel {
         }
         let control = try await graph.bind(
             RequestClass("forward", shape: [rows, program.inputWidth]), route: baseline, resources: resources)
-        let local = try await compiler.bind(request, route: baseline, capacity: capacity, resources: resources)
+        let local = try await compiler.bind(
+            request, route: baseline, capacity: prompt + 3, resources: resources, continuingTo: capacity)
         _ = try await compiler.bind(request, route: route, capacity: capacity, resources: resources)
         var samples = TransitionSamples()
         for pass in 0..<2 {
@@ -87,7 +88,8 @@ struct TransitionSamples: Sendable {
             if i == 3 || i == 8 {
                 let before = ContinuousClock.now
                 state = try await compiler.move(
-                    state, to: i == 3 ? route : "host", request: request, resources: resources)
+                    state, to: i == 3 ? route : "host", request: request, resources: resources,
+                    through: request.shape[0] + (i == 3 ? 8 : Self.steps))
                 let ms = milliseconds(.now - before)
                 if i == 3 { upload.append(ms) } else { download.append(ms) }
             }
