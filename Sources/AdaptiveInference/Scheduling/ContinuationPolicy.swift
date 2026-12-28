@@ -40,6 +40,11 @@ public struct ContinuationDecision: Codable, Sendable {
     public let target: String
     public let remaining: Int
     public let logicalBytes: Int
+    /// Core AI ports handed off as ordinary immutable inputs versus
+    /// explicitly copied by Adaptive. These are logical payload sizes.
+    public internal(set) var forwardedBytes, copiedBytes: Int?
+    /// New destination reservations before the next feedback write.
+    public internal(set) var additionalStateBytes: Int?
     public let estimatedMoveMS, estimatedSavingMS: Double
     public let amortizedCheckMS: Double
     /// Positive excess of the first resumed step over the target's
@@ -65,10 +70,11 @@ struct TransitionRates: Sendable {
     let uploadBytes, downloadBytes: Int
     let qualificationMS: Double
     var firstUploadStepMS = 0.0, firstDownloadStepMS = 0.0
+    var outbound, inbound: ProgramTransport?
 
     func offer(
         toDevice: Bool, host: String, recent: [Double], remaining: Int, bytes: Int,
-        uses: Int, observedMS: Double?, projectedBytes: Int? = nil
+        uses: Int, observedMS: Double?, projectedBytes: Int? = nil, transport: ProgramTransport? = nil
     ) -> ContinuationDecision? {
         guard recent.count >= 3, recent.allSatisfy({ $0.isFinite && $0 > 0 }),
             remaining > 0, bytes > 0, uses > 0 else { return nil }
@@ -82,8 +88,19 @@ struct TransitionRates: Sendable {
         let size = toDevice ? uploadBytes : downloadBytes
         let fixed = toDevice ? uploadMS : downloadMS
         guard size > 0, fixed > 0 else { return nil }
-        // Never shrink below a measured fence. Scale up for longer prefixes.
-        let migration = max(observedMS ?? 0, fixed * max(1, Double(bytes) / Double(size)))
+        // A shared read still pays the measured fence and first resumed
+        // call. Only scale the transfer by bytes Adaptive must materialize.
+        // Do not price a newly required copy from a zero-copy qualification.
+        let measured = toDevice ? outbound : inbound
+        let ratio: Double
+        switch (measured, transport) {
+        case (nil, nil): ratio = Double(bytes) / Double(size)
+        case (.some(let prior), .some(let actual)):
+            guard prior.logical == size, actual.logical == bytes, prior.matches(actual) else { return nil }
+            ratio = prior.copied > 0 ? Double(actual.copied) / Double(prior.copied) : 1
+        default: return nil
+        }
+        let migration = max(observedMS ?? 0, fixed * max(1, ratio))
         let first = toDevice ? firstUploadStepMS : firstDownloadStepMS
         guard first >= 0, first.isFinite else { return nil }
         let resume = max(0, first - (toDevice ? deviceMS : hostMS))
@@ -92,6 +109,8 @@ struct TransitionRates: Sendable {
         let cost = migration + resume + setup
         return ContinuationDecision(
             target: toDevice ? route : host, remaining: remaining, logicalBytes: bytes,
+            forwardedBytes: transport?.forwarded, copiedBytes: transport?.copied,
+            additionalStateBytes: transport?.additional,
             estimatedMoveMS: cost, estimatedSavingMS: saving, amortizedCheckMS: setup,
             resumeOverheadMS: resume, projectedBytes: projectedBytes,
             reason: saving > 1.5 * cost ? "remaining work covers transfer and uncertainty"

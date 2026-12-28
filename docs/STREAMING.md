@@ -553,15 +553,21 @@ direction and charge the first resumed decode's excess time separately
 from steady steps. A [transfer](../Sources/AdaptiveInference/State/ProgramTransfer.swift)
 requires the same verified asset digest, matching state semantics and
 bounded, non-interleaved arrays with identical logical shapes and scalar
-types. The destination receives new native arrays, explicit feedback and
-retained bindings. Copy BFloat16 storage without conversion. Widen it only
-for finite-value and relative-error checks. Sub-byte packed state is
-unsupported. Padding may differ. Price the outbound and return
-copies at their respective live lengths. Rebind the target to those
-extents and reserve both owners plus a grant for the first resumed dynamic
-update before copying. Reconcile the grant with the observed padded output.
-Copy by logical strides and publish the new owner only after its next step
-completes. A failed copy leaves the old state intact. A failed submitted write is
+types. Native mutable buffers always receive separate storage. An explicit
+feedback value is an immutable input until a new output replaces it. A
+retained encoder result stays immutable throughout decode. Forward these
+arrays only when both resolved descriptors agree and the actual strides
+match the destination's preferred strides. Copy other values by logical
+strides, preserving BFloat16 storage. Sub-byte packed state is unsupported.
+
+A fully compatible group of retained values or dynamic feedback can keep
+its reservation in the same session. Charge a partial match conservatively.
+Reserve a separate successor before the first resumed dynamic write and
+reconcile the grant with the observed padded output. The live transport
+must match the qualified set of forwarded ports for that direction.
+Scale migration by explicitly copied bytes, preserving the measured fence
+and first-step penalty. Use the full logical prefix for future read costs.
+Publish the new owner only after its next step completes. A failed copy leaves the old state intact. A failed submitted write is
 never replayed. No driver-private cache or Core ML `MLState` is exported.
 
 During decode use the same remaining-length, recent-time, 15% headroom
@@ -571,6 +577,9 @@ reference service suspend that candidate. Without power evidence the
 decision explicitly falls back to latency. Read `await stream.programStatus`
 or `await session.status` for the number of compared steps, transferable
 bytes, per-direction timings, most recent proposal and completed moves.
+`ContinuationDecision.forwardedBytes` and `copiedBytes` partition the
+logical state. `additionalStateBytes` counts new padded reservations before
+the successor write. It can differ from either logical byte count.
 `stateCost` reports the current owner's reservation, including padding.
 A direct `SequenceSession(program:contract:)` stays on its supplied program.
 
@@ -678,7 +687,8 @@ A candidate is never assembled from the winners of separate phase timings.
 
 An activation has a completed producer and lazily materialized views.
 [Shared Metal storage](https://developer.apple.com/documentation/metal/mtlstoragemode/shared)
-backs the row-major MPSGraph view or a channel-major Core ML view. A layout
+backs MPSGraph in either order and Core ML in channel-major order. The first
+device writer packs a host input directly into the requested layout. A later
 change uses a Metal transpose unless one dimension is 1. Each view is
 reused until its last consumer. A CPU reader materializes a host matrix.
 The implementation checks the actual returned allocation when requesting
@@ -693,7 +703,11 @@ step. A missing field means the execution supplied no counters.
 | --- | --- |
 | `uploadedBytes`, `readbackBytes` | Logical activations crossing the host boundary, including host-backed projections and region calls |
 | `deviceLayoutBytes` | Output bytes of explicit device transposes |
-| `sharedHandoffs`, `crossBackendBytes` | Reads of an existing device result and the subset of logical bytes crossing device layouts |
+| `hostLayoutBytes` | Bytes packed or unpacked at a host boundary |
+| `sharedHandoffs`, `crossBackendBytes` | Reads of a device result and logical bytes crossing executors, including repeated reads |
+| `handoffs.directBytes` | Cross-executor reads using the original shared output buffer |
+| `handoffs.copiedBytes`, `handoffs.reorderedBytes` | Edges from a fallback output, or other edges requiring a different view |
+| `handoffs.crossings` | Cross-executor reads, regardless of layout |
 | `fallbackCopyBytes` | Returned results copied into an Adaptive-managed device view |
 | `sequenceSubmissions` | Explicit Metal sequence command buffers committed by Adaptive |
 
@@ -703,15 +717,21 @@ ANE occupancy or the number of kernels dispatched by Apple frameworks.
 
 ### GPU and Neural Engine handoffs
 
-For editable FP32 graphs the GPU region uses rows and the Core ML region
-requests CPU and Neural Engine execution with channels first. With one
-row or one channel the two views can alias the producer's shared
-`MTLBuffer`. Otherwise the first layout change writes a second buffer on
-the GPU. Further consumers can reuse that view. `sharedHandoffs` includes
-both cases. Either framework can also return a different output backing.
+For a legal cut Adaptive can generate both a row-major GPU block and a
+`-cs` MPSGraph block working directly in `[C,S]`. The latter uses `W @ X`,
+reduces and normalizes over channels and scans over sequence positions.
+Convolution and grouped attention also preserve the chosen axis order. Its
+layout agrees with a dense Core ML `[1,C,1,S]` buffer. The two specializations
+have distinct cache and route identities. A matching view can cross in either
+direction without a second Adaptive buffer, even for multiple rows.
+
+The structural estimate charges host packing, transpose submissions and
+executor changes separately. A common order saves no synchronization.
 The [activation store](../Sources/AdaptiveInference/Runtime/TensorResidency.swift)
-tracks explicit transposes and fallback copies separately. Avoiding a
-host round trip still requires completion and synchronization.
+checks actual buffer identity after the producer completes. It counts
+a fallback copy before any subsequent reordering in the edge breakdown.
+`deviceLayoutBytes` counts each actual materialization just once. Core ML
+allows CPU fallback and both frameworks can use private storage internally.
 
 For packaged Core AI graphs the [pipeline](../Sources/AdaptiveInference/Models/GraphPipeline.swift)
 forwards `NDArray` values between calls. This does not expose internal
@@ -719,8 +739,8 @@ storage identity. The separate [binding example](../Sources/AdaptiveInference/Ru
 uses [views over shared Metal buffers](https://developer.apple.com/documentation/coreai/ndarray/mutablerawview/init%28metalbuffer%3Abyteoffset%3Ascalartype%3Ashape%3Astrides%3Ainterleavelayout%3A%29)
 with exclusive access during inference. Its array interface still stages
 data on entry and exit. [Changing a live state owner](../Sources/AdaptiveInference/State/ProgramTransfer.swift)
-allocates target-specific storage and copies both native and carried
-values. The source remains available until the new owner succeeds.
+preserves compatible immutable inputs and copies native state into a private
+destination. The source remains available until the new owner succeeds.
 
 ## Core ML models
 

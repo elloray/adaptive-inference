@@ -61,11 +61,14 @@ private struct SequenceProbe: Sendable {
     struct Handoff: Sendable {
         var up = 0.0, down = 0.0
         var firstUp = 0.0, firstDown = 0.0
-        var upBytes = 0, downBytes = 0
+        var outbound, inbound: ProgramTransport?
 
-        mutating func record(_ sample: Self) {
-            upBytes = sample.upBytes
-            downBytes = sample.downBytes
+        mutating func record(_ sample: Self) throws {
+            guard let a = sample.outbound, let b = sample.inbound,
+                outbound == nil || outbound == a, inbound == nil || inbound == b
+            else { throw AdmissionFailure.unavailable }
+            outbound = a
+            inbound = b
             up = max(up, sample.up)
             down = max(down, sample.down)
             firstUp = max(firstUp, sample.firstUp)
@@ -99,15 +102,15 @@ private struct SequenceProbe: Sendable {
             try check()
             if let bridge = transfer, i == 1 || i == tokens.count - 1 {
                 let start = ContinuousClock.now
-                let size = try await switched.transferForProbe(
+                let traffic = try await switched.handoffForProbe(
                     bridge, resources: current(), nextState: frames[i + 1].state)
                 let elapsed = milliseconds(.now - start)
                 if i == 1 {
                     sample.up = elapsed
-                    sample.upBytes = size
+                    sample.outbound = traffic
                 } else {
                     sample.down = elapsed
-                    sample.downBytes = size
+                    sample.inbound = traffic
                 }
                 try await switched.verifyState(against: control)
             }
@@ -297,7 +300,7 @@ extension ProgramSearch {
                     let sample = try await input.verify(
                         reference: reference, startingOn: reference, budget: budget,
                         transfer: bridge, current: current, check: check)
-                    worst.record(sample)
+                    try worst.record(sample)
                 }
                 link = bridge
                 measured = worst
@@ -308,13 +311,14 @@ extension ProgramSearch {
         try check()
         let elapsed = milliseconds(.now - start)
         let prices: TransitionRates?
-        if let link, let measured {
+        if let link, let measured, let up = measured.outbound, let down = measured.inbound {
             prices = TransitionRates(
                 route: link.candidate.preference.rawValue, hostMS: median(times(baseline, decode: true)),
                 deviceMS: median(times(link.candidate.preference, decode: true)),
                 uploadMS: measured.up, downloadMS: measured.down,
-                uploadBytes: measured.upBytes, downloadBytes: measured.downBytes, qualificationMS: elapsed,
-                firstUploadStepMS: measured.firstUp, firstDownloadStepMS: measured.firstDown)
+                uploadBytes: up.logical, downloadBytes: down.logical, qualificationMS: elapsed,
+                firstUploadStepMS: measured.firstUp, firstDownloadStepMS: measured.firstDown,
+                outbound: up, inbound: down)
         } else { prices = nil }
         var fresh: ProgramPlacement?, minimum: Int?
         if let winner, let control = totals[baseline.rawValue], let cost = totals[winner.rawValue], cost < control {

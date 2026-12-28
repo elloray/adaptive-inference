@@ -179,7 +179,9 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
     for i in 0..<3 {
         let token = try SequenceBindings.read(input, ["mask", "slot", "x"], "decode/\(i)/")
         if i > 0 {
-            try await b.transferForProbe(transfer, resources: .current())
+            let handoff = try await b.handoffForProbe(transfer, resources: .current())
+            #expect(handoff.copied == handoff.logical && handoff.forwarded == 0)
+            #expect(handoff.additional == b.stateBytes)
             try await a.verifyState(against: b)
         }
         let expected = try await a.decode(token)
@@ -311,7 +313,7 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
             do {
                 let old = frame
                 #expect(throws: AdmissionFailure.self) {
-                    try bridge.move(old, resources: .current(), nextUpdateBytes: pool.remaining)
+                    try bridge.move(old, resources: .current(), nextUpdateBytes: pool.remaining + 1)
                 }
                 #expect(pool.reserved == old.placement.bytes)
             }
@@ -325,4 +327,71 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
     let shorter = try NDArray([Float](repeating: 0, count: 63), [1, 9, 7])
     #expect(throws: AdaptiveError.self) { try frame.install(["x": shorter], decoding: true) }
     #expect(frame.placement.live.shapes["x"] == [1, 10, 7])
+}
+
+@Test(.enabled(if: hasFixtures)) func compatiblePromptLeasesAreSharedButMutableSuccessorsAreNot() async throws {
+    let asset = try Artifact.open(fixtures.appending(path: "family/dynamic.aimodel"))
+    let store = try ProgramStore()
+    let a = try await store.open(asset, preference: .cpu).program
+    let b = try await store.open(asset, preference: .system).program
+    let pool = try MemoryBudget(bytes: 1 << 20)
+    let shape = [1, 8, 7]
+    for retained in [true, false] {
+        let edges = ["x": "twice"]
+        let contract = SequenceSession.Contract(
+            prefill: "add", decode: "add", limit: 3, links: retained ? [:] : edges,
+            retained: retained ? edges : [:])
+        let bridge = try ProgramTransfer(reference: a, candidate: b, contract: contract, budget: pool)
+        var frame = try ProgramFrame(bridge.original, first: "add", budget: pool)
+        let src = try #require(try bridge.original.resolving(["x": shape], decoding: false).carry["x"])
+        let dst = try #require(try bridge.alternate.resolving(["x": shape], decoding: false).carry["x"])
+        let completed = try ProgramState.zeroed(src)
+        try frame.install(["x": completed], decoding: false)
+        let prepared = try bridge.prepare(frame)
+        let traffic = prepared.traffic
+        #expect(traffic.logical == 224)
+        #expect(ProgramTransfer.canForward(completed, from: src, to: src))
+        if src == dst {
+            #expect(traffic.shared == ["x"] && traffic.copied == 0)
+        }
+        let prior = pool.reserved
+        var moved = try prepared.move(resources: .current())
+        #expect(pool.reserved == prior + traffic.additional)
+        #expect(try moved.agrees(with: frame))
+        if retained {
+            #expect(try moved.prepareUpdate() == nil)
+        } else {
+            let update = try #require(try moved.prepareUpdate())
+            #expect(pool.reserved >= prior + traffic.additional + 224)
+            let next = try NDArray([Float](repeating: 3, count: 56), shape)
+            try moved.install(["x": next], decoding: true, provision: update)
+            #expect(try frame.carry.tensor("x").values(Float.self) == [Float](repeating: 0, count: 56))
+        }
+        let padded = NDArray(shape: shape, scalarType: .float32, strides: [128, 16, 1])
+        if padded.strides != dst.preferredStrides {
+            #expect(!ProgramTransfer.canForward(padded, from: src, to: dst))
+        }
+        withExtendedLifetime((frame, moved)) {}
+    }
+    #expect(pool.reserved == 0)
+}
+
+@Test func expandingSharedCacheHasReadCostButNoPerByteCopyCharge() throws {
+    let transport = ProgramTransport(logical: 64, forwarded: 64, additional: 0, shared: ["past"])
+    let rates = TransitionRates(
+        route: "target", hostMS: 5, deviceMS: 0.1, uploadMS: 2, downloadMS: 2,
+        uploadBytes: 64, downloadBytes: 64, qualificationMS: 0, outbound: transport)
+    func offer(_ live: ProgramTransport, future: Int) -> ContinuationDecision? {
+        rates.offer(
+            toDevice: true, host: "source", recent: [5, 5, 5], remaining: 12, bytes: live.logical,
+            uses: 10, observedMS: nil, projectedBytes: future, transport: live)
+    }
+    let grown = ProgramTransport(logical: 512, forwarded: 512, additional: 0, shared: ["past"])
+    let first = try #require(offer(transport, future: 64))
+    let next = try #require(offer(grown, future: 1024))
+    #expect(first.estimatedMoveMS == 2 && next.estimatedMoveMS == 2)
+    #expect(next.estimatedSavingMS < first.estimatedSavingMS)
+    #expect(next.copiedBytes == 0 && next.forwardedBytes == 512 && next.additionalStateBytes == 0)
+    #expect(offer(.init(logical: 512, forwarded: 0, additional: 512, shared: []), future: 512) == nil)
+    #expect(offer(.init(logical: 512, forwarded: 512, additional: 0, shared: ["other"]), future: 512) == nil)
 }

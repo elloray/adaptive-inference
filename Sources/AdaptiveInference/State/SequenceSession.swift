@@ -243,19 +243,26 @@ public actor SequenceSession {
     func transferForProbe(
         _ transfer: ProgramTransfer, resources: Resources, nextState: [String: [Int]]? = nil
     ) throws -> Int {
+        try handoffForProbe(transfer, resources: resources, nextState: nextState).logical
+    }
+
+    func handoffForProbe(
+        _ transfer: ProgramTransfer, resources: Resources, nextState: [String: [Int]]? = nil
+    ) throws -> ProgramTransport {
         guard routing == nil, !busy, transfer.contract == contract, let frame else {
             throw AdmissionFailure.unavailable
         }
-        let size = try transfer.liveBytes(frame.placement)
+        let prepared = try transfer.prepare(frame)
+        let size = prepared.traffic.logical
         let provision = try nextState.map { shapes -> Int in
             let bytes = try transfer.projectedBytes(shapes)
             guard bytes >= size else { throw AdmissionFailure.unavailable }
             return bytes - (size - frame.placement.live.updateBytes)
         }
-        let next = try transfer.move(frame, resources: resources, nextUpdateBytes: provision)
+        let next = try prepared.move(resources: resources, nextUpdateBytes: provision)
         self.frame = next
         published.publish(next.placement)
-        return size
+        return prepared.traffic
     }
 
     private func snapshotForProbe() throws -> ProgramFrame {

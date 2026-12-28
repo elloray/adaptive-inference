@@ -26,31 +26,56 @@ final class ProgramUpdateLease: Sendable {
     deinit { budget.release(held.withLock { $0 }) }
 }
 
+/// Only immutable snapshots within a single session can share a lease.
+/// Retained outputs live across steps. A feedback input survives until the
+/// next output is installed. No native cell or pending write is shared.
+fileprivate struct SnapshotCharges: Sendable {
+    var fixedPrompt, dynamicPrompt: MemoryBudget.Reservation?
+    var feedback: ProgramUpdateLease?
+}
+
 /// One session's private bindings. A live frame and its tentative replacement
-/// hold separate leases until the session publishes the new owner.
+/// keep independent writers until the session publishes the new owner.
 struct ProgramFrame: Sendable {
     private(set) var placement: ProgramPlacement
     var owner: Program { placement.owner }
     let native: ProgramState?
-    var carry = [String: NDArray]()
+    fileprivate(set) var carry = [String: NDArray]()
     private let lease: MemoryBudget.Reservation?
-    private let budget: MemoryBudget?
-    private var retained: MemoryBudget.Reservation?
-    private var feedback, upcoming: ProgramUpdateLease?
+    fileprivate let budget: MemoryBudget?
+    fileprivate let fixedPrompt: MemoryBudget.Reservation?
+    fileprivate var retained: MemoryBudget.Reservation?
+    fileprivate var feedback: ProgramUpdateLease?
+    private var upcoming: ProgramUpdateLease?
 
     init(
         _ placement: ProgramPlacement, first: String, budget: MemoryBudget?, reservingNext: Int = 0
+    ) throws {
+        try self.init(placement, first: first, budget: budget, reservingNext: reservingNext, sharing: .init())
+    }
+
+    fileprivate init(
+        _ placement: ProgramPlacement, first: String, budget: MemoryBudget?, reservingNext: Int,
+        sharing: SnapshotCharges
     ) throws {
         guard let descriptor = placement.owner.descriptors[first],
             placement.cost.owner == .coreAI(placement.preference) else { throw AdmissionFailure.unavailable }
         self.placement = placement
         self.budget = budget
-        lease = try budget?.reserve(placement.fixed.stateBytes)
+        let promptBytes = placement.fixed.retainedBytes ?? 0
+        // Fixed feedback still needs a successor slot on the destination.
+        lease = try budget?.reserve(placement.fixed.stateBytes - promptBytes)
+        if let shared = sharing.fixedPrompt { fixedPrompt = shared }
+        else { fixedPrompt = promptBytes > 0 ? try budget?.reserve(promptBytes) : nil }
         native = descriptor.stateNames.isEmpty
             ? nil : try placement.owner.makeBoundState(for: first, placement: placement)
         if let budget {
-            if placement.live.retained > 0 { retained = try budget.reserve(placement.live.retained) }
-            if placement.live.feedback > 0 {
+            retained = sharing.dynamicPrompt
+            feedback = sharing.feedback
+            if retained == nil && placement.live.retained > 0 {
+                retained = try budget.reserve(placement.live.retained)
+            }
+            if feedback == nil && placement.live.feedback > 0 {
                 feedback = try ProgramUpdateLease(placement.live.feedback, in: budget)
             }
             if reservingNext > 0 { upcoming = try ProgramUpdateLease(reservingNext, in: budget) }
@@ -116,6 +141,18 @@ struct ProgramFrame: Sendable {
             return true
         default: return false
         }
+    }
+}
+
+/// A numerical/shape comparison authorizes only the transport actually used.
+/// This description can enter a plan. The arrays and reservations cannot.
+struct ProgramTransport: Equatable, Sendable {
+    let logical, forwarded, additional: Int
+    let shared: Set<String>
+    var copied: Int { logical - forwarded }
+
+    func matches(_ live: Self) -> Bool {
+        shared == live.shared && (copied == 0) == (live.copied == 0)
     }
 }
 
@@ -206,51 +243,123 @@ struct ProgramTransfer: Sendable {
         return result
     }
 
-    func move(
-        _ source: ProgramFrame, resources: Resources, nextUpdateBytes: Int? = nil
-    ) throws -> ProgramFrame {
+    /// Inspect the runtime array as well as both port ABIs. Shape alone
+    /// does not tell us whether the destination wants a different packing.
+    static func canForward(_ value: NDArray, from source: NDArrayDescriptor, to target: NDArrayDescriptor) -> Bool {
+        canCopy(source, target) && source == target && value.interleaveLayout == nil
+            && value.scalarType == target.scalarType && value.shape == target.shape
+            && value.strides == target.preferredStrides
+    }
+
+    /// Short-lived, request-local snapshot. The price and commit must use the
+    /// same tensors. Never store this in ProgramHistory or a global cache.
+    struct Prepared: Sendable {
+        fileprivate let source: ProgramFrame
+        fileprivate let target: ProgramPlacement
+        fileprivate let charges: SnapshotCharges
+        fileprivate let first: String
+        fileprivate let budget: MemoryBudget
+        let traffic: ProgramTransport
+
+        func move(resources: Resources, nextUpdateBytes: Int? = nil) throws -> ProgramFrame {
+            let room = min(budget.remaining, resources.available / 2)
+            let upcoming = nextUpdateBytes.map { max($0, target.live.feedback) } ?? 0
+            guard traffic.additional <= room,
+                max(upcoming, target.live.updateBytes) <= room - traffic.additional
+            else { throw AdmissionFailure.insufficientMemory }
+            try Task.checkCancellation()
+            var next = try ProgramFrame(
+                target, first: first, budget: budget, reservingNext: upcoming, sharing: charges)
+            if let native = source.native {
+                guard native.isValid, source.owner.owns(native), let other = next.native,
+                    native.cells.keys == other.cells.keys else { throw AdmissionFailure.unavailable }
+                for (name, cell) in native.cells {
+                    try Task.checkCancellation()
+                    guard let destination = other.cells[name],
+                        ProgramTransfer.canCopy(cell.descriptor, destination.descriptor),
+                        let x = cell.array.withLock({ $0 }) else { throw AdmissionFailure.unavailable }
+                    try destination.array.withLock { storage in
+                        guard var y = storage.take() else { throw AdmissionFailure.unavailable }
+                        try ProgramBlocks.copy(x, into: &y)
+                        storage = y
+                    }
+                }
+            } else if next.native != nil { throw AdmissionFailure.unavailable }
+            for (name, value) in source.carry {
+                try Task.checkCancellation()
+                if traffic.shared.contains(name) {
+                    // Forward the finished NDArray as an ordinary input.
+                    // Core AI may still stage it internally.
+                    next.carry[name] = value
+                } else {
+                    guard let d = target.carry[name] else { throw AdmissionFailure.unavailable }
+                    var output = try ProgramState.zeroed(d)
+                    try ProgramBlocks.copy(value, into: &output)
+                    next.carry[name] = output
+                }
+            }
+            try Task.checkCancellation()
+            return next
+        }
+    }
+
+    func prepare(_ source: ProgramFrame) throws -> Prepared {
         let base: ProgramPlacement
         if source.owner === reference { base = alternate }
         else if source.owner === candidate { base = original }
         else { throw AdmissionFailure.unavailable }
         let state = source.placement.live
         let target = try base.resolving(state.shapes, decoding: state.decoding, previous: state)
+        let logical = try liveBytes(source.placement)
         guard source.carry.count == target.carry.count,
-            try liveBytes(source.placement) == liveBytes(target) else { throw AdmissionFailure.unavailable }
-        // The source is still leased. Admit the destination and a resumed
-        // update together. A lost race is retried only before submission.
-        let room = min(budget.remaining, resources.available / 2)
-        let upcoming = nextUpdateBytes.map { max($0, target.live.feedback) } ?? 0
-        guard target.bytes <= room, max(upcoming, target.live.updateBytes) <= room - target.bytes
-        else { throw AdmissionFailure.insufficientMemory }
-        try Task.checkCancellation()
-        var next = try ProgramFrame(
-            target, first: contract.prefill, budget: budget, reservingNext: upcoming)
-        if let native = source.native {
-            guard native.isValid, source.owner.owns(native), let other = next.native,
-                native.cells.keys == other.cells.keys else { throw AdmissionFailure.unavailable }
-            for (name, cell) in native.cells {
-                try Task.checkCancellation()
-                guard let destination = other.cells[name], Self.canCopy(cell.descriptor, destination.descriptor),
-                    let x = cell.array.withLock({ $0 }) else { throw AdmissionFailure.unavailable }
-                try destination.array.withLock { storage in
-                    guard var y = storage.take() else { throw AdmissionFailure.unavailable }
-                    try ProgramBlocks.copy(x, into: &y)
-                    storage = y
-                }
-            }
-        } else if next.native != nil { throw AdmissionFailure.unavailable }
-
+            try logical == liveBytes(target) else { throw AdmissionFailure.unavailable }
+        var shared = Set<String>(), forwarded = 0
         for (name, value) in source.carry {
             guard let d = target.carry[name], let src = source.placement.carry[name], Self.canCopy(src, d) else {
                 throw AdmissionFailure.unavailable
             }
-            var output = try ProgramState.zeroed(d)
-            try ProgramBlocks.copy(value, into: &output)
-            next.carry[name] = output
+            try target.validate(value, for: name)
+            if Self.canForward(value, from: src, to: d) {
+                let bytes = try ProgramTensor(shape: d.shape, type: d.scalarType).bytes
+                guard bytes <= logical - forwarded else { throw AdmissionFailure.insufficientMemory }
+                shared.insert(name)
+                forwarded += bytes
+            }
         }
-        try Task.checkCancellation()
-        return next
+        // Per-group charging: a partial match can avoid copies of individual
+        // arrays, but releases no admission headroom for the entire group.
+        var charges = SnapshotCharges()
+        var additional = target.bytes
+        if source.budget === budget {
+            let prompt = Set(contract.retained.keys)
+            let dynamic = Set(target.deferred.keys)
+            if let hold = source.fixedPrompt, hold.bytes == target.fixed.retainedBytes,
+                prompt.subtracting(dynamic).isSubset(of: shared) {
+                charges.fixedPrompt = hold
+                additional -= hold.bytes
+            }
+            if let hold = source.retained, hold.bytes == target.live.retained,
+                prompt.intersection(dynamic).isSubset(of: shared) {
+                charges.dynamicPrompt = hold
+                additional -= hold.bytes
+            }
+            if let hold = source.feedback, state.feedback == target.live.feedback,
+                dynamic.subtracting(prompt).isSubset(of: shared) {
+                charges.feedback = hold
+                additional -= state.feedback
+            }
+        }
+        guard additional >= 0 else { throw AdmissionFailure.insufficientMemory }
+        return Prepared(
+            source: source, target: target, charges: charges, first: contract.prefill, budget: budget,
+            traffic: ProgramTransport(
+                logical: logical, forwarded: forwarded, additional: additional, shared: shared))
+    }
+
+    func move(
+        _ source: ProgramFrame, resources: Resources, nextUpdateBytes: Int? = nil
+    ) throws -> ProgramFrame {
+        try prepare(source).move(resources: resources, nextUpdateBytes: nextUpdateBytes)
     }
 }
 

@@ -120,6 +120,7 @@ struct ProgramRouting: Sendable {
             trace.progress.stopped = true
             return frame
         }
+        let analysis = ContinuousClock.now
         let outbound = frame.owner === link.reference
         guard outbound || frame.owner === link.candidate,
             let evidence = history.read(trace.key), !outbound || evidence.declined == nil,
@@ -133,11 +134,13 @@ struct ProgramRouting: Sendable {
             let projected = try? link.projectedBytes(shapes),
             let nextShapes = plan.state(after: done + 1), let next = try? link.projectedBytes(nextShapes),
             next >= bytes, projected >= next,
+            let prepared = try? link.prepare(frame),
             var offer = rates.offer(
                 toDevice: outbound, host: link.reference.preference.rawValue, recent: trace.progress.recent,
                 remaining: remaining, bytes: bytes,
                 uses: evidence.lengths.projectedUses(after: done),
-                observedMS: outbound ? evidence.uploadMS : evidence.downloadMS, projectedBytes: projected)
+                observedMS: outbound ? evidence.uploadMS : evidence.downloadMS, projectedBytes: projected,
+                transport: prepared.traffic)
         else { return frame }
         offer.afterSteps = done
         trace.progress.last = offer
@@ -160,10 +163,9 @@ struct ProgramRouting: Sendable {
             return frame
         }
         do {
-            let tick = ContinuousClock.now
-            let moved = try link.move(frame, resources: live, nextUpdateBytes: next - unchanged)
+            let moved = try prepared.move(resources: live, nextUpdateBytes: next - unchanged)
             try Task.checkCancellation()
-            trace.progress.moved(offer, ms: milliseconds(.now - tick), after: done)
+            trace.progress.moved(offer, ms: milliseconds(.now - analysis), after: done)
             trace.progress.stopped = !outbound
             trace.reason = offer.reason
             trace.status = outbound ? .admitted : .reference
