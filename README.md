@@ -46,6 +46,7 @@ See [tensor calls and streams](docs/API.md#tensor-calls-and-streams).
 | Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
 | [Stateful Core AI program](docs/STREAMING.md#opaque-core-ai-assets) | `stream()`, `nativeSession()`, `sequenceSession()`, `call(.recurrent(prefill:decode:))` | Qualify a whole sequence or a compatible change of program between completed interactive steps |
 | [ONNX subset, editable JSON and graph-bearing Safetensors](docs/EDITABLE.md) | `call(FunctionInput)`, [`session()`](docs/STREAMING.md) | Typed Swift graph, inferred KV and recurrent state, generated CPU, Metal, MPSGraph and Core ML candidates |
+| [Shared and routed experts](docs/MOE.md) | `.mixture` in a Swift program or `moe` in an editable manifest | CPU, all-GPU or concurrent Core ML shared experts and Metal routed experts. Device validation pending. |
 | Swift `TensorProgram` or `TensorGraph` | `Adaptive.load(model: program)` or `Engine.run(Matrix)` | Same region search, plus optional prebuilt Core AI variants for `TensorGraph` |
 | [Dense Qwen2, Qwen3, Llama or Mistral](docs/API.md#text) | `generate(Prompt)` | Shared causal graph, full and sliding KV, recomputation, fused projections and compatible device routes |
 | Supported quantized Qwen3-ASR export | `transcribe(Waveform)` | Accelerate features, encoder preference, prefill strategy, pinned stateful decoder |

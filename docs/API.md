@@ -603,8 +603,10 @@ The speech adapter implements these contracts with a single outstanding encoder 
 Qwen2, Qwen3, Llama and Mistral with SiLU gated MLPs, RMSNorm and unscaled
 full-width rotary embedding. It checks per-layer attention windows, head
 sizes, Q/K normalization, biases, tied embeddings and the complete weight
-inventory. Expert models, custom code, quantized dense weights, scaled
-RoPE and unrecognized configurations are rejected. The speech importer
+inventory. For a graph with explicit shared and routed experts, use the
+[editable MoE operator](MOE.md). The dense text importer rejects expert
+checkpoints, custom code, quantized dense weights, scaled
+RoPE and unrecognized configurations. The speech importer
 has its own quantized contract.
 
 Use `Prompt([1, 2, 3], maximum: 8)` to supply token IDs. Text entry also

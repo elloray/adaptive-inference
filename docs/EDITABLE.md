@@ -259,6 +259,7 @@ has a unique name. `output` names one step. The ordinary entry is `forward`.
 | Operator | Semantics and fields |
 | --- | --- |
 | `gather` | One input declared with `{"name":"ids","width":1,"indexType":"int32"}` or `int64`. Pass `[rows]` indices. `weight` names a `[vocabulary,channels]` table. |
+| [`moe`](MOE.md) | One input and a `mixture` object with `router`, `topK`, `routed`, `shared` and optional `sharedGate`. The graph owns all parameters. |
 | `projection`, `bias` | One input. `weight` names a matrix with shape `[output,input]` or a one-row bias. A projection computes x × Wᵀ. |
 | `silu`, `sigmoid`, `relu`, `leakyRelu`, `identity`, `tanh`, `gelu`, `geluTanh`, `erf` | One input. Optional `slope` for `leakyRelu` defaults to 0.01. |
 | `negate`, `absolute`, `exp`, `log`, `sqrt`, `reciprocal` | One elementwise input |
@@ -391,6 +392,12 @@ measured plan. For incremental calls, dense text and opaque assets see
 [sequence forecasting](STREAMING.md#forecasting-a-fresh-sequence).
 
 ### What happens on a real request
+
+Graphs containing [shared and routed experts](MOE.md#policy-and-evidence)
+have an additional paired comparison. Each candidate runs the same
+surrounding graph. The generated inputs and per-row checks are independent
+of application data. The ordinary two-pass policy below applies to the
+other structural candidates.
 
 For a dynamic, plan-free editable graph the first call uses the host. A bounded
 in-memory history counts completed calls per shape. It stores no user

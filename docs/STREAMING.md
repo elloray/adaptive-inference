@@ -24,6 +24,11 @@ resolve the public interface. The entries below provide additional control.
 Ordinary `forward` evaluates all supplied rows from an empty history.
 It never resumes a previous request. Use a session for incremental inputs.
 
+For [shared and routed experts](MOE.md#execution), the two arms consume an
+immutable activation. A phased schedule can confine the Core ML preference to
+prefill and use Metal for all experts during decode. The same session owns
+all KV buffers throughout both phases.
+
 ## A complete example
 
 Save this model as `prefix/adaptive-tensors.json`. It combines causal
