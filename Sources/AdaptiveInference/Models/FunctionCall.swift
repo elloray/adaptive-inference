@@ -54,7 +54,8 @@ public struct TensorValues: Codable, Sendable {
         case .uint32:
             try self.init(shape: shape, dtype: .uint32, values: tensor.values(UInt32.self).map(Double.init))
         case .uint64:
-            try self.init(shape: shape, dtype: .uint64, values: tensor.values(UInt64.self).map(Double.init))
+            // The initializer reference Double.init can resolve to init(bitPattern:) for UInt64.
+            try self.init(shape: shape, dtype: .uint64, values: tensor.values(UInt64.self).map { Double($0) })
         default: throw AdaptiveError("unsupported transport data type")
         }
     }

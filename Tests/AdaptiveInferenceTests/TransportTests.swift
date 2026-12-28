@@ -34,6 +34,14 @@ import Testing
     #expect(throws: AdaptiveError.self) {
         try TensorValues(shape: [1], dtype: .int8, values: [128]).materialize()
     }
+    let safe = 9_007_199_254_740_991.0
+    for (dtype, values) in [(TensorValues.DType.int64, [-safe, safe]), (.uint64, [0.0, safe])] {
+        let data = try TensorValues(shape: [2], dtype: dtype, values: values)
+        let encoded = try JSONEncoder().encode(TensorValues(data.materialize()))
+        let decoded = try JSONDecoder().decode(TensorValues.self, from: encoded)
+        #expect(decoded.dtype == dtype && decoded.values == values)
+    }
+    #expect(throws: AdaptiveError.self) { try TensorValues(NDArray([UInt64.max], [1])) }
     let empty = Data(#"{"dtype":"float16","shape":[9],"values":[]}"#.utf8)
     let bad = try JSONDecoder().decode(TensorValues.self, from: empty)
     #expect(throws: AdaptiveError.self) { try bad.materialize() }
