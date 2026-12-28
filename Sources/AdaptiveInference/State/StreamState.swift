@@ -5,7 +5,10 @@ import Metal
 /// graph. A failed submitted chunk invalidates all its layers together.
 struct StreamState: Sendable {
     let binding: StreamBinding
-    private let lease: MemoryBudget.Reservation
+    private var leases: [MemoryBudget.Reservation]
+    private(set) var capacity, reservedBytes: Int
+    private(set) var growths = 0
+    private(set) var stateCopyBytes = 0
     private var pages = [String: PagedKV]()
     private var vectors = [String: [Float]]()
     private var histories = [String: Matrix]()
@@ -16,10 +19,13 @@ struct StreamState: Sendable {
 
     init(_ binding: StreamBinding) throws {
         self.binding = binding
-        lease = try binding.budget.reserve(binding.bytes)
-        // The parent reservation covers every page through the advertised
-        // capacity. Charge actual page growth only against this private pool.
-        let pool = try MemoryBudget(bytes: binding.bytes)
+        capacity = binding.capacity
+        reservedBytes = binding.bytes
+        leases = [try binding.budget.reserve(binding.bytes)]
+        // Every append is bounded by the current parent reservation. The
+        // private pool tracks physical page growth without charging it twice.
+        let growing = binding.growthLimit > binding.capacity
+        let pool = try MemoryBudget(bytes: growing ? binding.budget.limit : binding.bytes)
         for slot in binding.schema.slots {
             if let kernels = binding.kernels {
                 buffers[slot.node] = try kernels.allocate(slot, capacity: binding.capacity)
@@ -29,13 +35,43 @@ struct StreamState: Sendable {
             case .keyValue:
                 guard let geometry = slot.attention else { throw AdaptiveError("missing attention geometry") }
                 let span = min(slot.window ?? binding.capacity, binding.capacity)
+                // Tiny initial reservations may have fewer than 16 rows.
+                // A fixed single-row page then fits every future allowance.
+                // PagedKV sees the logical horizon so a growable prefix never
+                // wraps before the true attention window has filled.
+                let canExtend = span < min(slot.window ?? binding.growthLimit, binding.growthLimit)
+                let size = canExtend && span < 16 ? 1 : GraphStateSchema.pageSize(for: span)
                 pages[slot.node] = try PagedKV(
-                    attention: geometry, pageSize: GraphStateSchema.pageSize(for: span),
-                    limit: binding.capacity, budget: pool, window: slot.window)
+                    attention: geometry, pageSize: size, limit: binding.growthLimit,
+                    budget: pool, window: slot.window)
             case .runningSum, .recurrent: vectors[slot.node] = [Float](repeating: 0, count: slot.channels)
             case .position, .convolutionHistory: break
             }
         }
+    }
+
+    /// Return the overlap reservation to the session. It must remain alive
+    /// until the session publishes the replacement buffers over its old copy.
+    mutating func grow(resources: Resources) throws -> MemoryBudget.Reservation? {
+        try Task.checkCancellation()
+        try require(valid && position == capacity, "state growth requires a full, valid prefix")
+        guard resources.available >= binding.stepBytes else { throw AdmissionFailure.insufficientMemory }
+        let plan = try StreamExpansion(
+            schema: binding.schema, storage: binding.placement.storage, current: capacity,
+            limit: binding.growthLimit, reserved: reservedBytes,
+            available: min(resources.available - binding.stepBytes, binding.budget.remaining))
+        let extra = try binding.budget.reserve(plan.bytes - reservedBytes)
+        let temporary = plan.temporaryBytes == 0 ? nil : try binding.budget.reserve(plan.temporaryBytes)
+        if let kernels = binding.kernels, !plan.moves.isEmpty {
+            buffers = try plan.resized(buffers, using: kernels)
+            traffic.sequenceSubmissions += 1
+        }
+        leases.append(extra)
+        capacity = plan.capacity
+        reservedBytes = plan.bytes
+        growths += 1
+        stateCopyBytes += plan.temporaryBytes
+        return temporary
     }
 
     mutating func append(_ input: Matrix) async throws -> Matrix {
@@ -56,7 +92,7 @@ struct StreamState: Sendable {
         rows: Int, lastOnly: Bool, read: @Sendable (Range<Int>) throws -> Matrix
     ) async throws -> Matrix {
         let program = binding.program
-        guard valid, rows == (position == 0 ? binding.promptRows : 1), rows <= binding.capacity - position,
+        guard valid, rows == (position == 0 ? binding.promptRows : 1), rows <= capacity - position,
             let width = program.graph.shapes[program.output]?.dimensions.last
         else { throw AdaptiveError("invalid streaming append") }
         try Task.checkCancellation()
@@ -125,7 +161,7 @@ struct StreamState: Sendable {
                 let batch = try pending.next(kernels.metal)
                 let y = try kernels.apply(
                     step.kernel, inputs: args, state: buffers[step.name],
-                    start: position, capacity: binding.capacity, batch: batch)
+                    start: position, capacity: capacity, batch: batch)
                 values.store(step.name, y)
                 try pending.encoded(bytes: y.bytes, store: &values)
                 consumed = step.inputs

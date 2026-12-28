@@ -414,6 +414,8 @@ extension Engine where Model == EditableModel {
         recordCompletion(decision, for: key)
     }
 
+    func streamResources() -> Resources { resources() }
+
     func beginSequence(
         _ key: RequestClass, capacity requested: Int?, goal override: Goal?
     ) async throws -> (Decision, StreamState, [String: String]) {
@@ -421,26 +423,17 @@ extension Engine where Model == EditableModel {
             throw AdaptiveError("graph has no incremental execution contract")
         }
         let live = resources()
-        let capacity: Int
-        if let requested {
-            capacity = requested
-        } else {
-            guard key.phase == StreamCompiler.openPhase else { throw AdmissionFailure.unavailable }
-            let storage: GraphStateSchema.Storage
-            if case .fixed(let id) = mode {
-                guard let placement = compiler.placements[id] else { throw AdmissionFailure.unavailable }
-                storage = placement.storage
-            } else {
-                // With no declared horizon the CPU baseline owns the
-                // admission policy. Never guess a future decode count.
-                storage = .pagedCPU
-            }
-            capacity = try compiler.openCapacity(after: key.shape[0], storage: storage)
+        guard requested != nil || key.phase == StreamCompiler.openPhase else {
+            throw AdmissionFailure.unavailable
         }
+        // Filter on the minimum useful horizon. Each concrete placement
+        // computes its own initial reservation after charging the workspace.
+        let capacity = requested ?? (key.shape[0] + 1)
         let candidates = compiler.available(key, capacity: capacity, interactive: true)
         guard !candidates.isEmpty else { throw AdmissionFailure.insufficientMemory }
         return try await select(key, goal: override ?? goal, live: live, candidates: candidates) { id in
-            let binding = try await compiler.bind(key, route: id, capacity: capacity, resources: live)
+            let binding = try await compiler.bind(
+                key, route: id, capacity: capacity, resources: live, allowGrowth: requested == nil)
             return try binding.makeState()
         }
     }

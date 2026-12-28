@@ -7,6 +7,8 @@ public actor GraphSession {
     public struct Status: Sendable {
         public let request: RequestClass
         public let position, capacity, reservedBytes: Int
+        /// Completed capacity increases and logical bytes moved within Metal.
+        public let growths, stateCopyBytes: Int
         public let storage: GraphStateSchema.Storage
         public let decision: Decision
         public let declined: [String: String]
@@ -38,7 +40,8 @@ public actor GraphSession {
     private func publish(_ state: StreamState, _ decision: Decision, for key: RequestClass, declined: [String: String]) {
         active = state
         status = Status(
-            request: key, position: state.position, capacity: state.binding.capacity, reservedBytes: state.binding.bytes,
+            request: key, position: state.position, capacity: state.capacity, reservedBytes: state.reservedBytes,
+            growths: state.growths, stateCopyBytes: state.stateCopyBytes,
             storage: state.binding.placement.storage, decision: decision, declined: declined,
             residency: state.traffic)
     }
@@ -88,7 +91,7 @@ public actor GraphSession {
         }
         serviceMS = milliseconds(.now - start)
         publish(state, decision, for: key, declined: declined)
-        if state.binding.capacity == prompt.rows {
+        if state.capacity == prompt.rows {
             await engine.completedSequence(key, decision: decision, elapsedMS: serviceMS)
         }
         return output
@@ -115,10 +118,18 @@ public actor GraphSession {
             throw AdaptiveError("prefill required before decode")
         }
         let key = status.request
-        try require(state.position < state.binding.capacity, "session capacity exhausted")
+        try require(state.position < state.binding.growthLimit, "session capacity exhausted")
         let program = engine.model.program
         let input = try program.matrix(token, limit: 1)
         try Task.checkCancellation()
+        if state.position == state.capacity {
+            // Reserve and copy before the first state write. A budget denial
+            // leaves the previous prefix intact and can be retried later.
+            let live = await engine.streamResources()
+            let overlap = try state.grow(resources: live)
+            publish(state, status.decision, for: key, declined: status.declined)
+            withExtendedLifetime(overlap) {}
+        }
         do {
             let start = ContinuousClock.now
             let y = try await state.append(input)

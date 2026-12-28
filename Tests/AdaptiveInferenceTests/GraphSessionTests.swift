@@ -380,7 +380,8 @@ private func resultMatrix(_ x: NDArray) throws -> Matrix {
     _ = try await stream.prefill(x)
     #expect(await stream.status?.capacity == 3)
     _ = try await stream.decode(token)
-    await #expect(throws: AdaptiveError.self) { try await stream.decode(token) }
+    await #expect(throws: AdmissionFailure.self) { try await stream.decode(token) }
+    #expect(await stream.position == 3)
     try await stream.reset()
     let explicit = try Adaptive.load(model: program(nil), stateBudget: pool).session(capacity: 4)
     await #expect(throws: AdmissionFailure.self) { try await explicit.prefill(x) }

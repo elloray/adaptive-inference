@@ -165,14 +165,24 @@ let result = try await engine.run(request)
 
 - `session(capacity:)` sets an upper bound. An explicit `expectedSteps`
   reserves exactly prompt length plus that count and caps this request.
-  Zero means prefill only. If both bounds are omitted, Adaptive allows
-  up to one more prompt tile of growing state, reducing the reservation
-  to fit the shared state budget. An open request needs space for at
-  least one decode. When every window has reached its fixed footprint,
-  the stream can use the full position range at no extra state cost.
-  Check `session.status?.capacity` after prefill. Provide an explicit
-  capacity for a longer full-attention session. Inspect `maxSessionRows`
-  and `promptChunkRows` for the independent context and scratch limits.
+  Zero means prefill only. With neither bound, the initial reservation
+  allows up to one extra tile, subject to the budget. It must leave
+  space for at least one decode. A full stream can grow up to its true
+  position limit. Growth normally doubles capacity, falling back to a
+  smaller increase under pressure. No previous input is replayed.
+- CPU growth preserves existing pages and charges the increase before
+  writing the next token. Private Metal buffers use a
+  [buffer copy](https://developer.apple.com/documentation/metal/mtlblitcommandencoder/copy(from:sourceoffset:to:destinationoffset:size:))
+  for each growing plane. K and V have separate offsets. Wrapped rings
+  already span their windows and stay unchanged. Both layouts count
+  against the state budget until the copy completes and the new state
+  is published. If admission fails, the prefix stays valid. Retry the
+  same input after freeing memory. Explicit bounds never grow.
+- Inspect `session.status` for current `capacity`, `reservedBytes`,
+  `growths` and `stateCopyBytes`. The latter counts logical bytes copied
+  on the device while growing state, separate from activation readback.
+  `maxSessionRows` and `promptChunkRows` describe the independent position
+  and tile limits.
 - A closed `sequence` can be longer than a single `forward`. Its
   `maxCollectedRows` covers the whole prompt and every continuation row.
   Combined external inputs and visible outputs are limited to 64 MiB per

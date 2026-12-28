@@ -180,32 +180,13 @@ struct StreamCompiler: Sendable {
     /// fills an entire tile. Reserve at most one more tile of growing state.
     /// Once every window is full, a later position costs no more bytes.
     /// Only an implicit capacity can shrink to fit the shared state budget.
-    func openCapacity(after prompt: Int, storage: GraphStateSchema.Storage) throws -> Int {
+    func openCapacity(
+        after prompt: Int, storage: GraphStateSchema.Storage, maxBytes: Int = .max
+    ) throws -> Int {
         guard prompt > 0, prompt < maxRows else { throw AdmissionFailure.unavailable }
-        let remaining = budget.remaining
-        func fits(_ rows: Int) -> Bool {
-            guard let size = try? schema.bytes(capacity: rows, storage: storage) else { return false }
-            return size <= remaining
-        }
-        var lower = prompt + 1
-        guard fits(lower) else { throw AdmissionFailure.insufficientMemory }
-        var upper = min(maxRows, prompt + chunkRows)
-        if fits(upper) {
-            lower = upper
-        } else {
-            // Page rounding makes bytes a monotone staircase, not a per-token rate.
-            while lower < upper {
-                let middle = lower + (upper - lower + 1) / 2
-                if fits(middle) { lower = middle } else { upper = middle - 1 }
-            }
-        }
-        let bounded = schema.slots.allSatisfy { $0.kind != .keyValue || $0.window != nil }
-        if bounded, let full = try? schema.bytes(capacity: maxRows, storage: storage),
-            try schema.bytes(capacity: lower, storage: storage) == full
-        {
-            return maxRows
-        }
-        return lower
+        return try schema.fittingCapacity(
+            minimum: prompt + 1, preferred: min(maxRows, prompt + chunkRows), limit: maxRows,
+            storage: storage, budget: min(budget.remaining, maxBytes)).rows
     }
 
     func available(_ key: RequestClass, capacity: Int, interactive: Bool) -> Set<String> {
@@ -241,24 +222,21 @@ struct StreamCompiler: Sendable {
         return result
     }
 
-    enum Interface: Sendable { case session, closed, lastRow }
+    enum Interface: Sendable, Equatable { case session, closed, lastRow }
 
     func bind(
         _ key: RequestClass, route: String, capacity: Int, resources: Resources,
-        interface: Interface = .session, outputScratch: Int = 0
+        interface: Interface = .session, outputScratch: Int = 0, allowGrowth: Bool = false
     ) async throws -> StreamBinding {
         guard accepts(key), capacity >= key.shape[0] + key.expectedSteps, capacity <= maxRows,
+            !allowGrowth || (interface == .session && key.phase == Self.openPhase && capacity > key.shape[0]),
             let placement = placements[route], placement.accepts(key)
         else { throw AdmissionFailure.unavailable }
         let rows = key.shape[0], path = placement.path
-        let bytes = try schema.bytes(capacity: capacity, storage: placement.storage)
-        guard bytes <= budget.remaining, bytes <= resources.available else {
+        guard outputScratch >= 0, outputScratch <= resources.available else {
             throw AdmissionFailure.insufficientMemory
         }
-        guard outputScratch >= 0, outputScratch <= resources.available - bytes else {
-            throw AdmissionFailure.insufficientMemory
-        }
-        let remaining = resources.available - bytes - outputScratch
+        let remaining = resources.available - outputScratch
         let shapes = specializations(rows, decoding: capacity > rows && !placement.promptOnlyRegions)
         let parameters = path.blocks.reduce(0) { $0 + $1.weightBytes }
         let immutable = placement.route.additionalBytes - parameters
@@ -292,10 +270,19 @@ struct StreamCompiler: Sendable {
         guard liveBytesPerRow <= scratch / shapes[0] / views else {
             throw AdmissionFailure.insufficientMemory
         }
+        let stateHeadroom = scratch - liveBytesPerRow * shapes[0] * views
+        let admitted = allowGrowth
+            ? try openCapacity(after: rows, storage: placement.storage, maxBytes: stateHeadroom)
+            : capacity
+        let bytes = try schema.bytes(capacity: admitted, storage: placement.storage)
+        guard bytes <= budget.remaining && bytes <= stateHeadroom else {
+            throw AdmissionFailure.insufficientMemory
+        }
         // Completed outputs can die at their last use, but Metal retains
         // encoded resources up to the next fence. Use only remaining headroom
         // to batch work, especially for single-token and small-width graphs.
-        let batchBytes = min(16 << 20, scratch - liveBytesPerRow * shapes[0] * views)
+        let batchBytes = placement.storage == .privateMetal ? min(16 << 20, stateHeadroom - bytes) : 0
+        let stepBytes = (program.inputWidth + out) * 4 + liveBytesPerRow * views + batchBytes
         do {
             try Task.checkCancellation()
             var setup = 0.0
@@ -320,8 +307,9 @@ struct StreamCompiler: Sendable {
             }
             return StreamBinding(
                 program: program, schema: schema, budget: budget, metal: metal, kernels: kernels,
-                placement: placement, capacity: capacity, promptRows: rows, bytes: bytes, setupMS: setup,
-                chunkRows: shapes[0], commandBudget: batchBytes,
+                placement: placement, capacity: admitted, growthLimit: allowGrowth ? maxRows : admitted,
+                promptRows: rows, bytes: bytes, setupMS: setup,
+                chunkRows: shapes[0], commandBudget: batchBytes, stepBytes: stepBytes,
                 prepared: prepared)
         } catch is CancellationError {
             throw CancellationError()
@@ -341,9 +329,9 @@ struct StreamBinding: Sendable {
     let metal: MetalExecutor?
     let kernels: MetalSequence?
     let placement: StreamCompiler.Placement
-    let capacity, promptRows, bytes: Int
+    let capacity, growthLimit, promptRows, bytes: Int
     let setupMS: Double
-    let chunkRows, commandBudget: Int
+    let chunkRows, commandBudget, stepBytes: Int
     let prepared: [Int: [RegionExecutable]]
 
     func makeState() throws -> StreamState { try StreamState(self) }
