@@ -48,9 +48,11 @@ public extension Adaptive {
                 return try await tune(model, samples: samples, power: power)
             }
             guard let asset = try Artifact.program(at: root, options: options) else {
-                if !FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path),
-                    EditableModel.format(at: root) != nil
-                {
+                let familyPackage = FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path)
+                if !familyPackage, EncoderDecoder.recognizes(root) {
+                    return try await tune(openPair(root, options: options), samples: samples, power: power)
+                }
+                if !familyPackage, EditableModel.format(at: root) != nil {
                     let model = try openEditable(root, options: options)
                     return try await tune(model, samples: samples, power: power)
                 }
@@ -121,12 +123,12 @@ public extension Adaptive {
         guard case .speech(let sets) = samples else { throw AdaptiveError("expected speech samples") }
         let hardware = HardwareProfile.current()
         let units = hardware.preferences
-        let decoder = options.preference ?? (hardware.neuralEngines > 0 ? .ane : .system)
-        let routes = SpeechRoute.candidates(decoder: decoder)
+        let (baseline, routes) = SpeechRoute.menu(on: hardware, decoder: options.preference)
+        var store = options.programStore
+        if options.preference == nil && store == nil { store = try ProgramStore(capacity: 1 + units.count) }
         let runner = try await SpeechRunner(
-            package, encoders: units, decoder: decoder, optional: units.subtracting([.system]),
-            store: options.programStore, stateBudget: options.stateBudget)
-        let baseline = SpeechRoute(encoder: .system, decoder: decoder)
+            package, encoders: units, decoder: baseline.decoder, optional: units.subtracting([.system]),
+            store: store, stateBudget: options.stateBudget)
         let model = try SpeechWorkload(runner: runner, candidates: routes, baseline: baseline)
         var excluded = [String: String]()
         for route in routes { excluded[route.id] = runner.encoderFailures[route.encoder] }

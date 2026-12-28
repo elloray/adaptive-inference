@@ -130,6 +130,8 @@ actor ColdStartRouter {
         var normalization: Int?
         var programTrial: ProgramTrial?
         var expertTrial: ExpertTrial?
+        var stageTrial: EncoderDecoderTrial?
+        var vetoStageSplit = false
         var vetoParallel = false
         var recentGPU = [Double]()
         var response: ProgramResponse?
@@ -177,7 +179,7 @@ actor ColdStartRouter {
         guard let history = entries[key]?.history else { return nil }
         // Once checked, do not rotate into a new unverified implementation
         // just because a longer reuse horizon amortizes more compilation.
-        let menu = entries[key]?.expertTrial == nil
+        let menu = entries[key]?.expertTrial == nil && entries[key]?.stageTrial == nil
             ? history.admitted.map { allowed.intersection([$0, source.baseline]) } ?? allowed : allowed
         let excluded = Set(source.identity.routes.map(\.id)).subtracting(menu)
         guard let estimate = try? snapshot.rank(
@@ -186,6 +188,7 @@ actor ColdStartRouter {
         let proposal = estimate.recommendation
         var programTrial = entries[key]?.programTrial
         var expertTrial = entries[key]?.expertTrial
+        var stageTrial = entries[key]?.stageTrial
         func decision(
             _ status: ColdStartStatus, _ reason: String, checkedRoute: String? = nil
         ) -> Decision {
@@ -199,6 +202,7 @@ actor ColdStartRouter {
             result.coldStatus = status
             result.programTrial = programTrial
             result.expertTrial = expertTrial
+            result.encoderDecoderTrial = stageTrial
             return result
         }
         if let status = history.declined {
@@ -211,6 +215,64 @@ actor ColdStartRouter {
             || resources.lowPower != source.identity.hardware.lowPower
         {
             return decision(.constrained, "resource limits or power conditions preclude speculation")
+        }
+        if let model = source as? EncoderDecoder {
+            var ready = snapshot.resident
+            if stageTrial == nil {
+                guard let offer = EncoderDecoderOffer(estimate, available: resources.available) else {
+                    return decision(.reference, "no affordable encoder-decoder comparison")
+                }
+                guard history.reference.count >= 3, history.completed >= offer.minimumUses else {
+                    return decision(.awaitingReuse, "reference until reuse covers a joint stage comparison")
+                }
+                guard pending == nil else { return decision(.checking, "another comparison is in progress") }
+                guard checks < 8 else { return decision(.constrained, "automatic comparison budget exhausted") }
+                pending = key
+                checks += 1
+                defer { pending = nil }
+                do {
+                    let result = try await model.compare(offer, request: request, current: readResources)
+                    try Task.checkCancellation()
+                    stageTrial = result
+                    entries[key]?.stageTrial = result
+                    ready = await model.residentRoutes(for: request)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch AdmissionFailure.busy {
+                    checks -= 1
+                    return decision(.constrained, "conditions changed during stage comparison")
+                } catch {
+                    try Task.checkCancellation()
+                    entries[key]?.history.decline(.declined)
+                    entries[key]?.reason = "encoder-decoder comparison or independent reference failed"
+                    return decision(.declined, "encoder-decoder comparison or independent reference failed")
+                }
+            }
+            guard let trial = stageTrial, let winner = trial.selected else {
+                return decision(.reference, "no stable end-to-end gain over intact routes")
+            }
+            let live = readResources()
+            guard live.permitsExploration(on: model.identity.hardware) else {
+                return decision(.constrained, "conditions changed after stage comparison")
+            }
+            let feasible = Set((estimate.encoderDecoderCandidates ?? [])
+                .filter { $0.peakBytes <= live.available }.map(\.route))
+            let warm = ready.intersection(allowed).intersection(feasible)
+            let veto = entries[key]?.vetoStageSplit ?? false
+            guard let route = trial.choose(uses: history.completed, ready: warm, vetoSplit: veto) else {
+                if veto && trial.singleDevice == nil {
+                    return decision(.regressed, "mixed stages regressed against intact control")
+                }
+                if let minimum = trial.minimumUses, history.completed < minimum {
+                    return decision(.awaitingReuse, "amortizing joint preparation and comparisons")
+                }
+                return decision(.constrained, "checked stage pair unavailable or no longer warm")
+            }
+            entries[key]?.history.admit(route)
+            let split = route == winner && route != trial.singleDevice
+            return decision(
+                .admitted, split ? "mixed stages beat matched controls including handoff and KV"
+                    : "using checked single-device encoder and decoder", checkedRoute: route)
         }
         let editable = source as? EditableModel
         if request.phase == "forward" || request.phase == StreamCompiler.phase,
@@ -425,9 +487,19 @@ actor ColdStartRouter {
                 ratio = min(1, median(gpu) / median(host))
             }
         }
+        if let trial = entry.stageTrial, decision.route == trial.selected, decision.route != trial.singleDevice,
+            let control = trial.singleDevice, let times = trial.samplesMS[control],
+            let host = trial.samplesMS[trial.reference], !host.isEmpty, !times.isEmpty {
+            ratio = min(1, median(times) / median(host))
+        }
         entry.history.observe(
             route: decision.route, baseline: source.baseline, ms: service, comparable: comparable,
             controlRatio: ratio)
+        if entry.history.declined == .regressed, let trial = entry.stageTrial,
+            decision.route == trial.selected, decision.route != trial.singleDevice {
+            entry.vetoStageSplit = true
+            entry.history.releaseVeto()
+        }
         if entry.history.declined == .regressed, decision.route == entry.expertTrial?.parallel {
             entry.vetoParallel = true
             entry.history.releaseVeto()

@@ -50,6 +50,23 @@ public final class CrossAttentionMemory: Sendable {
         valid = validKeys
     }
 
+    /// The composed path has already reserved the packed bank alongside
+    /// decoder state. Split channels once and reuse the immutable matrices.
+    init(packed: Matrix, attention: Attention) throws {
+        try require(
+            packed.columns.isMultiple(of: 2) && packed.columns / 2 == attention.kvWidth,
+            "encoder memory must contain equally sized K and V")
+        let width = attention.kvWidth
+        keys = try TensorProgram.Step.Kernel.slice(start: 0, count: width).evaluate([packed], weights: [:])
+        values = try TensorProgram.Step.Kernel.slice(start: width, count: width).evaluate([packed], weights: [:])
+        bytes = packed.elements.count * MemoryLayout<Float>.stride
+        geometry = attention
+        projectionMS = 0
+        batch = 1
+        valid = nil
+        budget = nil
+    }
+
     deinit { budget?.release(bytes) }
 
     public func evaluate(_ projectedQuery: Matrix, strategy: Attention.Strategy = .init()) throws -> Matrix {

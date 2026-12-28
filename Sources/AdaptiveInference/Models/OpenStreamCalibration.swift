@@ -12,7 +12,20 @@ struct OpenStreamCalibration: Workload {
         let prompt: [String: NDArray]
         let tokens: [[String: NDArray]]
 
-        init(_ input: FunctionInput, model: EditableModel) throws {
+        init(_ input: FunctionInput, model: EditableModel, pair: EncoderDecoder? = nil) throws {
+            if let pair {
+                let key = try pair.classify(input)
+                var prefix = input.tensors
+                guard let next = prefix.removeValue(forKey: "continuation"), key.expectedSteps > 0 else {
+                    throw AdaptiveError("expected continuation examples")
+                }
+                source = input
+                known = key
+                prompt = prefix
+                tokens = try pair.decoder.program.splitRows(
+                    [pair.decoder.program.inputs[0].name: next], count: key.expectedSteps)
+                return
+            }
             let (prompt, values) = try model.ports(input)
             let key = try model.sequenceRequest(input)
             guard let values, key.expectedSteps > 0 else { throw AdaptiveError("expected continuation examples") }
@@ -29,10 +42,10 @@ struct OpenStreamCalibration: Workload {
         let allowed: Set<String>
         let mix: Calibration.ContinuationMix
 
-        func samples(_ model: EditableModel) throws -> CalibrationSet<Trial> {
+        func samples(_ model: EditableModel, pair: EncoderDecoder? = nil) throws -> CalibrationSet<Trial> {
             func trial(_ sample: FunctionInput) throws -> Trial {
                 try Task.checkCancellation()
-                return try Trial(sample, model: model)
+                return try Trial(sample, model: model, pair: pair)
             }
             let digest = try Evidence.digest(Evidence.data(["interactive-1"] + sets.map(\.digest)))
             return try CalibrationSet(
@@ -45,33 +58,50 @@ struct OpenStreamCalibration: Workload {
     let model: EditableModel
     let key: RequestClass
     let allowed: Set<String>
-    var baseline: String { model.baseline }
-    var identity: PlanIdentity { model.identity }
-    var graphExecutions: [String: GraphExecution] { model.graphExecutions }
+    private let pair: EncoderDecoder?
+
+    init(model: EditableModel, key: RequestClass, allowed: Set<String>, pair: EncoderDecoder? = nil) {
+        self.model = pair?.decoder ?? model
+        self.key = key
+        self.allowed = allowed
+        self.pair = pair
+    }
+
+    var baseline: String { pair?.baseline ?? model.baseline }
+    var identity: PlanIdentity { pair?.identity ?? model.identity }
+    var graphExecutions: [String: GraphExecution] { pair?.graphExecutions ?? model.graphExecutions }
     var resident: Set<String> {
-        get async { (await model.residentRoutes(for: key)).intersection(allowed) }
+        get async {
+            if let pair { return (await pair.residentRoutes(for: key)).intersection(allowed) }
+            return (await model.residentRoutes(for: key)).intersection(allowed)
+        }
     }
 
     /// Keep a horizon mix only when every participating closed class
     /// independently qualified the route. No additional application data
     /// are captured. The mixed work is timed again from the original inputs.
     static func groups(
-        _ sets: [CalibrationSet<FunctionInput>], model: EditableModel, plan: Calibration
+        _ sets: [CalibrationSet<FunctionInput>], model: EditableModel, plan: Calibration,
+        pair: EncoderDecoder? = nil
     ) throws -> [Group] {
         guard let compiler = model.streaming else { return [] }
         typealias SetAndKey = (samples: CalibrationSet<FunctionInput>, key: RequestClass)
-        var buckets = [Int: [SetAndKey]]()
-        for set in sets where set.examples.first?.entry == StreamCompiler.phase {
-            let request = try model.sequenceRequest(set.examples[0])
+        let entry = pair == nil ? StreamCompiler.phase : EncoderDecoder.entry
+        let phase = pair == nil ? StreamCompiler.openPhase : EncoderDecoder.openEntry
+        var buckets = [[Int]: [SetAndKey]]()
+        for set in sets where set.examples.first?.entry == entry {
+            let sample = set.examples[0]
+            let request = try pair?.classify(sample) ?? model.sequenceRequest(sample)
             guard request.expectedSteps > 0 else { continue }
-            buckets[request.shape[0], default: []].append((set, request))
+            buckets[request.shape, default: []].append((set, request))
         }
         let measured = plan.matched
         var result = [Group]()
-        for rows in buckets.keys.sorted() {
-            guard let cohort = buckets[rows], Set(cohort.map { $0.key.expectedSteps }).count >= 2 else { continue }
-            let key = RequestClass(StreamCompiler.openPhase, shape: [rows, model.program.inputWidth])
-            var candidates = compiler.available(key, capacity: rows + 1, interactive: true)
+        for shape in buckets.keys.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+            guard let cohort = buckets[shape], Set(cohort.map { $0.key.expectedSteps }).count >= 2 else { continue }
+            let key = RequestClass(phase, shape: shape)
+            var candidates = pair.map { Set($0.pairs.keys) }
+                ?? compiler.available(key, capacity: shape[0] + 1, interactive: true)
             // Bound the number of short-lived tensor objects in the additional
             // pass. Large input sets keep their normal closed-request plans.
             var remaining = SequenceBindings.maximumSteps
@@ -83,7 +113,7 @@ struct OpenStreamCalibration: Workload {
                 guard runs <= remaining / tensors else { candidates.removeAll(); break }
                 remaining -= runs * tensors
             }
-            guard candidates.contains(model.baseline), candidates.count >= 2 else { continue }
+            guard candidates.contains(plan.baseline), candidates.count >= 2 else { continue }
             let bins = cohort.map { batch in
                 Calibration.ContinuationMix.Bin(
                     source: batch.key, examples: batch.samples.examples.count,
@@ -96,19 +126,20 @@ struct OpenStreamCalibration: Workload {
     }
 
     static func enrich(
-        _ closed: Calibration, model: EditableModel, sets: [CalibrationSet<FunctionInput>], power: Calibrator.Meter?
+        _ closed: Calibration, model: EditableModel, sets: [CalibrationSet<FunctionInput>], power: Calibrator.Meter?,
+        pair: EncoderDecoder? = nil
     ) async throws -> Calibration {
-        let cohorts = try groups(sets, model: model, plan: closed)
+        let cohorts = try groups(sets, model: model, plan: closed, pair: pair)
         guard !cohorts.isEmpty else { return closed }
         var records = closed.observations
         var rejected = closed.rejections ?? []
         var mixes = [Calibration.ContinuationMix]()
         for cohort in cohorts {
             try Task.checkCancellation()
-            let probe = Self(model: model, key: cohort.key, allowed: cohort.allowed)
+            let probe = Self(model: model, key: cohort.key, allowed: cohort.allowed, pair: pair)
             do {
                 let timed = try await Calibrator.fit(
-                    probe, sets: [cohort.samples(model)], rounds: closed.rounds, power: power,
+                    probe, sets: [cohort.samples(model, pair: pair)], rounds: closed.rounds, power: power,
                     equivalent: probe.equivalent)
                 records += timed.observations
                 mixes.append(cohort.mix)
@@ -138,11 +169,13 @@ struct OpenStreamCalibration: Workload {
     func bindReference(_ request: RequestClass, resources: Resources) async throws -> BoundRoute<Trial, [NDArray]> {
         guard request == key else { throw AdmissionFailure.unavailable }
         return BoundRoute { sample in
-            let reference = try await model.bindReference(sample.known, resources: resources)
+            let reference: BoundRoute<FunctionInput, [String: NDArray]>
+            if let pair { reference = try await pair.bindReference(sample.known, resources: resources) }
+            else { reference = try await model.bindReference(sample.known, resources: resources) }
             let expected = try await reference.run(sample.source)
             let full = try model.program.outputMatrix(
                 expected.tensor(model.summary.output), width: model.summary.outputWidth)
-            let rows = sample.known.shape[0]
+            let rows = sample.known.shape[pair == nil ? 0 : 1]
             var result = [try model.program.array(full.taking(0..<rows))]
             for i in rows..<full.rows {
                 try Task.checkCancellation()
@@ -155,6 +188,27 @@ struct OpenStreamCalibration: Workload {
     func bind(_ request: RequestClass, route: String, resources: Resources) async throws -> BoundRoute<Trial, [NDArray]> {
         guard request == key, allowed.contains(route), let compiler = model.streaming else {
             throw AdmissionFailure.unavailable
+        }
+        if let pair {
+            let bound = try await pair.prepare(request, route: route, resources: resources)
+            let prefix = RequestClass(EncoderDecoder.entry, shape: request.shape)
+            let program = pair.decoder.program
+            return BoundRoute(setupMS: bound.setupMS) { sample in
+                let input = FunctionInput(EncoderDecoder.entry, sample.prompt)
+                let first = try await bound.start(pair.inputs(input, key: prefix))
+                var state = first.state
+                var output = [try program.array(first.prefill)]
+                for token in sample.tokens {
+                    try Task.checkCancellation()
+                    let input = try program.matrix(token, limit: 1)
+                    if state.decoder.position == state.decoder.capacity {
+                        _ = try state.decoder.grow(resources: .current())
+                    }
+                    let row = try await state.append(input)
+                    output.append(try program.array(row))
+                }
+                return output
+            }
         }
         let prepared = try await compiler.bind(
             request, route: route, capacity: request.shape[0] + 1, resources: resources, allowGrowth: true)

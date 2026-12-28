@@ -29,6 +29,8 @@ public extension ModelHandle {
     /// remains available for multi-function assets and calibration fixtures.
     func call(_ inputs: [String: NDArray], goal: Goal? = nil) async throws -> Inference<[String: NDArray]> {
         switch self {
+        case .encoderDecoder(let engine):
+            return try await engine.run(FunctionInput(EncoderDecoder.entry, inputs), goal: goal)
         case .editable(let engine):
             let model = engine.model
             let limit = max(model.summary.maxCollectedRows ?? 0, model.summary.maxRows)
@@ -68,6 +70,7 @@ public extension ModelHandle {
 public struct TensorStream: Sendable {
     private enum Owner: Sendable {
         case editable(GraphSession, output: String)
+        case pair(EncoderDecoderSession, output: String)
         case program(SequenceSession)
         case native(NativeTensorStream)
         case coreML(CoreMLSession)
@@ -76,6 +79,8 @@ public struct TensorStream: Sendable {
 
     fileprivate init(_ model: ModelHandle) throws {
         switch model {
+        case .encoderDecoder(let engine):
+            owner = .pair(engine.session(), output: engine.model.decoder.summary.output)
         case .editable(let engine):
             owner = .editable(try engine.session(), output: engine.model.summary.output)
         case .graph(let engine):
@@ -93,8 +98,11 @@ public struct TensorStream: Sendable {
     /// residency. Core AI sessions report preference changes in programStatus.
     public var graphStatus: GraphSession.Status? {
         get async {
-            guard case .editable(let stream, _) = owner else { return nil }
-            return await stream.status
+            switch owner {
+            case .editable(let stream, _): return await stream.status
+            case .pair(let session, _): return await session.status
+            default: return nil
+            }
         }
     }
 
@@ -127,6 +135,7 @@ public struct TensorStream: Sendable {
             switch owner {
             case .program(let stream): return stream.stateCost
             case .native(let stream): return stream.stateCost
+            case .pair(let stream, _): return await stream.stateCost
             case .editable(let stream):
                 guard let status = await stream.status else { return nil }
                 if status.migrations == 0, let forecast = status.decision.coldStart {
@@ -150,7 +159,7 @@ public struct TensorStream: Sendable {
 
     public var preference: Preference? {
         switch owner {
-        case .editable: return nil
+        case .editable, .pair: return nil
         case .program(let stream): return stream.preference
         case .native(let stream): return stream.preference
         case .coreML(let stream): return stream.preference
@@ -160,6 +169,8 @@ public struct TensorStream: Sendable {
     public func prefill(_ inputs: [String: NDArray]) async throws -> [String: NDArray] {
         switch owner {
         case .editable(let stream, let name): return [name: try await stream.prefill(inputs)]
+        case .pair(let stream, let name):
+            return [name: try await stream.prefill(FunctionInput(EncoderDecoder.entry, inputs))]
         case .program(let stream): return try await stream.prefill(inputs)
         case .native(let stream): return try await stream.submit(inputs, replacing: true)
         case .coreML(let stream): return try await stream.prefill(inputs)
@@ -169,6 +180,9 @@ public struct TensorStream: Sendable {
     public func decode(_ inputs: [String: NDArray]) async throws -> [String: NDArray] {
         switch owner {
         case .editable(let stream, let name): return [name: try await stream.decode(inputs)]
+        case .pair(let stream, let name):
+            try require(inputs.count == 1, "expected one continuation row")
+            return [name: try await stream.decode(inputs.tensor("continuation"))]
         case .program(let stream): return try await stream.decode(inputs)
         case .native(let stream): return try await stream.submit(inputs, replacing: false)
         case .coreML(let stream): return try await stream.decode(inputs)
@@ -178,6 +192,7 @@ public struct TensorStream: Sendable {
     public func reset() async throws {
         switch owner {
         case .editable(let stream, _): try await stream.reset()
+        case .pair(let stream, _): try await stream.reset()
         case .program(let stream): try await stream.reset()
         case .native(let stream): try await stream.reset()
         case .coreML(let stream): try await stream.reset()

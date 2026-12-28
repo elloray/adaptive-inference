@@ -42,6 +42,7 @@ public struct ColdStartEstimate: Codable, Sendable {
         public internal(set) var boundaryOnly: Bool?
         public internal(set) var state: StateCost?
         public internal(set) var experts: ExpertCost?
+        public internal(set) var encoderDecoder: EncoderDecoderCost?
         /// Executor transitions within one request, including phase changes.
         /// The relative cost is already included in transfer.
         public internal(set) var switches: Int?
@@ -75,6 +76,8 @@ public struct ColdStartEstimate: Codable, Sendable {
     public internal(set) var unqualified: [Candidate]?
     /// Same-context GPU control and parallel contender, when admissible.
     public internal(set) var expertCandidates: [Candidate]?
+    /// Feasible joint routes. Absent outside the automatic comparison budget.
+    public internal(set) var encoderDecoderCandidates: [Candidate]?
 }
 
 struct ColdLayout {
@@ -100,6 +103,8 @@ struct ColdCosts: Sendable {
         var metal = false, ane = false
         var state: ColdStartEstimate.StateCost?
         var experts: ColdStartEstimate.ExpertCost?
+        var encoderDecoder: EncoderDecoderCost?
+        var output = StageOrigin.host
         var switches = 0
         var strided = 0.0
         var directHandoff = 0, reorderedHandoff = 0, hostLayout = 0, layoutSubmissions = 0
@@ -152,7 +157,7 @@ struct ColdCosts: Sendable {
                 route: route, execution: execution, compute: host + device, transfer: transfer, setup: build,
                 boundaryBytes: boundary, layoutBytes: layout, packedWeightBytes: weights, peakBytes: peak,
                 submissions: submissions, score: total, upperScore: upper,
-                boundaryOnly: boundaryOnly, state: state, experts: experts,
+                boundaryOnly: boundaryOnly, state: state, experts: experts, encoderDecoder: encoderDecoder,
                 switches: switches, switchCost: switchCost,
                 directHandoffBytes: boundaryOnly ? nil : directHandoff,
                 reorderedHandoffBytes: boundaryOnly ? nil : reorderedHandoff,
@@ -164,7 +169,8 @@ struct ColdCosts: Sendable {
 
     private let hardware: HardwareProfile
     private let baseline: String
-    private let bills: [Bill]
+    let bills: [Bill]
+    var retainedEncoderBills: [Bill]?
 
     private let hold: String?
     private let referencePasses: Int
@@ -180,7 +186,7 @@ struct ColdCosts: Sendable {
         self.referencePasses = referencePasses
     }
 
-    init(_ graph: TensorGraph, request: RequestClass) throws {
+    init(_ graph: TensorGraph, request: RequestClass, retainingOutput: Bool = false) throws {
         hold = nil
         referencePasses = 1
         let program = graph.program
@@ -196,7 +202,9 @@ struct ColdCosts: Sendable {
         // Bound both the arithmetic below and the scope of automatic probing.
         guard analysis.peakBytes <= 512 << 20 else { throw AdmissionFailure.insufficientMemory }
         bills = try graph.analyticalLayouts(request).compactMap { path in
-            try Self.bill(path, program: program, rows: rows, analysis: analysis, profile: profile, shared: graph.metal != nil)
+            try Self.bill(
+                path, program: program, rows: rows, analysis: analysis, profile: profile,
+                shared: graph.metal != nil, retainingOutput: retainingOutput)
         }
     }
 
@@ -218,7 +226,7 @@ struct ColdCosts: Sendable {
 
     private static func bill(
         _ path: ColdLayout, program: TensorProgram, rows: Int, analysis a: Dataflow.Analysis,
-        profile: HardwareProfile, shared: Bool
+        profile: HardwareProfile, shared: Bool, retainingOutput: Bool
     ) throws -> Bill? {
         let stages = path.route.stages.dropFirst()
         let devices = Set(stages.flatMap(\.backends))
@@ -362,8 +370,12 @@ struct ColdCosts: Sendable {
                 cost.host += max(traffic, arithmetic / parallel)
             }
         }
-        views.access(program.output, as: .host, bytes: a.bytes[program.output] ?? 0, rows: rows)
-        if last != .accelerate { cost.switches += 1 }
+        if retainingOutput {
+            cost.output = views.origin(program.output)
+        } else {
+            views.access(program.output, as: .host, bytes: a.bytes[program.output] ?? 0, rows: rows)
+        }
+        if last != cost.output.backend { cost.switches += 1 }
         cost.account(views)
         return cost
     }
@@ -430,6 +442,7 @@ struct ColdCosts: Sendable {
             recommendation: recommendation, reason: reason, considered: choices.count, excluded: bills.count - choices.count)
         let experts = choices.filter { $0.experts != nil }
         if hold == nil && !experts.isEmpty { estimate.expertCandidates = experts }
+        if hold == nil && host.encoderDecoder != nil { estimate.encoderDecoderCandidates = choices }
         return estimate
     }
 }
@@ -437,7 +450,7 @@ struct ColdCosts: Sendable {
 /// Match ActivationStore. A fan-out needs at most one copy per value
 /// and destination order. Metal and Core ML can share a device view.
 struct ColdViews {
-    enum View: Hashable {
+    enum View: Hashable, Sendable {
         case host, rows, channels
         init(_ order: ResidentTensor.Order) { self = order == .rows ? .rows : .channels }
     }
@@ -447,6 +460,11 @@ struct ColdViews {
     private(set) var direct = 0, reordered = 0, commands = 0
 
     init() {}
+
+    func origin(_ name: String) -> StageOrigin {
+        guard let source = producer[name] else { return .host }
+        return StageOrigin(view: source.view, backend: source.backend)
+    }
 
     mutating func store(_ key: String, _ view: View, backend: Backend = .accelerate) {
         views[key] = [view]

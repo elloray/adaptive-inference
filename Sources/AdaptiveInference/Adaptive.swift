@@ -143,6 +143,8 @@ public actor Engine<Model: Workload> {
     private var readingMeter = false
     private var cooldown = [RequestClass: [String: Int]]()
     private var repeated: (request: RequestClass, count: Int)?
+    private let hasStageControls: Bool
+    private var stageLengths = [RequestClass: ContinuationHistory]()
     private var scheduler: Scheduler
     private let coldRouter: ColdStartRouter?
     nonisolated let openRouting: OpenRouting?
@@ -174,6 +176,7 @@ public actor Engine<Model: Workload> {
         allowColdChecks: Bool = true
     ) throws {
         self.planSource = planSource
+        hasStageControls = model.identity.routes.contains { $0.pairedControl != nil }
         self.completedReference = completedReference
         self.model = model
         self.goal = goal
@@ -314,6 +317,7 @@ public actor Engine<Model: Workload> {
                     fallback.coldStatus = .declined
                     fallback.programTrial = cold.programTrial
                     fallback.expertTrial = cold.expertTrial
+                    fallback.encoderDecoderTrial = cold.encoderDecoderTrial
                     return (fallback, binding, declined)
                 }
             }
@@ -366,7 +370,7 @@ public actor Engine<Model: Workload> {
 
     private func recordCompletion(_ decision: Decision, for request: RequestClass) {
         scheduler.recordCompletion(decision, for: request)
-        if decision.graph != nil {
+        if decision.graph != nil || (hasStageControls && decision.estimatedMS != nil) {
             let previous = repeated.flatMap { $0.request == request ? $0.count : nil } ?? 0
             repeated = (request, min(4096, previous + 1))
         } else {
@@ -540,5 +544,81 @@ public enum Adaptive {
     ) throws -> Engine<W> {
         try Engine(
             model, goal: goal, mode: mode, calibration: calibration, meter: meter, sharedPower: sharedPower)
+    }
+}
+
+extension Engine where Model == EncoderDecoder {
+    /// Learn lengths, never feature values. An open request has a separate
+    /// identity even if the current forecast happens to be exactly one step.
+    func beginPair(_ prefix: RequestClass, expectedSteps: Int?, goal override: Goal?) async throws
+        -> (RequestClass, Decision, EncoderDecoderBinding, [String: String])
+    {
+        let prompt = try model.shape(prefix).sequence.shape[0]
+        guard let limit = model.decoder.summary.maxCollectedRows else { throw AdmissionFailure.unavailable }
+        let open = expectedSteps == nil && prompt < limit
+        let forecast = stageLengths[prefix]?.remaining(after: 0) ?? 1
+        let initial = coldRouter == nil ? 0 : min(limit - prompt, max(1, forecast))
+        var steps = open ? initial : (expectedSteps ?? 0)
+        while true {
+            try Task.checkCancellation()
+            let key = RequestClass(
+                open ? EncoderDecoder.openEntry : EncoderDecoder.entry, shape: prefix.shape, expectedSteps: steps)
+            let shape = try model.shape(key)
+            let live = resources()
+            let available = await model.available(for: key)
+            // An advisory horizon can shrink before submission. An explicit
+            // capacity or placement is never silently replaced.
+            let shrink = open && steps > 1
+            if shrink && !available.contains(model.baseline) {
+                steps = 1
+                continue
+            }
+            guard !available.isEmpty else { throw AdmissionFailure.insufficientMemory }
+            do {
+                let fallback = open ? scheduler.continuationFallback(
+                    for: key, sourcePhase: EncoderDecoder.entry, maximumSteps: limit - prompt) : nil
+                let (decision, binding, declined) = try await select(
+                    key, goal: override ?? goal, live: live, candidates: available, referenceReason: fallback,
+                    scope: .session(capacity: open ? nil : shape.capacity)
+                ) { id in
+                    try await self.model.prepare(key, route: id, resources: live)
+                }
+                return (key, decision, binding, declined)
+            } catch AdmissionFailure.insufficientMemory where shrink {
+                steps = 1
+            }
+        }
+    }
+
+    func pairResources() -> Resources { resources() }
+
+    func finishPair(_ key: RequestClass, decision: Decision, steps: Int) {
+        guard case .dynamic = mode, key.phase == EncoderDecoder.openEntry else { return }
+        guard coldRouter != nil else {
+            // A single length cannot be compared to the mean of a mix.
+            // Count reuse only for sequences covered by its measured bins.
+            if decision.continuationMix?.bins.contains(where: { $0.source.expectedSteps == steps }) == true {
+                recordCompletion(decision, for: key)
+            }
+            return
+        }
+        let prefix = RequestClass(EncoderDecoder.entry, shape: key.shape)
+        if stageLengths[prefix] == nil, stageLengths.count >= 8, let victim = stageLengths.keys.first {
+            stageLengths.removeValue(forKey: victim)
+        }
+        stageLengths[prefix, default: ContinuationHistory()].record(steps)
+    }
+
+    /// Inter-step think time never becomes execution latency or energy.
+    /// Record exactly the prefix of work that the admission decision priced.
+    func completedPair(_ key: RequestClass, decision: Decision, elapsedMS: Double, scope: ColdScope) async {
+        guard case .dynamic = mode else { return }
+        if decision.objective == .performance {
+            _ = scheduler.observe(decision, for: key, ms: elapsedMS)
+        }
+        recordCompletion(decision, for: key)
+        if decision.coldStatus != nil {
+            await coldRouter?.observe(decision, for: key, ms: elapsedMS, scope: scope)
+        }
     }
 }

@@ -40,8 +40,8 @@ public struct Route: Hashable, Codable, Sendable {
     /// placement. A state owner cannot change between these two schedules.
     public let decodeStages: [Stage]?
     public let additionalBytes: Int
-    /// A parallel implementation must also beat its corresponding
-    /// unsplit implementation, even in a graph with a common CPU prefix.
+    /// A split implementation must also beat its corresponding
+    /// unsplit implementation, even in a pipeline with a common CPU prefix.
     public let pairedControl: String?
     public init(
         _ id: String, stages: [Stage], additionalBytes: Int = 0, decodeStages: [Stage]? = nil,
@@ -336,6 +336,8 @@ public struct Decision: Codable, Sendable {
     /// Paired comparisons from calibration, separate from the final
     /// online choice. Absent for unmeasured, pinned and non-graph calls.
     public internal(set) var graph: GraphDecision? = nil
+    /// Matched controls for stage adapters without a whole-graph taxonomy.
+    public internal(set) var stageControls: [String: GraphDecision.ParallelControl]? = nil
     /// Structural estimates never populate graph evidence, estimatedMS or
     /// estimatedMJ. The actual route can remain the reference during admission.
     public internal(set) var coldStart: ColdStartEstimate? = nil
@@ -344,6 +346,8 @@ public struct Decision: Codable, Sendable {
     public internal(set) var programTrial: ProgramTrial? = nil
     /// Generated, complete graph comparisons for an expert placement.
     public internal(set) var expertTrial: ExpertTrial? = nil
+    /// Generated paired timings for an independent encoder and decoder.
+    public internal(set) var encoderDecoderTrial: EncoderDecoderTrial? = nil
     /// The route on a generation receipt describes admission. Committed
     /// changes of state owner follow in execution order.
     public internal(set) var transfers: [ContinuationDecision]? = nil

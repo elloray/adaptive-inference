@@ -81,9 +81,10 @@ extension StreamCompiler {
         return ColdSnapshot(costs: costs, resident: warm, blocks: ready)
     }
 
-    private func price(
+    func price(
         _ key: RequestClass, plan: Footprint, id: String, form: GraphExecution,
-        hardware: HardwareProfile, vocabulary: Int?, steps: Int
+        hardware: HardwareProfile, vocabulary: Int?, steps: Int,
+        promptInput: StageOrigin = .host, decodeInput: StageOrigin = .host
     ) throws -> ColdCosts.Bill {
         let p = plan.placement, path = p.path
         let prompt = key.shape[0]
@@ -123,7 +124,8 @@ extension StreamCompiler {
         let parallel = Double(max(4, min(hardware.cores, 16) * 2))
         var reads = 0.0, writes = 0.0
         let tile = plan.shapes[0], full = prompt / tile, tail = prompt % tile
-        // Every invocation begins with host input and ends with a fence.
+        // A composed graph can supply an already resident input. Every
+        // invocation ends with a fence.
         // Only the last tile of a text prompt exports even a single row.
         func phase(rows: Int, runs: Int, from start: Int, outputRows: Int, decode: Bool) throws {
             guard runs > 0 else { return }
@@ -132,7 +134,9 @@ extension StreamCompiler {
             let layout = !regions.blocks.isEmpty || p.experts != nil ? p.layout : SequenceLayout.rows
             let count = rows * runs
             var views = ColdViews()
-            var last = Backend.accelerate
+            let origin = decode ? decodeInput : promptInput
+            views.store("input", origin.view, backend: origin.backend)
+            var last = origin.backend
             var encoders = 0, pendingBytes = 0
             func enter(_ backend: Backend) {
                 if last != backend { bill.switches += runs }

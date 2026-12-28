@@ -28,6 +28,8 @@ public struct TensorResidency: Sendable, Equatable, Codable {
     /// Excludes all opaque framework submissions.
     public internal(set) var sequenceSubmissions = 0
     public internal(set) var experts: ExpertActivity?
+    /// Present only on a completed, independently scheduled encoder/decoder pair.
+    public internal(set) var encoderDecoder: EncoderDecoderActivity?
 
     mutating func recordExperts(_ activity: ExpertActivity) {
         if experts == nil { experts = ExpertActivity() }
@@ -174,6 +176,45 @@ struct ResidentResult: Sendable {
     let copied: Bool
 }
 
+/// Only a completed value may escape a stage. Keep the original backing
+/// and producer together so a consumer can account for an alias, a declined
+/// output backing or a layout conversion without charging the writer twice.
+enum StageActivation: Sendable {
+    case host(Matrix)
+    case device(ResidentResult, Backend)
+
+    var rows: Int {
+        switch self {
+        case .host(let x): x.rows
+        case .device(let x, _): x.value.rows
+        }
+    }
+
+    var columns: Int {
+        switch self {
+        case .host(let x): x.columns
+        case .device(let x, _): x.value.columns
+        }
+    }
+
+    var backend: Backend {
+        switch self {
+        case .host: .accelerate
+        case .device(_, let producer): producer
+        }
+    }
+
+    func materialize(_ traffic: inout TensorResidency) throws -> Matrix {
+        switch self {
+        case .host(let x): return x
+        case .device(let x, _):
+            traffic.readbackBytes += x.value.bytes
+            if x.value.needsHostTranspose { traffic.hostLayoutBytes? += x.value.bytes }
+            return try x.value.host()
+        }
+    }
+}
+
 /// One invocation owns these views. A fork reuses an existing view and the
 /// last consumer releases all orders. No activation enters the model cache.
 struct ActivationStore: Sendable {
@@ -187,16 +228,56 @@ struct ActivationStore: Sendable {
     }
     private var producers = [String: Producer]()
     private(set) var traffic = TensorResidency()
+    private var observingInput = false
+    private(set) var entrance: StageEntrance?
 
     init(_ input: Matrix) { matrices = ["input": input] }
 
+    init(activation: StageActivation, observingInput: Bool = false) {
+        self.observingInput = observingInput
+        switch activation {
+        case .host(let x): matrices = ["input": x]
+        case .device(let x, let backend):
+            matrices = [:]
+            if x.value.order == .rows { rows["input"] = x.value } else { channels["input"] = x.value }
+            producers["input"] = Producer(backend: backend, buffer: x.value.buffer, copied: x.copied)
+        }
+    }
+
+    func completed(_ id: String) throws -> StageActivation {
+        if let source = producers[id] {
+            // A fan-out may have cached a converted view for a different
+            // reader. Preserve the producer's actual layout and copy status.
+            for view in [rows[id], channels[id]] {
+                if let x = view, x.buffer === source.buffer {
+                    return .device(ResidentResult(value: x, copied: source.copied), source.backend)
+                }
+            }
+            throw AdaptiveError("missing producer view for stage output")
+        }
+        guard let x = matrices[id] else { throw AdaptiveError("missing stage output") }
+        return .host(x)
+    }
+
     mutating func host(_ id: String) throws -> Matrix {
-        if let m = matrices[id] { return m }
+        let observe = observingInput && id == "input"
+        if let m = matrices[id] {
+            if observe {
+                observingInput = false
+                entrance = StageEntrance(.host, on: .accelerate, ms: 0)
+            }
+            return m
+        }
+        let start = observe ? ContinuousClock.now : nil
         guard let x = rows[id] ?? channels[id] else { throw AdaptiveError("missing tensor value \(id)") }
         let m = try x.host()
         matrices[id] = m
         traffic.readbackBytes += x.bytes
         if x.needsHostTranspose { traffic.hostLayoutBytes? += x.bytes }
+        if let start {
+            observingInput = false
+            entrance = StageEntrance(.readback, on: .accelerate, ms: milliseconds(.now - start))
+        }
         return m
     }
 
@@ -210,6 +291,8 @@ struct ActivationStore: Sendable {
     mutating func device(
         _ id: String, _ order: ResidentTensor.Order, metal: MetalExecutor, consumer: Backend
     ) throws -> ResidentTensor {
+        let start = observingInput && id == "input" ? ContinuousClock.now : nil
+        if start != nil { observingInput = false }
         let x: ResidentTensor
         if let found = order == .rows ? rows[id] : channels[id] {
             x = found
@@ -234,6 +317,13 @@ struct ActivationStore: Sendable {
                 else if owner.buffer !== x.buffer { traffic.handoffs?.reorderedBytes += x.bytes }
                 else { traffic.handoffs?.directBytes += x.bytes }
             }
+        }
+        if let start {
+            let mode: EncoderDecoderActivity.Handoff
+            if let source = producers[id] {
+                mode = source.copied ? .fallbackCopy : (source.buffer === x.buffer ? .shared : .reordered)
+            } else { mode = .upload }
+            entrance = StageEntrance(mode, on: consumer, ms: milliseconds(.now - start))
         }
         return x
     }

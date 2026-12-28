@@ -85,10 +85,11 @@ public struct EditableModel: Workload {
         try self.init(program: program, digest: program.digest, format: "ir-1", stateBudget: stateBudget)
     }
 
-    private init(
-        program: TensorProgram, digest: String, format: String, stateBudget: MemoryBudget?
+    init(
+        program: TensorProgram, digest: String, format: String, stateBudget: MemoryBudget?,
+        metal: MetalExecutor? = try? MetalExecutor()
     ) throws {
-        let model = try TensorGraph(program: program, maxPlacements: 32, maxScoreElements: 1 << 22)
+        let model = try TensorGraph(program: program, metal: metal, maxPlacements: 32, maxScoreElements: 1 << 22)
         // All supported operations preserve rows. Bound the total logical
         // activations, including branches. TensorGraph also checks scratch.
         let analysis = try model.graph.analyze(specializations: ["input": [1, program.inputWidth]])

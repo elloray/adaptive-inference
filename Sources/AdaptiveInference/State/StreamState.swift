@@ -15,6 +15,7 @@ struct StreamState: Sendable {
     private var buffers = [String: any MTLBuffer]()
     private(set) var position = 0
     private(set) var traffic = TensorResidency()
+    private(set) var entrance: StageEntrance?
     private(set) var valid = true
 
     init(_ binding: StreamBinding) throws {
@@ -77,19 +78,27 @@ struct StreamState: Sendable {
     mutating func append(_ input: Matrix) async throws -> Matrix {
         try require(input.columns == binding.program.inputWidth, "invalid streaming input channels")
         return try await consume(rows: input.rows, lastOnly: false) { range in
-            try range.count == input.rows ? input : input.taking(range)
+            .host(try range.count == input.rows ? input : input.taking(range))
         }
+    }
+
+    /// A single completed tile can enter the decoder on its existing
+    /// backing. The caller handles splitting a larger prefix explicitly.
+    mutating func append(activation input: StageActivation) async throws -> Matrix {
+        if input.rows > binding.chunkRows, case .host(let x) = input { return try await append(x) }
+        try require(input.rows <= binding.chunkRows, "resident activation exceeds decoder tile")
+        return try await consume(rows: input.rows, lastOnly: false, observe: position == 0) { _ in input }
     }
 
     /// The caller can supply a large prompt a tile at a time. Only the final
     /// row leaves the last device. No application inputs enter a cache.
     mutating func prefillLast(_ read: @Sendable (Range<Int>) throws -> Matrix) async throws -> Matrix {
         try require(position == 0, "prefill requires an empty stream")
-        return try await consume(rows: binding.promptRows, lastOnly: true, read: read)
+        return try await consume(rows: binding.promptRows, lastOnly: true) { .host(try read($0)) }
     }
 
     private mutating func consume(
-        rows: Int, lastOnly: Bool, read: @Sendable (Range<Int>) throws -> Matrix
+        rows: Int, lastOnly: Bool, observe: Bool = false, read: @Sendable (Range<Int>) throws -> StageActivation
     ) async throws -> Matrix {
         let program = binding.program
         guard valid, rows == (position == 0 ? binding.promptRows : 1), rows <= capacity - position,
@@ -112,7 +121,7 @@ struct StreamState: Sendable {
                 else { throw AdaptiveError("invalid chunk or missing specialization") }
                 // Each layer sees this chunk and its own committed prefix.
                 // Discarding an intermediate tile still observes its fence.
-                var values = ActivationStore(input)
+                var values = ActivationStore(activation: input, observingInput: observe)
                 let experts: [String: ExpertExecution]
                 if let phases = binding.placement.experts {
                     let mode = position < binding.promptRows ? phases.prompt.mode : phases.decode.mode
@@ -122,6 +131,7 @@ struct StreamState: Sendable {
                     experts = items
                 } else { experts = [:] }
                 try await execute(&values, path: path, blocks: blocks, experts: experts)
+                if observe { entrance = values.entrance }
                 try Task.checkCancellation()
                 position += input.rows
                 if lastOnly && end < rows {

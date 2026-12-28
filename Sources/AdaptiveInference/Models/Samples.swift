@@ -78,7 +78,7 @@ public extension TuningInputs {
         }
 
         if CoreMLWorkload.recognizes(model) || model.pathExtension == "aimodel" || Artifact.recognizesBundle(model)
-            || EditableModel.format(at: model) != nil
+            || EncoderDecoder.recognizes(model) || EditableModel.format(at: model) != nil
             || FileManager.default.fileExists(atPath: model.appending(path: GraphFamily.filename).path)
         {
             return try .graph(

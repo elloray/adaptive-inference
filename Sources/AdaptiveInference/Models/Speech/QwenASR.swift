@@ -20,6 +20,7 @@ public struct QwenASR: Sendable {
     let prefix, suffix: [Int]
     let end: Set<Int>
     let context, width, vocabSize, stride: Int
+    let decoderFileBytes: Int
     private let embedding: TensorFile
     private let scaleOffset, weightOffset: Int
 
@@ -46,6 +47,13 @@ public struct QwenASR: Sendable {
         }
         self.root = root
         self.identity = inventory.sha256
+        var bytes = 0
+        for item in inventory.files where item.path == "decoder.aimodel" || item.path.hasPrefix("decoder.aimodel/") {
+            try require(item.bytes >= 0 && item.bytes <= Int.max - bytes, "invalid speech decoder size")
+            bytes += item.bytes
+        }
+        try require(bytes > 0, "empty speech decoder")
+        decoderFileBytes = bytes
         let tokenizer = try Vocabulary(root.appending(path: "tokenizer/tokenizer.json"))
         try require(tokenizer.isByteLevel, "expected ByteLevel BPE speech output")
         vocabulary = tokenizer
@@ -115,6 +123,7 @@ public struct SpeechRunner: Sendable {
     public let encoderLoading: [Preference: ProgramLoading]
     private let encoders: [Preference: Program]
     private let decoder: Program
+    private let decoderAsset: Artifact?
     private let widths: [Int]
 
     public init(
@@ -129,11 +138,13 @@ public struct SpeechRunner: Sendable {
         // Load the largest asset before the smaller encoders to bound peak memory.
         let decoderURL = package.root.appending(path: "decoder.aimodel")
         if let store {
-            let opened = try await store.open(
-                Artifact.open(decoderURL), preference: preference, required: ["extend_1024_8"])
+            let asset = try Artifact.open(decoderURL)
+            decoderAsset = asset
+            let opened = try await store.open(asset, preference: preference, required: ["extend_1024_8"])
             decoder = opened.program
             decoderLoading = opened.loading
         } else {
+            decoderAsset = nil
             decoder = try await Program(asset: decoderURL, preference: preference, required: ["extend_1024_8"])
             decoderLoading = nil
         }
@@ -163,6 +174,34 @@ public struct SpeechRunner: Sendable {
         encoderFailures = failures
         encoderLoading = details
         encoders = loaded
+        widths = try Self.checkedWidths(decoder)
+    }
+
+    /// The new decoder has its own program and creates a fresh mutable
+    /// state for each request. The encoder handles and verified weights
+    /// are reused without retaining another copy of the primary decoder.
+    init(sharing source: SpeechRunner, decoder preference: Preference) async throws {
+        guard let asset = source.decoderAsset, preference == .gpu || preference == .cpu else {
+            throw AdmissionFailure.unavailable
+        }
+        let store = try ProgramStore(capacity: 1)
+        let opened = try await store.open(asset, preference: preference, required: ["extend_1024_8"])
+        package = source.package
+        stateBudget = source.stateBudget
+        decoderPreference = preference
+        decoder = opened.program
+        decoderAsset = asset
+        decoderLoading = opened.loading
+        stateBytes = try opened.program.stateBytes(for: "extend_1024_8")
+        widths = try Self.checkedWidths(opened.program)
+        encoderPreferences = source.encoderPreferences
+        encoderFailures = source.encoderFailures
+        encoderLoading = source.encoderLoading
+        encoders = source.encoders
+        try require(widths == source.widths && stateBytes == source.stateBytes, "incompatible speech decoder variant")
+    }
+
+    private static func checkedWidths(_ decoder: Program) throws -> [Int] {
         var valid = [Int]()
         for n in [64, 16, 8] {
             guard let d = decoder.descriptors["extend_1024_\(n)"] else { continue }
@@ -172,7 +211,8 @@ public struct SpeechRunner: Sendable {
                     && d.outputNames.contains("next_token_pair"), "unsupported decoder ABI")
             valid.append(n)
         }
-        widths = valid
+        try require(valid.contains(8), "missing speech decode entry")
+        return valid
     }
 
     func encode(_ blocks: [MelBank.Block], on device: Preference) async throws -> [Float16] {

@@ -226,6 +226,7 @@ public extension ModelHandle {
     var graphState: GraphStateSchema? {
         switch self {
         case .editable(let engine): return engine.model.summary.state
+        case .encoderDecoder(let engine): return engine.model.decoder.summary.state
         case .text(let engine): return engine.model.model.body.stateSchema
         default: return nil
         }

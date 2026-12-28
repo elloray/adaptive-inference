@@ -7,7 +7,7 @@ private let help = """
     adaptive-inference inspect MODEL [--digest SHA256] [--unit UNIT] [--component main|embedding]
     adaptive-inference estimate MODEL [--rows N] [--steps N|open] [--uses N] [--digest SHA256] [--save FILE]
     adaptive-inference estimate TEXT_MODEL --rows PROMPT_TOKENS --max N [--uses N] [--digest SHA256] [--save FILE]
-    adaptive-inference estimate MODEL.aimodel --call CALL.json [--digest SHA256] [--save FILE]
+    adaptive-inference estimate MODEL --call CALL.json [--uses N] [--digest SHA256] [--save FILE]
     adaptive-inference run MODEL CALL.json [--goal performance|energy|balanced] [--plan FILE]
         [--unit UNIT | --route ID] [--digest SHA256] [--report FILE] [--private]
         [--learning bundled|disabled] [--power-file JSONL]
@@ -24,10 +24,12 @@ private let help = """
     adaptive-inference prime MODEL.aimodel [--unit UNIT] [--digest SHA256]
 
     UNIT is system, cpu, gpu or ane. Direct uses system defaults unless explicitly overridden.
-    Automatic speech loading prefers a single ANE decoder on compatible hosts.
+    Automatic speech loading compares qualified pairs. --decoder pins a single preference.
     Dynamic run, generate and transcribe accept --learning bundled|disabled and --power-file JSONL.
     For run, omit entry to use an unambiguous default. Calibration calls require an explicit entry.
     For ONNX or editable graphs use run with entry forward and the input names from inspect.
+    For paired programs use entry encoder-decoder with source and optional continuation.
+    Supply prompt for cross-attention. A prefix can omit prompt.
     A streamable graph also accepts entry sequence with prompt and optional continuation.
     For .mlmodel, .mlpackage or .mlmodelc use entry main with named array inputs.
     For a resolved .aimodel sequence or Core ML state use adaptive.sequence/N with prefill/ and decode/i/ bindings.
@@ -135,6 +137,8 @@ private struct Inspection: Encodable {
     let parameterBytes: Int?
     var candidates: [Route]? = nil
     var editable: EditableModel.Summary? = nil
+    var encoder, decoder: EditableModel.Summary?
+    var connection: EncoderDecoder.Connection?
     var family: String? = nil
     var graphState: GraphStateSchema? = nil
     var sequenceContract: SequenceSession.Contract? = nil
@@ -186,15 +190,16 @@ struct CLI {
             }
             let estimate: ColdStartEstimate
             if let file = args.url("call") {
-                try args.validate(1, ["digest", "call", "save", "component"])
-                guard root.pathExtension == "aimodel" || Artifact.recognizesBundle(root) else {
-                    throw AdaptiveError("expected a Core AI program")
+                try args.validate(1, ["digest", "call", "save", "component", "uses"])
+                guard root.pathExtension == "aimodel" || Artifact.recognizesBundle(root)
+                    || EncoderDecoder.recognizes(root) else {
+                    throw AdaptiveError("expected a Core AI program or encoder-decoder package")
                 }
                 let call = try Evidence.read(FunctionCall.self, at: file)
                 let handle = try await Adaptive.load(
                     model: root, options: .init(
                         digest: digest, mode: .frozen, learning: .disabled, coreAIComponent: component))
-                estimate = try await handle.estimatePlacement(for: call.materialize())
+                estimate = try await handle.estimatePlacement(for: call.materialize(), expectedUses: uses)
             } else if let limit = args.flags["max"] {
                 try args.validate(1, ["digest", "rows", "max", "uses", "save"])
                 guard let maximum = Int(limit), maximum > 0,
@@ -248,6 +253,14 @@ struct CLI {
                     Inspection(
                         kind: "family", digest: model.identity.model, programs: model.summaries,
                         parameterBytes: nil))
+            } else if EncoderDecoder.recognizes(root) {
+                let model = try EncoderDecoder(at: root, trustedDigest: digest)
+                try write(
+                    Inspection(
+                        kind: EncoderDecoder.entry, digest: model.identity.model, programs: [],
+                        parameterBytes: model.encoder.parameterBytes + model.decoder.parameterBytes,
+                        candidates: model.identity.routes, encoder: model.encoder.summary,
+                        decoder: model.decoder.summary, connection: model.connection))
             } else if let format = EditableModel.format(at: root) {
                 let model = try EditableModel(at: root, trustedDigest: digest)
                 try write(
@@ -419,7 +432,8 @@ struct CLI {
             receipt = nil
         } else {
             let options = LoadOptions(
-                digest: args.flags["digest"], plan: plan, plans: plans, mode: requested, preference: decoder,
+                digest: args.flags["digest"], plan: plan, plans: plans, mode: requested,
+                preference: mode == "fixed" || args.flags["decoder"] != nil ? decoder : nil,
                 learning: try args.learning(), calibrationPower: try args.power())
             let handle = try await Adaptive.load(model: root, goal: goal, options: options)
             guard case .speech(let engine) = handle else { throw AdaptiveError("expected speech model") }

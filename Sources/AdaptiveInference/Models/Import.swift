@@ -269,6 +269,7 @@ public enum ModelHandle: Sendable {
     case coreML(Engine<CoreMLWorkload>)
     case family(Engine<FamilyWorkload>)
     case editable(Engine<EditableModel>)
+    case encoderDecoder(Engine<EncoderDecoder>)
 
     public func powerFeedback() async -> PowerFeedback {
         switch self {
@@ -276,6 +277,7 @@ public enum ModelHandle: Sendable {
         case .coreML(let engine): return await engine.powerFeedback()
         case .family(let engine): return await engine.powerFeedback()
         case .editable(let engine): return await engine.powerFeedback()
+        case .encoderDecoder(let engine): return await engine.powerFeedback()
         case .text(let engine): return await engine.powerFeedback()
         case .speech(let engine): return await engine.powerFeedback()
         }
@@ -298,6 +300,7 @@ public enum ModelHandle: Sendable {
         case .coreML(let engine): return try await engine.run(function, goal: goal)
         case .family(let engine): return try await engine.run(function, goal: goal)
         case .editable(let engine): return try await engine.run(function, goal: goal)
+        case .encoderDecoder(let engine): return try await engine.run(function, goal: goal)
         default: throw AdaptiveError("expected a graph function")
         }
     }
@@ -362,6 +365,17 @@ extension Adaptive {
         if files.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
             return try await openFamily(root, goal: goal, options: options)
         }
+        if EncoderDecoder.recognizes(root) {
+            let model = try openPair(root, options: options)
+            let setup = try await options.enroll(
+                root, identity: model.identity, baseline: model.baseline, mode: options.mode
+            ) { try await tune(model, samples: $0, power: options.enrollmentPower) }
+            if case .dynamic = options.mode, let plan = setup.plan {
+                try await model.prepareMeteredPair(plan, goal: goal)
+            }
+            return try .encoderDecoder(
+                setup.start(model, goal: goal, mode: options.mode, options: options, sample: LearningSample.graph))
+        }
         if EditableModel.format(at: root) != nil {
             let model = try openEditable(root, options: options)
             let setup = try await options.enroll(
@@ -393,17 +407,20 @@ extension Adaptive {
         -> Engine<SpeechWorkload>
     {
         let host = HardwareProfile.current()
-        // The large stateful asset has a single owner. Prefer the compact neural
-        // engine variant when available, unless an explicit decoder was requested.
-        let decoder = options.preference ?? (host.neuralEngines > 0 ? .ane : .system)
-        let baseline = SpeechRoute(encoder: .system, decoder: decoder)
-        let routes = SpeechRoute.candidates(decoder: decoder)
+        var pin = options.preference
+        if case .fixed(let id) = options.mode, pin == nil {
+            pin = Preference.allCases.first { unit in SpeechRoute.candidates(decoder: unit).contains { $0.id == id } }
+        }
+        let (baseline, routes) = SpeechRoute.menu(on: host, decoder: pin)
         let identity = try SpeechWorkload.identity(for: package, routes: routes)
         var preparation = options
+        if pin == nil && preparation.programStore == nil {
+            preparation.programStore = try ProgramStore(capacity: 1 + host.preferences.count)
+        }
         let setup = try await options.enroll(
             package.root, identity: identity, baseline: baseline.id, mode: options.mode
         ) { samples in
-            // Keep the single decoder and encoder handles across setup and load.
+            // Retain the reference decoder and immutable encoder handles across setup and load.
             if preparation.programStore == nil {
                 preparation.programStore = try ProgramStore(capacity: 1 + host.preferences.count)
             }
@@ -421,9 +438,12 @@ extension Adaptive {
         let units = Set(routes.filter { selected.contains($0.id) }.map(\.encoder))
         let optional = units.contains(.system) ? units.subtracting([.system]) : []
         let runner = try await SpeechRunner(
-            package, encoders: units, decoder: decoder, optional: optional,
+            package, encoders: units, decoder: baseline.decoder, optional: optional,
             store: preparation.programStore, stateBudget: options.stateBudget)
-        let workload = try SpeechWorkload(runner: runner, candidates: routes, baseline: baseline)
+        let workload = try SpeechWorkload(runner: runner, candidates: routes, baseline: baseline, enabled: selected)
+        if case .dynamic = options.mode, let plan = setup.plan {
+            try await workload.prepareAlternative(plan, goal: goal)
+        }
         return try setup.start(
             workload, goal: goal, mode: options.mode, options: options, sample: LearningSample.speech)
     }

@@ -57,6 +57,9 @@ public extension ModelHandle {
     ) async throws -> ColdStartEstimate {
         let snapshot: ColdSnapshot
         switch self {
+        case .encoderDecoder(let engine):
+            snapshot = try await engine.model.coldSnapshot(
+                engine.model.classify(input), scope: .request, resources: resources, cached: nil)
         case .editable(let engine):
             snapshot = try await engine.model.coldSnapshot(
                 engine.model.classify(input), scope: .request, resources: resources, cached: nil)

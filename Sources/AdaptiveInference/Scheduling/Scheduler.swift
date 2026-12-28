@@ -419,6 +419,8 @@ public struct Scheduler: Sendable {
         if let screen, let execution = graphExecutions[pick.name] {
             decision.graph = screen.receipt(for: execution)
             if !pairs.isEmpty { decision.graph?.parallelControls = pairs }
+        } else if !pairs.isEmpty {
+            decision.stageControls = pairs
         }
         decision.continuationMix = continuationMixes[request]
         return Proposal(decision: decision, key: key, prior: prior, update: update)

@@ -413,6 +413,32 @@ public struct TensorGraph: Workload {
     func bind(
         _ request: RequestClass, route: String, resources: Resources, checkingExperts: Bool
     ) async throws -> BoundRoute<Matrix, Output> {
+        let bound = try await bindStage(
+            request, route: route, resources: resources, checkingExperts: checkingExperts)
+        return BoundRoute(reportingSetupMS: bound.setupMS) { input in
+            let result = try await bound.run(input).materialized()
+            return (result, result.residency)
+        }
+    }
+
+    struct Completed: Sendable {
+        let activation: StageActivation
+        let reused, fusedGroups, boundaries: Int
+        let residency: TensorResidency
+
+        func materialized() throws -> Output {
+            var traffic = residency
+            let tensor = try activation.materialize(&traffic)
+            return Output(
+                tensor: tensor, reused: reused, fusedGroups: fusedGroups, boundaries: boundaries, residency: traffic)
+        }
+    }
+
+    /// The public forward path still returns a Matrix. A composed stage can
+    /// consume the final activation before any host materialization.
+    func bindStage(
+        _ request: RequestClass, route: String, resources: Resources, checkingExperts: Bool = false
+    ) async throws -> BoundRoute<Matrix, Completed> {
         guard let count = scores(request, on: route) else { throw AdmissionFailure.unavailable }
         // Every native operation preserves rows. These bytes exclude weights
         // and private driver allocations, and are a logical admission floor.
@@ -528,7 +554,7 @@ public struct TensorGraph: Workload {
         _ input: Matrix, route: String, profile: Bool, executions: [RegionExecutable] = [],
         experts: [String: ExpertExecution] = [:], checkingExperts: Bool = false
     ) async throws -> (
-        output: Output, times: [String: Double]
+        output: Completed, times: [String: Double]
     ) {
         var times = [String: Double]()
         let request = try classify(input)
@@ -630,9 +656,9 @@ public struct TensorGraph: Workload {
             }
             for arg in step.inputs where graph.lastUse[arg] == index + 1 { values.release(arg) }
         }
-        let result = try values.host(graph.outputs[0])
-        let output = Output(
-            tensor: result, reused: reused, fusedGroups: fusedGroups, boundaries: placement.cuts,
+        let result = try values.completed(graph.outputs[0])
+        let output = Completed(
+            activation: result, reused: reused, fusedGroups: fusedGroups, boundaries: placement.cuts,
             residency: values.traffic)
         return (output, times)
     }
@@ -672,5 +698,71 @@ extension TensorGraph {
         let ready = await residentBlocks(rows: rows)
         return try table.rank(
             resources: resources, resident: resident, expectedUses: expectedUses, residentBlocks: ready)
+    }
+}
+
+/// A bounded set of encoder implementations. Preserve each legal whole
+/// lowering, including the tiled ANE variant for longer sources. If no
+/// whole lowering exists, keep the widest closed cover for that backend.
+extension TensorGraph {
+    var encoderRoutes: [Route] {
+        var result = [Route]()
+        var partial = [Backend: (Route, Int)]()
+        var whole = Set<Backend>()
+        for route in identity.routes {
+            guard let p = placements[route.id], route.pairedControl == nil else { continue }
+            if route.id == baseline {
+                result.append(route)
+                continue
+            }
+            if p.experts != nil {
+                result.append(route)
+                continue
+            }
+            guard let path = p.generated, let first = path.blocks.first else { continue }
+            let target = first.target.backend
+            guard path.blocks.allSatisfy({ $0.target.backend == target }) else { continue }
+            let covered = path.owner.count
+            if covered == program.steps.count {
+                result.append(route)
+                whole.insert(target)
+            } else if covered > (partial[target]?.1 ?? 0) {
+                partial[target] = (route, covered)
+            }
+        }
+        for backend in [Backend.metal, .coreMLNeuralEngine] where !whole.contains(backend) {
+            if let (route, _) = partial[backend] {
+                result.append(route)
+            } else if backend == .metal, let product = identity.routes.first(where: { $0.id == "mps" }) {
+                result.append(product)
+            }
+        }
+        return result
+    }
+}
+
+extension TensorGraph {
+    /// Conservative upper bound on the visible allocations that can
+    /// overlap decoder setup and its state reservation. Opaque runtime
+    /// allocations remain subject to the backend's own admission checks.
+    func stageBytes(_ request: RequestClass, route: String) throws -> Int {
+        guard let score = scores(request, on: route), let p = placements[route],
+            let descriptor = identity.routes.first(where: { $0.id == route }) else {
+            throw AdmissionFailure.unavailable
+        }
+        let rows = request.shape[0]
+        var total = try product([rows, liveBytesPerRow, 3])
+        func include(_ bytes: Int) throws {
+            guard bytes >= 0, bytes <= Int.max - total else { throw AdmissionFailure.insufficientMemory }
+            total += bytes
+        }
+        try include(score * 4)
+        try include(descriptor.additionalBytes)
+        if let plan = p.experts { try include(plan.footprint(rows: rows, hardware: identity.hardware).scratch) }
+        else if let workspace = program.expertWorkspace { try include(workspace.bytes(rows)) }
+        if !p.gpu.isEmpty {
+            try include(weights.values.map { $0.elements.count * 4 }.max() ?? 0)
+        }
+        return total
     }
 }
