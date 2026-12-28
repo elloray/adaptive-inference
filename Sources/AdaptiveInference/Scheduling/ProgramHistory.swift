@@ -82,6 +82,10 @@ struct ProgramTrace: Sendable {
     var progress = OpenProgress()
     var compatible = true
     var recorded = false
+    // At most eight signatures survive a request. One scalar also
+    // records the last step before a longer tail contradicted the fit.
+    var forecastLimit: Int?
+    var observedGrowth: ProgramGrowth?
 
     mutating func record(
         input: [Int]?, output: [String: NDArray], ms: Double, state: [String: [Int]] = [:]
@@ -99,14 +103,33 @@ struct ProgramTrace: Sendable {
             return
         }
         let row = ProgramStepShape(input: input, output: response, state: state)
-        if let plan, !plan.matches(row, at: steps) {
-            if steps <= plan.steps { compatible = false }
-            else {
-                progress.stopped = true
-                reason = "unqualified public shape or feedback growth, keeping current preference"
+        if steps <= Self.maxSteps {
+            frames.append(row)
+            if steps == Self.maxSteps && plan == nil && !state.isEmpty {
+                observedGrowth = ProgramGrowth(trace: frames)
             }
         }
-        if steps <= Self.maxSteps { frames.append(row) }
+        guard forecastLimit == nil else { return }
+        if let plan {
+            guard !plan.matches(row, at: steps) else { return }
+            if steps <= plan.steps {
+                compatible = false
+                return
+            }
+            // Too few samples to fit a trend is not evidence against a
+            // longer prefix when this request class is qualified again.
+            guard plan.growth != nil else {
+                progress.stopped = true
+                return
+            }
+        } else {
+            guard steps > Self.maxSteps, !state.isEmpty, let last = frames.last,
+                observedGrowth?.matches(row, at: steps, extending: last, after: Self.maxSteps) != true
+            else { return }
+        }
+        forecastLimit = steps - 1
+        progress.stopped = true
+        reason = "unqualified public shape or feedback growth, keeping current preference"
     }
 
     func report(owner: Preference, placement: ProgramPlacement? = nil) -> ProgramSessionStatus {
@@ -143,6 +166,7 @@ final class ProgramHistory: Sendable {
         var uploadMS: Double?
         var downloadMS: Double?
         var losses = 0
+        var forecastLimit: Int?
 
         var probeFrames: [ProgramStepShape]? {
             guard declined == nil, plan == nil, frames.count >= 2,
@@ -208,6 +232,9 @@ final class ProgramHistory: Sendable {
             }
             if trace.frames.count > entry.frames.count { entry.frames = trace.frames }
             entry.lengths.record(trace.steps)
+            if let limit = trace.forecastLimit {
+                entry.forecastLimit = min(entry.forecastLimit ?? limit, limit)
+            }
             if let plan = entry.plan, plan.steps < ProgramTrace.maxSteps,
                 let likely = entry.lengths.remaining(after: 0, nextRequested: true),
                 min(likely, ProgramTrace.maxSteps) >= max(3, 2 * plan.steps) {

@@ -110,7 +110,14 @@ public struct TensorStream: Sendable {
         }
     }
 
-    /// Core AI reports the current owner's descriptor minimum. Multi-entry
+    /// Resolved output-backed slots only. Native buffers and editable
+    /// pages expose their costs separately and never escape as arrays.
+    public var dynamicStateShapes: [String: [Int]] {
+        guard case .program(let stream) = owner else { return [:] }
+        return stream.dynamicStateShapes
+    }
+
+    /// Core AI reports the current owner's live state reservation. Multi-entry
     /// streams resolved from inputs have no state estimate until prefill.
     public var stateCost: ColdStartEstimate.StateCost? {
         get async {

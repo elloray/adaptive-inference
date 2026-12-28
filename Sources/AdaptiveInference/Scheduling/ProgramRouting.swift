@@ -57,6 +57,9 @@ struct ProgramRouting: Sendable {
         guard let entry = record, entry.declined == nil, let plan = entry.plan else {
             return opening(.awaitingReuse, "reference until three comparable continuations complete")
         }
+        if entry.forecastLimit != nil && !reference.deferred.isEmpty {
+            return opening(.reference, "observed growth diverged, price only a qualified prefix")
+        }
         guard let candidate = plan.fresh, let minimum = plan.trial.minimumUses else {
             return opening(.reference, "no stable whole-stream advantage")
         }
@@ -112,7 +115,7 @@ struct ProgramRouting: Sendable {
             trace.status != .constrained, trace.status != .declined,
             !trace.progress.stopped, done >= trace.progress.nextCheck, trace.progress.moves < 2 else { return frame }
         trace.progress.nextCheck = done + min(32, max(3, done / 2))
-        guard plan.frames[min(done + 1, plan.steps)].input == shape else {
+        guard let shape, plan.input(after: done + 1) == shape else {
             if done < plan.steps { trace.compatible = false }
             trace.progress.stopped = true
             return frame
@@ -123,7 +126,9 @@ struct ProgramRouting: Sendable {
             let likely = evidence.lengths.remaining(after: done, nextRequested: true),
             let bytes = try? link.liveBytes(frame.placement),
             plan.state(after: done) == frame.placement.live.shapes else { return frame }
-        let remaining = min(likely, trace.key.contract.limit - done)
+        let checked = plan.growth == nil ? plan.steps : trace.key.contract.limit
+        let last = min(checked, evidence.forecastLimit ?? checked)
+        let remaining = min(likely, last - done)
         guard remaining > 0, let shapes = plan.state(after: done + remaining),
             let projected = try? link.projectedBytes(shapes),
             let nextShapes = plan.state(after: done + 1), let next = try? link.projectedBytes(nextShapes),

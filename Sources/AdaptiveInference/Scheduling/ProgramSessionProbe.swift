@@ -319,6 +319,6 @@ extension ProgramSearch {
             inferredIntegerInputs: probe.inferredIntegerInputs.isEmpty ? nil : probe.inferredIntegerInputs)
         return ProgramStreamPlan(
             trial: trial, frames: frames, fresh: fresh, bridge: link, rates: prices,
-            growth: ProgramGrowth(frames.map(\.state)))
+            growth: ProgramGrowth(trace: frames))
     }
 }

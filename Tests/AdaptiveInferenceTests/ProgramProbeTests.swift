@@ -279,3 +279,37 @@ import Testing
     let pointwise = try inferred(["broadcasting_add": 1, "equal": 1], [8], [8], [8], complete: false)
     #expect(pointwise?.basis == .data)
 }
+
+@Test func publicMaskMustTrackTheVerifiedOldOrNewFeedbackExtent() throws {
+    func trace(delta: Int) -> [ProgramStepShape] {
+        (0...4).map { i in
+            let input = i == 0 ? [2, 8] : [2, 1, 3, 1, 8 + i + delta]
+            return ProgramStepShape(
+                input: input, output: .init(ports: [:]), state: ["bank": [1, 8 + i, 4]])
+        }
+    }
+    for delta in [-1, 0, 7] {
+        let frames = trace(delta: delta)
+        let growth = try #require(ProgramGrowth(trace: frames))
+        let prediction = growth.input(extending: frames[4].input, by: 3)
+        #expect(prediction == [2, 1, 3, 1, 8 + (delta == 7 ? 4 : 7) + delta])
+        let actual = ProgramStepShape(
+            input: [2, 1, 3, 1, 15 + delta], output: .init(ports: [:]), state: ["bank": [1, 15, 4]])
+        #expect(growth.matches(actual, at: 7, extending: frames[4], after: 4) == (delta != 7))
+    }
+}
+
+@Test func aLatePlateauCapsSubsequentGrowthForecastsWithoutRetainingTheTail() {
+    let history = ProgramHistory()
+    let key = ProgramStreamKey(contract: .init(limit: 48, links: ["p": "out"]), prompt: [2, 9])
+    var trace = ProgramTrace(
+        key: key, plan: nil, initial: .system, goal: .performance, reason: "baseline", status: .awaitingReuse)
+    for i in 0...25 {
+        let size = 9 + min(i, 12)
+        trace.record(input: [2, size], output: [:], ms: 1, state: ["p": [1, size]])
+    }
+    history.finish(trace, reference: .system)
+    #expect(history.read(key)?.forecastLimit == 12)
+    #expect(history.read(key)?.frames.count == ProgramTrace.maxSteps + 1)
+    #expect(history.read(key)?.lengths.lengths == [25])
+}
