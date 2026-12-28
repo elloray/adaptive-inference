@@ -18,6 +18,7 @@
 - 支持的 Qwen2、Qwen3、Llama 和 Mistral 稠密配置共用同一计算图和状态编译器。分词、嵌入与最终词表投影留在模型适配层。自定义架构、量化稠密权重和缩放 RoPE 仍需额外支持。
 - 设备段之间可复用共享缓冲区，按需变换布局。`receipt.residency` 和 `session.status` 记录框架可见的逻辑字节和回读。不能据此推断 ANE 占比、总线流量或底层调度次数。
 - 对封装的 Core AI 资产，`nativeSession` 能按公开的状态描述绑定和隔离缓冲区。模型提供 `adaptive.sequence` 声明时，`sequenceSession()` 可直接接管反馈，`call(.recurrent(prefill:decode:))` 可按完整请求校准和选择设备偏好。缺少声明时需要应用给出反馈关系。内部算子不可见时，无法自动重写或重新切分。
+- [Core ML 模型](STREAMING.md#core-ml-models)可以从 `.mlmodel`、`.mlpackage`、`.mlmodelc` 导入默认函数。当前只接收命名多维数组。交互会话独占 `MLState`，完整请求可按输入形状和解码步数比较设备配置。`inspect` 展示系统暴露的算子、设备建议和相对成本。这些估计不参与实测计划，封装的计算图也不能任意重切。
 
 ## 首次加载
 

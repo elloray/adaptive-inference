@@ -237,12 +237,14 @@ public enum ModelHandle: Sendable {
     case speech(Engine<SpeechWorkload>)
     case text(Engine<TextWorkload>)
     case graph(Engine<CoreWorkload>)
+    case coreML(Engine<CoreMLWorkload>)
     case family(Engine<FamilyWorkload>)
     case editable(Engine<EditableModel>)
 
     public func powerFeedback() async -> PowerFeedback {
         switch self {
         case .graph(let engine): return await engine.powerFeedback()
+        case .coreML(let engine): return await engine.powerFeedback()
         case .family(let engine): return await engine.powerFeedback()
         case .editable(let engine): return await engine.powerFeedback()
         case .text(let engine): return await engine.powerFeedback()
@@ -264,6 +266,7 @@ public enum ModelHandle: Sendable {
     {
         switch self {
         case .graph(let engine): return try await engine.run(function, goal: goal)
+        case .coreML(let engine): return try await engine.run(function, goal: goal)
         case .family(let engine): return try await engine.run(function, goal: goal)
         case .editable(let engine): return try await engine.run(function, goal: goal)
         default: throw AdaptiveError("expected a graph function")
@@ -280,6 +283,9 @@ extension Adaptive {
     ) async throws -> ModelHandle {
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
         let files = FileManager.default
+        if CoreMLWorkload.recognizes(root) {
+            return try await openCoreML(root, goal: goal, options: options)
+        }
         if root.pathExtension == "aimodel" {
             let artifact = try Artifact.open(root, expectedDigest: options.digest)
             let topology = try ProgramTopology(artifact)
@@ -345,7 +351,7 @@ extension Adaptive {
                     model, goal: goal, mode: options.mode, options: options, sample: LearningSample.text))
         }
         throw AdaptiveError(
-            "unknown model package. Expected a registered workload, a supported configuration, .onnx, .safetensors or .aimodel")
+            "unknown model package. Expected a registered workload, a supported configuration, .onnx, .safetensors, .aimodel or a Core ML model")
     }
 
     public static func loadSpeech(_ package: QwenASR, goal: Goal, options: LoadOptions = .init()) async throws

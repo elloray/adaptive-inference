@@ -27,7 +27,7 @@ public extension TuningInputs {
     /// Keep single-file tensor and Core AI assets byte-for-byte unchanged.
     static func sampleURL(for model: URL) -> URL {
         let format = EditableModel.format(at: model)
-        if model.pathExtension == "aimodel" || format == .onnx || format == .safetensors {
+        if CoreMLWorkload.recognizes(model) || model.pathExtension == "aimodel" || format == .onnx || format == .safetensors {
             return model.deletingLastPathComponent().appending(path: model.lastPathComponent + ".samples.json")
         }
         return model.appending(path: "adaptive-samples.json")
@@ -77,7 +77,7 @@ public extension TuningInputs {
             return try CalibrationSet(examples: examples, qualification: checks, sequenceDigest: sequence)
         }
 
-        if model.pathExtension == "aimodel" || EditableModel.format(at: model) != nil
+        if CoreMLWorkload.recognizes(model) || model.pathExtension == "aimodel" || EditableModel.format(at: model) != nil
             || FileManager.default.fileExists(atPath: model.appending(path: GraphFamily.filename).path)
         {
             return try .graph(

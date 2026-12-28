@@ -25,7 +25,8 @@ private let help = """
     Dynamic run, generate and transcribe accept --learning bundled|disabled and --power-file JSONL.
     For ONNX or editable graphs use run with entry forward and the input names from inspect.
     A streamable graph also accepts entry sequence with prompt and optional continuation.
-    For declared .aimodel feedback use entry adaptive.sequence/N with prefill/ and decode/i/ bindings.
+    For .mlmodel, .mlpackage or .mlmodelc use entry main with named array inputs.
+    For declared .aimodel feedback or Core ML state use adaptive.sequence/N with prefill/ and decode/i/ bindings.
     Optionally pin a route with --route.
     A model with samples may calibrate once at load. Without samples or a plan the baseline runs.
     Explicit plan errors are fatal. The CLI never collects user inputs.
@@ -163,7 +164,9 @@ struct CLI {
         switch args.command {
         case "inspect":
             try args.validate(1, ["digest"])
-            if root.pathExtension == "aimodel" {
+            if CoreMLWorkload.recognizes(root) {
+                try write(try await Adaptive.inspectCoreML(model: root, options: .init(digest: digest)))
+            } else if root.pathExtension == "aimodel" {
                 let model = try Artifact.open(root, expectedDigest: digest)
                 try write(
                     Inspection(

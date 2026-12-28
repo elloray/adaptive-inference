@@ -31,6 +31,7 @@ The next ordinary request still uses the original objective.
 
 | Input | Public operation | Scheduling boundary |
 | --- | --- | --- |
+| [Core ML specification, package or compiled model](docs/STREAMING.md#core-ml-models) | `call(FunctionInput("main", tensors))`, `coreMLSession()` | Default function with array features, system-owned state and whole-model compute-unit choices |
 | Stateless `.aimodel` | `call(FunctionInput)` | Function and shape, optional discovery of equivalent chains, Core AI preferences |
 | Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
 | [Stateful Core AI program](docs/STREAMING.md#opaque-core-ai-assets) | `nativeSession()`, `sequenceSession()`, `call(.recurrent(prefill:decode:))` | Bind native state or declared feedback to one loaded program. Qualify an entire declared sequence by shape and length |
@@ -54,8 +55,8 @@ a qualified pipeline that uses one preference. See [the comparison in the
 decision receipt](docs/API.md#when-to-split-a-graph) for matched savings,
 noise and the reason a boundary was accepted or rejected.
 
-The [native graph importer](docs/EDITABLE.md) is under development and has
-not been built or validated on this branch. Supported ONNX files can use the
+The [native graph importer](docs/EDITABLE.md) and direct Core ML loader
+are under development and have not been built or validated on this branch. Supported ONNX files can use the
 same load call as other models. For a graph with one input named `X`, use
 `try await model.call(FunctionInput("forward", ["X": tensor]))`. Inspect the
 file for its input names, axis order, channel counts and state slots. For

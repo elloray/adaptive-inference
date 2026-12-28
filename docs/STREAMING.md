@@ -13,6 +13,7 @@ not measure this code.
 | Same graph with input arriving over time | `session()`, `prefill`, `decode`, `reset` | One actor per stream |
 | Native Swift `TensorProgram` | `Adaptive.load(model: program)`, then `engine.session()` or `engine.run(.sequence(...))` | Same compiler and budget as file import |
 | Dense language model | `generate(Prompt)` | New decoder state for each prompt |
+| [Core ML model with state](#core-ml-models) | `call(.recurrent(prefill:decode:))` or `coreMLSession()` | A separate `MLState` for the full request or interactive stream |
 | Core AI asset with declared mutable buffers | `nativeSession(startingAt:)`, then `call` | One zero-initialized state bound to its loaded program |
 | Core AI asset with `adaptive.sequence` | `call(.recurrent(prefill:decode:))` or `sequenceSession()` | One qualified preference for a closed request, or one pinned program for an interactive session |
 | Core AI functions with an application-supplied feedback ABI | `sequenceSession(contract)` | Application declares the feedback mapping and step limit |
@@ -259,6 +260,81 @@ step. A missing field means the execution supplied no counters.
 These counters exclude private framework work, weight upload and internal
 memory traffic. They cannot establish zero-copy execution, physical bandwidth,
 ANE occupancy or the number of kernels dispatched by Apple frameworks.
+
+## Core ML models
+
+Give `Adaptive.load` a local `.mlmodel` with inline weights, an `.mlpackage`
+or an `.mlmodelc` directory. The importer uses
+[MLModelAsset](https://developer.apple.com/documentation/coreml/mlmodelasset)
+for the default function. At the Adaptive boundary that function is called
+`main`. Supply every named input, including optional ones. Inputs and outputs
+must be Float16, Float32 or Int32 multi-arrays. Image, dictionary and sequence
+features and calls to non-default functions are outside this adapter.
+
+`adaptive-inference inspect MODEL` shows the input shapes and ranges, state
+bytes, eligible compute configurations and a digest. A specification uses
+its byte digest. Directories use the fingerprint of sorted member paths and
+digests, rejecting links. Keep borrowed compiled directories unchanged for
+the lifetime of the handle. Only a package needs a temporary compilation
+directory owned by Adaptive. A caller-supplied compiled directory is never
+removed. The optional byte limit bounds reading a standalone specification.
+It cannot bound memory allocated inside the system compiler or driver.
+
+```swift
+import AdaptiveInference
+import CoreAI
+import Foundation
+
+func stream(_ url: URL, prompt: [String: NDArray], row: [String: NDArray]) async throws {
+    let model = try await Adaptive.load(model: url, goal: .performance)
+    if let ports = model.coreMLInterface, !ports.states.isEmpty {
+        // Closed requests are eligible for whole-request qualification.
+        let result = try await model.call(.recurrent(prefill: prompt, decode: [row]))
+        print(result.receipt.decision.route, result.output.keys)
+
+        // Interactive calls have a separate, pinned owner.
+        let session = try model.coreMLSession()
+        _ = try await session.prefill(prompt)
+        _ = try await session.decode(row)
+        try await session.reset()
+    } else {
+        _ = try await model.call(FunctionInput("main", prompt))
+    }
+}
+```
+
+A `main` call starts fresh. A closed sequence invokes the same function
+repeatedly with a private [MLState](https://developer.apple.com/documentation/coreml/mlstate).
+The response keeps each step distinct under `prefill/` and `decode/i/`.
+The CLI and calibration readers accept the same `adaptive.sequence/N`
+transport as a declared Core AI sequence. Public sequence inputs are explicit.
+The importer cannot infer the meaning of arbitrary masks or position tensors
+inside an opaque model. It also cannot infer the number of tokens consumed
+per call. `session.calls` counts successful predictions since prefill.
+
+The system state stays with one model instance. There is no host readback of
+its KV history. Public tensors are copied at the boundary, including strided
+outputs. A replacement prefill reserves an independent state before retiring
+the previous one. A failed prediction after decode starts invalidates that
+session. Invalid bindings are rejected before the state update. Await reset
+to return the state budget immediately.
+
+The masks `system`, `cpu`, `gpu` and `ane` allow all units, CPU alone, CPU
+with GPU and CPU with Neural Engine, respectively. A mutable program with an
+uninspectable structure or a visible `slice_update` excludes both ANE-capable
+masks as a precaution. An unavailable explicit choice fails. The default
+baseline is `system` when allowed and `cpu` otherwise. A closed request can
+select a qualified mask. An open session uses the baseline or a forced mask
+for its lifetime. Core ML controls legal internal partitions.
+
+Inspection walks the public
+[model structure](https://developer.apple.com/documentation/coreml/mlmodelstructure-swift.enum)
+including nested blocks and pipeline members. Counts can span functions
+and conditional branches. The optional
+[compute plan weights](https://developer.apple.com/documentation/coreml/mlcomputeplan-1w21n/estimatedcost(of:))
+are relative estimates with partial coverage. Adaptive reports those separately
+from measured latency, energy and qualification. They cannot establish actual
+placement, traffic or speedups.
 
 ## Opaque Core AI assets
 

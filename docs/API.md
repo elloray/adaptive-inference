@@ -28,6 +28,12 @@ Use `LoadOptions` to supply a trusted digest, choose a plan directory or a speci
 | `.fixed(id)` | Select one explicitly registered route and report any failure |
 | CLI `transcribe --mode direct` | Call the speech runner directly without the engine, routing table or feedback |
 
+For [Core ML models](STREAMING.md#core-ml-models) use the same `load` entry
+point. `Adaptive.inspectCoreML(model:)` exposes array and state signatures,
+operation counts, available compute-unit configurations and, when available,
+the system's estimate for the baseline configuration. Inspection can compile
+a package. It does not execute a prediction or install a calibration.
+
 ### Reading a decision
 
 The default path uses only system frameworks. It starts no meter. An app
@@ -85,7 +91,9 @@ digest already covers these bytes. Embedded data takes precedence over
 sidecar files. An invalid bundle never authorizes retaining live inputs.
 
 For an existing asset, put `net.aimodel.samples.json` beside
-`net.aimodel`. For a graph family, speech or text package use
+`net.aimodel`. Use the same adjacent `<filename>.samples.json` convention for
+ONNX, standalone Safetensors and Core ML, including `.mlpackage` and
+`.mlmodelc` directories. For a graph family, editable JSON, speech or text package use
 `adaptive-samples.json` in the package root. The following text package
 example wraps the same batches used by the explicit `calibrate` command.
 Use the model digest printed by `inspect`. Digest matching prevents

@@ -42,6 +42,11 @@ public extension Adaptive {
         switch samples {
         case .graph:
             try require(options.preference == nil, "graph calibration compares all available preferences")
+            if CoreMLWorkload.recognizes(root) {
+                let info = try await CoreMLImport(at: root, options: options)
+                let model = try await CoreMLWorkload(info, budget: options.stateBudget)
+                return try await tune(model, samples: samples, power: power)
+            }
             if root.pathExtension != "aimodel" {
                 if !FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path),
                     EditableModel.format(at: root) != nil
