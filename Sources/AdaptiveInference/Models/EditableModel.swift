@@ -63,7 +63,7 @@ public struct EditableModel: Workload {
         var result = graph.graphExecutions
         for route in streaming?.routes ?? [] {
             let stages = Array(route.stages.dropFirst()) + Array((route.decodeStages ?? []).dropFirst())
-            let devices = Set(stages.map(\.backend))
+            let devices = Set(stages.flatMap(\.backends))
             if devices.count > 1 { result[route.id] = .mixed }
             else { result[route.id] = route.decodeStages == nil ? .whole : .staged }
         }
@@ -118,14 +118,19 @@ public struct EditableModel: Workload {
             try StreamCompiler(
                 program: program, schema: schema, maxRows: min(1 << 20, program.positionLimit ?? Int.max),
                 budget: stateBudget ?? MemoryBudget(bytes: Resources.current().available / 2),
-                metal: model.metal, allowANE: model.identity.hardware.neuralEngines > 0, chunkLimit: maxRows)
+                metal: model.metal, allowANE: model.identity.hardware.neuralEngines > 0, chunkLimit: maxRows,
+                expertCache: model.expertCache)
         }
         streaming = stream
         let routes = model.identity.routes + (stream?.routes ?? [])
         func boundaryBytes(_ stages: [Route.Stage]) throws -> Int {
             let placement = Dictionary(uniqueKeysWithValues: stages.map { ($0.name, $0.backend) })
             let cuts = try graph.cuts(for: placement)
-            return cuts.reduce(0) { $0 + analysis.bytes[$1.source]! }
+            var bytes = cuts.reduce(0) { $0 + analysis.bytes[$1.source]! }
+            for (step, stage) in zip(program.steps, stages.dropFirst()) where stage.parallelBackend != nil {
+                bytes += analysis.bytes[step.inputs[0]]! + analysis.bytes[step.name]!
+            }
+            return bytes
         }
         var crossing = [String: Int](), decodeCrossing = [String: Int]()
         for route in routes {

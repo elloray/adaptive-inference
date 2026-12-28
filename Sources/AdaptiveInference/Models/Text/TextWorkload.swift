@@ -88,7 +88,7 @@ public struct TextWorkload: Workload {
         for route in compiler.routes where route.id != StreamCompiler.recompute {
             routes.append(Route(
                 route.id, stages: withHead(route.stages), additionalBytes: route.additionalBytes,
-                decodeStages: route.decodeStages.map(withHead)))
+                decodeStages: route.decodeStages.map(withHead), pairedControl: route.pairedControl))
             execution[route.id] = .stream(route.id)
             // Token embedding and the last-row vocabulary head are on CPU.
             forms[route.id] = .mixed

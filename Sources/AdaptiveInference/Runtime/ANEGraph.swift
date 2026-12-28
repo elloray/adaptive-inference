@@ -30,7 +30,7 @@ enum ANEGraph {
         case .add, .multiply, .binary:
             return step.inputs.count == 2
         case .concatenate: return step.inputs.count >= 2
-        case .spatial, .reduce, .function, .gather, .rotary, .rotaryTable, .cumulativeSum, .recurrent: return false
+        case .mixture, .spatial, .reduce, .function, .gather, .rotary, .rotaryTable, .cumulativeSum, .recurrent: return false
         case .attention(_, let causal, _):
             return !causal && step.inputs.count == 3
         }
@@ -106,7 +106,7 @@ enum ANEGraph {
             case .binary:
                 width = max(inputs[0], inputs[1])
                 try require(inputs.allSatisfy { $0 == 1 || $0 == width }, "invalid Core ML channel broadcast")
-            case .spatial, .reduce, .function, .gather, .rotary, .rotaryTable, .cumulativeSum, .recurrent: throw AdmissionFailure.unavailable
+            case .mixture, .spatial, .reduce, .function, .gather, .rotary, .rotaryTable, .cumulativeSum, .recurrent: throw AdmissionFailure.unavailable
             }
             try checkTensor(rows, width)
             try require(region.widths[step.name] == width, "unexpected Core ML width at \(step.name)")
@@ -197,7 +197,7 @@ enum ANEGraph {
                 net.normalize(
                     inputs[0], output, kind: kind, gain: gain, bias: bias.flatMap { region.weights[$0] },
                     epsilon: epsilon, rows: rows, width: width)
-            case .spatial, .reduce, .function, .gather, .rotary, .rotaryTable, .cumulativeSum, .recurrent: throw AdmissionFailure.unavailable
+            case .mixture, .spatial, .reduce, .function, .gather, .rotary, .rotaryTable, .cumulativeSum, .recurrent: throw AdmissionFailure.unavailable
             case .attention(let heads, _, _):
                 try net.attention(inputs, output, heads, rows: rows, queryWidth: queryWidth)
             }

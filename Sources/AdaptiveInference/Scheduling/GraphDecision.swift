@@ -9,8 +9,10 @@ public enum GraphExecution: String, Codable, Sendable {
 
     static func functions(_ routes: [Route]) -> [String: Self] {
         Dictionary(uniqueKeysWithValues: routes.map { route -> (String, Self) in
-            if route.stages.count == 1 && route.decodeStages == nil { return (route.id, .whole) }
-            let units = Set((route.stages + (route.decodeStages ?? [])).map(\.backend))
+            if route.stages.count == 1 && route.decodeStages == nil && route.stages[0].parallelBackend == nil {
+                return (route.id, .whole)
+            }
+            let units = Set((route.stages + (route.decodeStages ?? [])).flatMap(\.backends))
             return (route.id, units.count == 1 ? .staged : .mixed)
         })
     }
@@ -42,7 +44,7 @@ public struct GraphDecision: Codable, Sendable {
             accepted = gain.passes
         }
 
-        fileprivate static func evaluate(_ candidate: Series, against controls: [Series]) -> Self? {
+        static func evaluate(_ candidate: Series, against controls: [Series]) -> Self? {
             var primary: Self?
             for control in controls {
                 guard let gain = candidate.pairedGain(over: control) else { return nil }
@@ -54,6 +56,14 @@ public struct GraphDecision: Codable, Sendable {
         }
     }
 
+    /// An absent comparison means the corresponding control was
+    /// unavailable in the effective objective for this request.
+    public struct ParallelControl: Codable, Sendable {
+        public let unsplit: String
+        public let comparison, reference: Comparison?
+        public var accepted: Bool { comparison?.accepted == true && reference?.accepted == true }
+    }
+    public internal(set) var parallelControls: [String: ParallelControl]?
     /// The actual dispatch may retain another qualified placement or run a trial.
     public let selected: GraphExecution
     /// Lowest matched cost among feasible intact implementations, if any.

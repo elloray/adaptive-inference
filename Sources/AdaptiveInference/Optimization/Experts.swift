@@ -74,17 +74,11 @@ public actor ExpertLayer {
         var groups = [Int: [Assignment]](), selected = [[Int]]()
         for row in 0..<scores.rows {
             let offset = row * scores.columns
-            let ids = (0..<gate.rows).sorted { a, b in
-                let l = scores.elements[offset + a], r = scores.elements[offset + b]
-                return l == r ? a < b : l > r
-            }.prefix(topK)
-            let maximum = scores.elements[offset + ids.first!]
-            let raw = ids.map { expf(scores.elements[offset + $0] - maximum) }
-            let total = raw.reduce(0, +)
-            for (id, mass) in zip(ids, raw) {
-                groups[id, default: []].append(Assignment(row: row, weight: mass / total))
+            let choices = ExpertRouting.top(scores.elements[offset..<(offset + gate.rows)], k: topK)
+            for item in choices {
+                groups[item.id, default: []].append(Assignment(row: row, weight: item.mass))
             }
-            selected.append(Array(ids))
+            selected.append(choices.map(\.id))
         }
         let keys = groups.keys.sorted()
         var completed = [Slice]()

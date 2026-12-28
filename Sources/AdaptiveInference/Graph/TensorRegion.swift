@@ -133,6 +133,14 @@ extension TensorProgram {
             weightBytes: span.bytes, fusedGroups: target.fused ? ANEGraph.fusionCount(region) : 0)
     }
 
+    /// Keep adjacent dense islands on Metal in both expert controls.
+    /// The sparse operator itself is never part of these regions.
+    func expertContext() -> GeneratedPath {
+        guard steps.count <= 128 else { return .empty }
+        let spans = intervals(gpu: true, ane: false, streaming: false)
+        return covering(spans, on: .metal, fused: false)
+    }
+
     /// Cover pure islands without swallowing a cursor-dependent instruction.
     /// Use the fewest launches for the same coverage. This generates options,
     /// never a performance claim or an unmeasured change of device.

@@ -14,13 +14,14 @@ extension EditableModel {
                 case tanh, gelu, geluTanh, erf, negate, absolute, exp, log, sqrt, reciprocal, logSoftmax
                 case reduceSum, reduceMin, reduceMax, reduceProd, reduceSumSquare, reduceL1, reduceL2, reduceLogSumExp
                 case softplus, softsign, mish, sin, cos, floor, ceil, round, sign
-                case leakyRelu, rotary, rotaryTable, cumulativeSum, slice, conv1d, rnn, gru, lstm
+                case moe, leakyRelu, rotary, rotaryTable, cumulativeSum, slice, conv1d, rnn, gru, lstm
             }
             let name: String
             let op: Kind
             let inputs: [String]
             let weight, offset: String?
             let attention: Attention?
+            let mixture: MixtureOfExperts?
             let window: Int?
             let causal, exclusive, left: Bool?
             let epsilon, slope, theta: Float?
@@ -43,7 +44,8 @@ extension EditableModel {
                         && (op == .attention || (attention == nil && causal == nil && window == nil)),
                     "invalid editable step name, inputs or attention attributes")
                 try require(
-                    (op == .cumulativeSum || exclusive == nil)
+                    (op == .moe || mixture == nil)
+                        && (op == .cumulativeSum || exclusive == nil)
                         && (op == .rotary || theta == nil)
                         && (op == .rotary || op == .rotaryTable || width == nil)
                         && (op == .rotaryTable || (cosine == nil && sine == nil && rotatedWidth == nil && interleaved == nil))
@@ -58,6 +60,11 @@ extension EditableModel {
                     "invalid editable step or misplaced attribute")
                 let kernel: TensorGraph.Step.Kernel
                 switch op {
+                case .moe:
+                    guard let mixture, weight == nil, inputs.count == 1 else {
+                        throw AdaptiveError("expected a mixture declaration and one input")
+                    }
+                    kernel = .mixture(mixture)
                 case .gather:
                     guard let weight, inputs.count == 1 else { throw AdaptiveError("expected an index and table") }
                     kernel = .gather(weight)

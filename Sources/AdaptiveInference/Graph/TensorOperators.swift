@@ -5,6 +5,10 @@ extension TensorProgram.Step.Kernel {
     /// for declarations that will be pruned and for executable values.
     func descriptor(_ weights: [String: Matrix], signature: inout [String]) throws -> Dataflow.Operation {
         switch self {
+        case .mixture(let layer):
+            let geometry = try layer.geometry(weights)
+            signature.append(try Evidence.digest(Evidence.data(layer)))
+            return .mixture(channels: geometry.output, macsPerRow: geometry.macs)
         case .gather(let id):
             guard let table = weights[id] else { throw AdaptiveError("missing gather table") }
             return .gather(channels: table.columns)
@@ -63,6 +67,10 @@ extension TensorProgram.Step.Kernel {
     }
 
     func validate(width: Int, weights: [String: Matrix]) throws {
+        if case .mixture(let layer) = self {
+            try require(weights[layer.router]?.columns == width, "MoE input width mismatch")
+            return
+        }
         if case .spatial(let window) = self {
             try window.validate(weights, input: width)
             return
@@ -109,6 +117,7 @@ extension TensorProgram.Step.Kernel {
             return value
         }
         switch self {
+        case .mixture(let layer): return try layer.evaluate(x, weights: weights)
         case .gather(let name):
             return try x.gatherRows(from: parameter(name))
         case .projection(let name):

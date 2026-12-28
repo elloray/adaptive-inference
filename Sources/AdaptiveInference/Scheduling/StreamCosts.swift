@@ -48,6 +48,10 @@ extension StreamCompiler {
                     outputScratch: scratch, allowGrowth: growing),
                 RegionCache.canRetainGroup(plan.placement.path, shapes: plan.shapes.count)
             else { continue }
+            if let phases = plan.placement.experts {
+                let combined = GeneratedPath(plan.placement.path.blocks + phases.prompt.shared.blocks)
+                guard RegionCache.canRetainGroup(combined, shapes: plan.expertItems.count) else { continue }
+            }
             let previous = cached?.streamBill(route: id, footprint: plan, steps: pricedSteps)
             guard let cost = previous ?? (try? price(
                 key, plan: plan, id: id, form: form, hardware: hardware, vocabulary: vocabulary, steps: pricedSteps))
@@ -90,7 +94,20 @@ extension StreamCompiler {
             bill.metal = true
             bill.largest = plan.largestSlot
             let parameters = p.route.additionalBytes - path.blocks.reduce(0) { $0 + $1.weightBytes }
+                - (p.experts?.prompt.parameterBytes ?? 0)
             bill.preparation.append((Self.kernels(p.residentRows), 16 * 1_048_576 + Double(parameters)))
+        }
+        if let phases = p.experts {
+            bill.preparation.append((ExpertPlan.bankKey, 16 * 1_048_576 + Double(phases.prompt.bankBytes)))
+            for item in plan.expertItems {
+                let size = try item.plan.footprint(rows: item.key.rows, hardware: hardware)
+                bill.largest = max(bill.largest, size.largest)
+                if !item.plan.shared.blocks.isEmpty {
+                    let fixed = item.plan.mode == .parallel ? 64.0 : 16.0
+                    let setup = fixed * 1_048_576 * Double(item.plan.shared.blocks.count)
+                    bill.preparation.append((item.regionKey, setup + Double(item.denseBytes)))
+                }
+            }
         }
         if !path.blocks.isEmpty {
             var setup = 0.0
@@ -112,7 +129,7 @@ extension StreamCompiler {
             guard runs > 0 else { return }
             let stages = decode ? p.route.decodeStages ?? p.route.stages : p.route.stages
             let regions = decode && p.promptOnlyRegions ? GeneratedPath.empty : path
-            let layout = regions.blocks.isEmpty ? SequenceLayout.rows : p.layout
+            let layout = !regions.blocks.isEmpty || p.experts != nil ? p.layout : SequenceLayout.rows
             let count = rows * runs
             var views = ColdViews()
             var last = Backend.accelerate
@@ -137,6 +154,23 @@ extension StreamCompiler {
                 else { throw AdmissionFailure.unavailable }
                 let generated = regions.owner[step.name]
                 let input = step.inputs.reduce(0) { $0 + (rowAnalysis.bytes[$1] ?? 0) }
+                if let phases = p.experts, case .mixture = step.kernel {
+                    let active = decode ? phases.decode : phases.prompt
+                    guard let layer = active.layers.first(where: { $0.name == step.name }) else {
+                        throw AdmissionFailure.unavailable
+                    }
+                    flush()
+                    enter(.metal)
+                    let source = step.inputs[0]
+                    views.access(source, as: .init(layer.order), bytes: input * rows, rows: rows, backend: .metal)
+                    if layer.split {
+                        views.access(
+                            source, as: .channels, bytes: input * rows, rows: rows, backend: .coreMLNeuralEngine)
+                    }
+                    views.store(step.name, .rows, backend: .metal)
+                    bill.charge(layer, rows: rows, cpu: parallel, runs: runs, includeSetup: false)
+                    continue
+                }
                 let weight = step.kernel.parameters.reduce(0) {
                     $0 + (program.weights[$1]?.elements.count ?? 0) * 4
                 }
@@ -145,6 +179,13 @@ extension StreamCompiler {
                 var lanes = parallel
                 switch step.kernel {
                 case .identity: traffic = Double(runs)
+                case .mixture(let layer):
+                    let g = try layer.geometry(program.weights)
+                    let touched = min(Double(g.packedElements - g.routingMACs), Double(g.sparseMACs) * Double(rows))
+                    traffic = Double(input + bytes) * Double(count) / 4
+                        + Double(runs) * (Double(g.routingMACs + g.sharedMACs) + touched)
+                    arithmetic += Double(count) * Double(layer.routed.count) * log2(Double(layer.routed.count) + 1)
+                    bill.host += Double(count) * Double(g.routingMACs) * (1 - 1 / parallel)
                 case .gather: traffic = Double(input + 2 * bytes) * Double(count) / 4
                 case .rotaryTable(let table):
                     traffic = Double(input + bytes + table.headWidth * 8) * Double(count) / 4

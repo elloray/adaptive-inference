@@ -113,7 +113,15 @@ struct StreamState: Sendable {
                 // Each layer sees this chunk and its own committed prefix.
                 // Discarding an intermediate tile still observes its fence.
                 var values = ActivationStore(input)
-                try await execute(&values, path: path, blocks: blocks)
+                let experts: [String: ExpertExecution]
+                if let phases = binding.placement.experts {
+                    let mode = position < binding.promptRows ? phases.prompt.mode : phases.decode.mode
+                    guard let items = binding.experts[.init(rows: input.rows, mode: mode)] else {
+                        throw AdaptiveError("missing expert phase")
+                    }
+                    experts = items
+                } else { experts = [:] }
+                try await execute(&values, path: path, blocks: blocks, experts: experts)
                 try Task.checkCancellation()
                 position += input.rows
                 if lastOnly && end < rows {
@@ -139,11 +147,13 @@ struct StreamState: Sendable {
     /// mixed placements. Fence before a different executor can observe any
     /// output, on budget pressure, and before returning to the caller.
     private mutating func execute(
-        _ values: inout ActivationStore, path: GeneratedPath, blocks: [RegionExecutable]
+        _ values: inout ActivationStore, path: GeneratedPath, blocks: [RegionExecutable],
+        experts: [String: ExpertExecution]
     ) async throws {
         let program = binding.program
         let resident = binding.placement.residentRows
-        let layout = path.blocks.isEmpty ? SequenceLayout.rows : binding.placement.layout
+        let useLayout = !path.blocks.isEmpty || binding.placement.experts != nil
+        let layout = useLayout ? binding.placement.layout : SequenceLayout.rows
         guard !resident || binding.kernels?.residentRows != nil else {
             throw AdaptiveError("resident sequence not prepared")
         }
@@ -151,7 +161,14 @@ struct StreamState: Sendable {
         for (index, step) in program.steps.enumerated() {
             try Task.checkCancellation()
             let consumed: [String]
-            if let slot = path.owner[step.name] {
+            if let layer = experts[step.name] {
+                try pending.finish(&values)
+                guard let metal = binding.metal else { throw AdaptiveError("missing Metal expert executor") }
+                try await values.dispatch(
+                    layer, input: step.inputs[0], output: step.name, metal: metal,
+                    checking: binding.checkingExperts ? program.weights : nil)
+                consumed = step.inputs
+            } else if let slot = path.owner[step.name] {
                 let region = path.blocks[slot].region
                 if step.name != region.output { continue }
                 try pending.finish(&values)

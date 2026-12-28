@@ -20,13 +20,15 @@ struct SequenceLayout: Sendable {
     /// Only actual producer/consumer edges count. A pending Metal writer
     /// must never require a separate transpose command before it completes.
     /// Keep a row output if any non-region reader cannot use its strides.
-    init(program: TensorProgram, path: GeneratedPath) {
-        let ane = path.blocks.filter { $0.target.backend == .coreMLNeuralEngine }
-        let outputs = Set(ane.map { $0.region.output })
-        let inputs = Set(ane.map { $0.region.input })
+    init(program: TensorProgram, path: GeneratedPath, splitExperts: Set<String> = []) {
+        let channelBlocks = path.blocks.filter { $0.order == .channels }
+        let outputs = Set(channelBlocks.map { $0.region.output })
+        var inputs = Set(channelBlocks.map { $0.region.input })
         var capable = Set<String>(), writers = Set<String>(), requiresRows = Set<String>()
         for step in program.steps where path.owner[step.name] == nil {
-            if Self.supports(step.kernel) {
+            if splitExperts.contains(step.name) {
+                inputs.formUnion(step.inputs)
+            } else if Self.supports(step.kernel) {
                 capable.formUnion(step.inputs)
                 writers.insert(step.name)
             } else {

@@ -131,6 +131,8 @@ extension Dataflow {
             depth[name] = level
             counts[node.operation.kind, default: 0] += 1
             switch node.operation {
+            case .mixture(_, let perRow):
+                macs[name] = try product(Array(shape.dimensions.dropLast()) + [perRow])
             case .linear:
                 guard let width = concrete[node.inputs[0]]?.dimensions.last else {
                     throw AdaptiveError("missing projection width")
@@ -191,6 +193,7 @@ extension Dataflow.Operation {
         switch self {
         case .input: "input"
         case .linear: "linear"
+        case .mixture: "moe"
         case .gather: "gather"
         case .convolution: "conv1d"
         case .spatial(let window): window.name

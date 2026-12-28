@@ -313,6 +313,7 @@ public actor Engine<Model: Workload> {
                     fallback.coldStart = cold.coldStart
                     fallback.coldStatus = .declined
                     fallback.programTrial = cold.programTrial
+                    fallback.expertTrial = cold.expertTrial
                     return (fallback, binding, declined)
                 }
             }

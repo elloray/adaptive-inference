@@ -5,7 +5,7 @@ extension StreamCompiler {
     /// separate cold specializations and are outside this transfer protocol.
     var continuationTarget: String? {
         let eligible = placements.values.filter {
-            $0.storage == .privateMetal && $0.path.blocks.isEmpty && !$0.promptOnlyRegions
+            $0.storage == .privateMetal && $0.path.blocks.isEmpty && !$0.promptOnlyRegions && $0.experts == nil
         }
         return eligible.sorted {
             if $0.residentRows != $1.residentRows { return $0.residentRows }

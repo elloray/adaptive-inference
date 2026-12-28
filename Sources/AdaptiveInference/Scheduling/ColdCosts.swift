@@ -21,6 +21,14 @@ public struct ColdStartEstimate: Codable, Sendable {
         public internal(set) var unresolvedSlots: Int?
     }
 
+    /// Relative work units, never milliseconds or a hardware utilization.
+    public struct ExpertCost: Codable, Sendable {
+        public internal(set) var layers = 0, parallelLayers = 0
+        public internal(set) var sharedInputBytes = 0, joinBytes = 0
+        public internal(set) var routedWork = 0.0, sharedWork = 0.0, combinedWork = 0.0
+        public internal(set) var joinWork = 0.0
+    }
+
     public struct Candidate: Codable, Sendable {
         public let route: String
         public let execution: GraphExecution
@@ -33,6 +41,7 @@ public struct ColdStartEstimate: Codable, Sendable {
         /// compute, dynamic outputs and private runtime scratch are unknown.
         public internal(set) var boundaryOnly: Bool?
         public internal(set) var state: StateCost?
+        public internal(set) var experts: ExpertCost?
         /// Executor transitions within one request, including phase changes.
         /// The relative cost is already included in transfer.
         public internal(set) var switches: Int?
@@ -64,12 +73,15 @@ public struct ColdStartEstimate: Codable, Sendable {
     /// Diagnostic-only boundary estimates for opaque alternatives.
     /// These are never included in the eligible set.
     public internal(set) var unqualified: [Candidate]?
+    /// Same-context GPU control and parallel contender, when admissible.
+    public internal(set) var expertCandidates: [Candidate]?
 }
 
 struct ColdLayout {
     let route: Route
     let generated: GeneratedPath
     let scoreBytes: Int
+    var experts: ExpertPlan? = nil
 }
 
 /// Prices only visible operations. A unit is the relative effort of moving
@@ -87,6 +99,7 @@ struct ColdCosts: Sendable {
         var peak = 0, largest = 0
         var metal = false, ane = false
         var state: ColdStartEstimate.StateCost?
+        var experts: ColdStartEstimate.ExpertCost?
         var switches = 0
         var strided = 0.0
         var directHandoff = 0, reorderedHandoff = 0, hostLayout = 0, layoutSubmissions = 0
@@ -139,7 +152,7 @@ struct ColdCosts: Sendable {
                 route: route, execution: execution, compute: host + device, transfer: transfer, setup: build,
                 boundaryBytes: boundary, layoutBytes: layout, packedWeightBytes: weights, peakBytes: peak,
                 submissions: submissions, score: total, upperScore: upper,
-                boundaryOnly: boundaryOnly, state: state,
+                boundaryOnly: boundaryOnly, state: state, experts: experts,
                 switches: switches, switchCost: switchCost,
                 directHandoffBytes: boundaryOnly ? nil : directHandoff,
                 reorderedHandoffBytes: boundaryOnly ? nil : reorderedHandoff,
@@ -208,7 +221,7 @@ struct ColdCosts: Sendable {
         profile: HardwareProfile, shared: Bool
     ) throws -> Bill? {
         let stages = path.route.stages.dropFirst()
-        let devices = Set(stages.map(\.backend))
+        let devices = Set(stages.flatMap(\.backends))
         guard stages.count == program.steps.count, !devices.isEmpty else { return nil }
         var cost = Bill(route: path.route.id, execution: devices.count == 1 ? .whole : .mixed)
         let cpu = Double(max(4, min(profile.cores, 16) * 2))
@@ -217,9 +230,21 @@ struct ColdCosts: Sendable {
         guard path.scoreBytes <= 512 << 20, path.route.additionalBytes <= 512 << 20,
             temporary <= 512 << 20 else { return nil }
         cost.peak = a.peakBytes + path.scoreBytes + path.route.additionalBytes
+        if let workspace = program.expertWorkspace, path.experts == nil {
+            guard let extra = try? workspace.bytes(rows), extra <= Int.max - cost.peak - temporary else { return nil }
+            cost.peak += extra
+        }
         if !path.generated.blocks.isEmpty {
             cost.peak += temporary
             cost.largest = temporary / 2
+        }
+        let layers = Dictionary(uniqueKeysWithValues: (path.experts?.layers ?? []).map { ($0.name, $0) })
+        if let plan = path.experts {
+            let footprint = try plan.footprint(rows: rows, hardware: profile)
+            cost.peak += footprint.scratch
+            cost.largest = max(cost.largest, footprint.largest)
+            cost.preparation.append((ExpertPlan.bankKey, 16 * 1_048_576 + Double(plan.bankBytes)))
+            cost.metal = true
         }
         var views = ColdViews()
         var memo = Set<Expression>()
@@ -228,6 +253,19 @@ struct ColdCosts: Sendable {
             guard stage.name == step.name, let width = a.bytes[step.name], let source = step.inputs.first,
                 let first = a.bytes[source], let macs = a.multiplyAccumulates[step.name]
             else { return nil }
+            if let layer = layers[step.name] {
+                if last != .metal { cost.switches += 1 }
+                last = .metal
+                views.access(source, as: .init(layer.order), bytes: first, rows: rows, backend: .metal)
+                if layer.shared != nil {
+                    views.access(
+                        source, as: .init(layer.order), bytes: first, rows: rows,
+                        backend: layer.split ? .coreMLNeuralEngine : .metal)
+                }
+                views.store(step.name, .rows, backend: .metal)
+                cost.charge(layer, rows: rows, cpu: cpu)
+                continue
+            }
             let generated = path.generated.owner[step.name]
             if generated == nil {
                 let key = Expression(op: step.kernel, inputs: step.inputs, backend: stage.backend)
@@ -246,6 +284,14 @@ struct ColdCosts: Sendable {
             var parallel = cpu
             switch step.kernel {
             case .identity: traffic = 1
+            case .mixture(let layer):
+                let g = try layer.geometry(program.weights)
+                // CPU dispatch groups rows by selected expert. Cold traffic
+                // can touch at most k banks per row, regardless of inventory.
+                traffic = Double(input + width) / 4 + Double(g.routingMACs + g.sharedMACs)
+                    + min(Double(g.packedElements - g.routingMACs), Double(g.sparseMACs) * Double(rows))
+                arithmetic += Double(rows) * Double(layer.routed.count) * log2(Double(layer.routed.count) + 1)
+                cost.host += Double(rows) * Double(g.routingMACs) * (1 - 1 / cpu)
             case .gather: traffic = Double(input + width * 2) / 4
             case .spatial(let window):
                 switch window.operation {
@@ -377,11 +423,14 @@ struct ColdCosts: Sendable {
             }
             minimumUses = max(3, Int(threshold) + 1)
         }
-        return ColdStartEstimate(
+        var estimate = ColdStartEstimate(
             expectedUses: expectedUses, reference: host, whole: whole, splitControl: control, split: split,
             staged: staged,
             splitMargin: split.map { 1 - $0.upperScore / control.score }, minimumUsesForCheck: minimumUses,
             recommendation: recommendation, reason: reason, considered: choices.count, excluded: bills.count - choices.count)
+        let experts = choices.filter { $0.experts != nil }
+        if hold == nil && !experts.isEmpty { estimate.expertCandidates = experts }
+        return estimate
     }
 }
 

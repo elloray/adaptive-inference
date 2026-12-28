@@ -105,7 +105,7 @@ public struct GraphStateSchema: Encodable, Sendable, Equatable {
             case .rotary(let width, _):
                 result.append(Slot(node: step.name, kind: .position, channels: width, attention: nil))
             case .spatial: return nil
-            case .reduce, .function, .gather, .projection, .bias, .silu, .relu, .sigmoid, .softmax, .identity, .unary, .leakyRelu,
+            case .mixture, .reduce, .function, .gather, .projection, .bias, .silu, .relu, .sigmoid, .softmax, .identity, .unary, .leakyRelu,
                 .add, .multiply, .binary, .channel, .concatenate, .mean, .slice, .normalize:
                 // All dependencies are confined to the same row. This list
                 // is exhaustive so a new operator must declare its semantics.

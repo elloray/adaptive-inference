@@ -36,6 +36,8 @@ public struct Dataflow: Sendable {
     public enum Operation: Sendable {
         case input(TensorShape)
         case linear(channels: Int)
+        /// Upper bound when the sparse experts have different widths.
+        case mixture(channels: Int, macsPerRow: Int)
         case gather(channels: Int)
         case convolution(TemporalConvolution, channels: Int)
         case spatial(SpatialWindow)
@@ -83,6 +85,9 @@ public struct Dataflow: Sendable {
             }
             switch operation {
             case .input: throw AdaptiveError("invalid input")
+            case .mixture(let channels, let macs):
+                try require(sources.count == 1 && macs > 0, "invalid mixture shape")
+                return try output(channels)
             case .linear(let channels):
                 try require(sources.count == 1, "linear arity")
                 return try output(channels)

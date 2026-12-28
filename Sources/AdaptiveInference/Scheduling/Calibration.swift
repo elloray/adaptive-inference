@@ -22,10 +22,15 @@ public struct Route: Hashable, Codable, Sendable {
         public let name: String
         public let backend: Backend
         public let variant: String
-        public init(_ name: String, on backend: Backend, variant: String = "default") {
+        /// A second executor shares the input and joins at this stage.
+        public let parallelBackend: Backend?
+        var backends: [Backend] { [backend] + [parallelBackend].compactMap { $0 } }
+
+        public init(_ name: String, on backend: Backend, variant: String = "default", parallelBackend: Backend? = nil) {
             self.name = name
             self.backend = backend
             self.variant = variant
+            self.parallelBackend = parallelBackend
         }
     }
 
@@ -35,10 +40,17 @@ public struct Route: Hashable, Codable, Sendable {
     /// placement. A state owner cannot change between these two schedules.
     public let decodeStages: [Stage]?
     public let additionalBytes: Int
-    public init(_ id: String, stages: [Stage], additionalBytes: Int = 0, decodeStages: [Stage]? = nil) {
+    /// A parallel implementation must also beat its corresponding
+    /// unsplit implementation, even in a graph with a common CPU prefix.
+    public let pairedControl: String?
+    public init(
+        _ id: String, stages: [Stage], additionalBytes: Int = 0, decodeStages: [Stage]? = nil,
+        pairedControl: String? = nil
+    ) {
         self.id = id
         self.stages = stages
         self.decodeStages = decodeStages
+        self.pairedControl = pairedControl
         self.additionalBytes = additionalBytes
     }
 }
@@ -77,6 +89,11 @@ public struct PlanIdentity: Codable, Equatable, Sendable {
             try require(
                 !r.id.isEmpty && !r.stages.isEmpty && r.additionalBytes >= 0
                     && r.stages.allSatisfy { !$0.name.isEmpty && !$0.variant.isEmpty }, "invalid route")
+            if let control = r.pairedControl {
+                try require(
+                    routes.contains { $0.id == control && $0.pairedControl == nil },
+                    "missing independent placement control")
+            }
             if let decode = r.decodeStages {
                 try require(
                     decode.count == r.stages.count && zip(r.stages, decode).allSatisfy {
@@ -325,6 +342,8 @@ public struct Decision: Codable, Sendable {
     public internal(set) var coldStatus: ColdStartStatus? = nil
     /// Generated comparisons on the current host. Never plan evidence.
     public internal(set) var programTrial: ProgramTrial? = nil
+    /// Generated, complete graph comparisons for an expert placement.
+    public internal(set) var expertTrial: ExpertTrial? = nil
     /// The route on a generation receipt describes admission. Committed
     /// changes of state owner follow in execution order.
     public internal(set) var transfers: [ContinuationDecision]? = nil

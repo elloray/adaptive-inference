@@ -79,11 +79,14 @@ public struct Scheduler: Sendable {
     private struct Placement: Hashable, Sendable {
         let roles: [String]
         let devices: [Backend]
+        let parallel: [Backend?]
         init(_ route: Route) {
             roles = route.stages.map(\.name)
             // The same prompt placement can lead into distinct decode
             // implementations. Do not equate them for placement reuse.
-            devices = route.stages.map(\.backend) + (route.decodeStages ?? route.stages).map(\.backend)
+            let stages = route.stages + (route.decodeStages ?? route.stages)
+            devices = stages.map(\.backend)
+            parallel = stages.map(\.parallelBackend)
         }
     }
     private var placements = [String: Placement]()
@@ -271,6 +274,20 @@ public struct Scheduler: Sendable {
                 }
             }
         }
+        // Screen matched controls before hysteresis, local placement reuse
+        // or online probes can promote an unqualified parallel route.
+        var pairs = [String: GraphDecision.ParallelControl]()
+        for route in feasible {
+            guard let control = route.pairedControl,
+                let candidate = options.first(where: { $0.name == route.id }) else { continue }
+            let peer = options.first { $0.name == control }
+            let host = options.first { $0.name == baseline }
+            let comparison = peer.flatMap { GraphDecision.Comparison.evaluate(candidate, against: [$0]) }
+            let base = host.flatMap { GraphDecision.Comparison.evaluate(candidate, against: [$0]) }
+            let evidence = GraphDecision.ParallelControl(unsplit: control, comparison: comparison, reference: base)
+            pairs[route.id] = evidence
+            if !evidence.accepted { options.removeAll { $0.name == route.id } }
+        }
         var screen: GraphScreen?
         if !graphExecutions.isEmpty, !options.isEmpty {
             let warm = !options.contains { groups[$0.name]?.setup == true && !resident.contains($0.name) }
@@ -401,6 +418,7 @@ public struct Scheduler: Sendable {
             switched: switched, estimatedMS: pick.ms, estimatedMJ: goal == objective ? pick.mj : nil)
         if let screen, let execution = graphExecutions[pick.name] {
             decision.graph = screen.receipt(for: execution)
+            if !pairs.isEmpty { decision.graph?.parallelControls = pairs }
         }
         decision.continuationMix = continuationMixes[request]
         return Proposal(decision: decision, key: key, prior: prior, update: update)

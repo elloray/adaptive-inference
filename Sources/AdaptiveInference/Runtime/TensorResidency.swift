@@ -27,6 +27,12 @@ public struct TensorResidency: Sendable, Equatable, Codable {
     /// Command buffers committed by the explicit Metal sequence kernels.
     /// Excludes all opaque framework submissions.
     public internal(set) var sequenceSubmissions = 0
+    public internal(set) var experts: ExpertActivity?
+
+    mutating func recordExperts(_ activity: ExpertActivity) {
+        if experts == nil { experts = ExpertActivity() }
+        experts?.record(activity)
+    }
 
     mutating func record(_ other: Self) {
         uploadedBytes += other.uploadedBytes
@@ -36,6 +42,7 @@ public struct TensorResidency: Sendable, Equatable, Codable {
         crossBackendBytes += other.crossBackendBytes
         fallbackCopyBytes += other.fallbackCopyBytes
         sequenceSubmissions += other.sequenceSubmissions
+        if let more = other.experts { recordExperts(more) }
         if let more = other.handoffs {
             handoffs?.directBytes += more.directBytes
             handoffs?.reorderedBytes += more.reorderedBytes
@@ -257,6 +264,29 @@ struct ActivationStore: Sendable {
         rows.removeValue(forKey: id)
         channels.removeValue(forKey: id)
         producers.removeValue(forKey: id)
+    }
+
+    mutating func dispatch(
+        _ expert: ExpertExecution, input: String, output: String, metal: MetalExecutor,
+        checking weights: [String: Matrix]? = nil
+    ) async throws {
+        let x = try device(input, expert.layer.order, metal: metal, consumer: .metal)
+        if let shared = expert.shared {
+            let view = try device(input, shared.order, metal: metal, consumer: shared.backend)
+            try require(view.buffer === x.buffer, "expert inputs must alias")
+        }
+        let result = try await expert.run(x, metal: metal, checking: weights)
+        let activity = result.activity
+        traffic.recordExperts(activity)
+        traffic.fallbackCopyBytes += activity.copiedJoinBytes
+        if expert.shared != nil { traffic.sharedHandoffs += 1 }
+        if expert.layer.split {
+            traffic.crossBackendBytes += result.value.bytes
+            traffic.handoffs?.crossings += 1
+            traffic.handoffs?.directBytes += activity.directJoinBytes
+            traffic.handoffs?.copiedBytes += activity.copiedJoinBytes
+        }
+        store(output, result.value, producer: .metal)
     }
 
     mutating func dispatch(_ executable: RegionExecutable, region: TensorRegion, metal: MetalExecutor?) async throws {

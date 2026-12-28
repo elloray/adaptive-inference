@@ -62,6 +62,7 @@ public struct TensorGraph: Workload {
     private struct Schedule: Sendable {
         enum Action: Sendable {
             case native(Expression)
+            case expert
             case generated(Int, GeneratedBlock)
             case supplied(Region)
             case fused(ProjectionGroup)
@@ -72,12 +73,14 @@ public struct TensorGraph: Workload {
 
         init(
             _ steps: [Step], gpu: Set<String>, generated: GeneratedPath?,
-            supplied: Region?, groups: [String: ProjectionGroup]
+            supplied: Region?, groups: [String: ProjectionGroup], expertNames: Set<String>
         ) {
             var instructions = [(Int, Action)]()
             var readers = [Expression: Int]()
             for (index, step) in steps.enumerated() {
-                if let generated, let slot = generated.owner[step.name] {
+                if expertNames.contains(step.name) {
+                    instructions.append((index, .expert))
+                } else if let generated, let slot = generated.owner[step.name] {
                     let block = generated.blocks[slot]
                     if step.name == block.region.output { instructions.append((index, .generated(slot, block))) }
                 } else if let supplied, supplied.hidden.contains(step.name) || supplied.output == step.name {
@@ -104,6 +107,7 @@ public struct TensorGraph: Workload {
         let pointwise: Bool
         let region: Region?
         let generated: GeneratedPath?
+        let experts: ExpertPlan?
         let fused: Bool
         let attention: AttentionLayout
         let peakHeads: Int
@@ -114,12 +118,13 @@ public struct TensorGraph: Workload {
     public let resident: Set<String>
     public let program: TensorProgram
     private let compiled: RegionCache
+    let expertCache: ExpertCache?
     public let graph: Dataflow
     public var graphExecutions: [String: GraphExecution] {
         // The first stage describes the input binding. It is not a CPU
         // operation. Packing and returning results are part of the timings.
         Dictionary(uniqueKeysWithValues: identity.routes.map { route in
-            let devices = Set(route.stages.dropFirst().map(\.backend))
+            let devices = Set(route.stages.dropFirst().flatMap(\.backends))
             return (route.id, devices.count > 1 ? GraphExecution.mixed : .whole)
         })
     }
@@ -185,14 +190,18 @@ public struct TensorGraph: Workload {
         var placements = [String: Placement]()
         func register(
             _ id: String, gpu: Set<String>, pointwise: Bool = false, region: Region? = nil,
-            fused: Bool = false, attention: AttentionLayout = .streamed, generated: GeneratedPath? = nil
+            fused: Bool = false, attention: AttentionLayout = .streamed, generated: GeneratedPath? = nil,
+            experts: ExpertPlan? = nil
         ) throws {
             guard placements[id] == nil else { throw AdaptiveError("duplicate placement \(id)") }
             if placements.count >= maxPlacements { return }
+            let layers = Dictionary(uniqueKeysWithValues: (experts?.layers ?? []).map { ($0.name, $0) })
             var stages = [Route.Stage]()
             var peak = 0
             for node in nodes {
-                if let generated, let slot = generated.owner[node.name] {
+                if let layer = layers[node.name] {
+                    stages.append(layer.stage)
+                } else if let generated, let slot = generated.owner[node.name] {
                     let block = generated.blocks[slot]
                     stages.append(.init(node.name, on: block.target.backend, variant: block.id))
                 } else if let region, region.hidden.contains(node.name) || region.output == node.name {
@@ -222,13 +231,19 @@ public struct TensorGraph: Workload {
             let cuts = try graph.cuts(
                 for: Dictionary(uniqueKeysWithValues: stages.map { ($0.name, $0.backend) }))
             let schedule = Schedule(
-                steps, gpu: gpu, generated: generated, supplied: region, groups: fused ? projections : [:])
+                steps, gpu: gpu, generated: generated, supplied: region, groups: fused ? projections : [:],
+                expertNames: Set(layers.keys))
+            let extra = layers.values.filter(\.split).count * 2
             placements[id] = Placement(
                 schedule: schedule,
-                gpu: gpu, cuts: cuts.count, pointwise: pointwise, region: region, generated: generated,
+                gpu: gpu, cuts: cuts.count + extra, pointwise: pointwise, region: region, generated: generated,
+                experts: experts,
                 fused: fused, attention: attention, peakHeads: peak)
             let parameters = generated?.blocks.reduce(0) { $0 + $1.weightBytes } ?? 0
-            candidates.append(Route(id, stages: stages, additionalBytes: parameters))
+            let control = experts?.mode == .parallel ? ExpertPlan.Mode.gpu.rawValue : nil
+            candidates.append(Route(
+                id, stages: stages, additionalBytes: parameters + (experts?.parameterBytes ?? 0),
+                pairedControl: control))
         }
         try register("host", gpu: [])
         for variant in variants {
@@ -237,6 +252,19 @@ public struct TensorGraph: Workload {
             let remaining = Set(linear).subtracting(region.hidden).subtracting([region.output])
             if !remaining.isEmpty && metal != nil {
                 try register(variant.id + "/mps", gpu: remaining, region: region)
+            }
+        }
+        if program.expertWorkspace != nil, placements.count < maxPlacements,
+            let gpu = try ExpertPlan(program, mode: .gpu, metal: metal, hardware: hardware)
+        {
+            let context = generateRegions ? program.expertContext() : .empty
+            try register(gpu.mode.rawValue, gpu: [], generated: context, experts: gpu)
+            if placements.count < maxPlacements,
+                let split = try ExpertPlan(program, mode: .parallel, metal: metal, hardware: hardware)
+            {
+                try register(
+                    split.mode.rawValue, gpu: [], generated: split.negotiate(context, program: program),
+                    experts: split)
             }
         }
         if !linear.isEmpty {
@@ -289,6 +317,7 @@ public struct TensorGraph: Workload {
             revision: "tensor-graph-v9", routes: candidates, hardware: hardware)
         resident = Set(placements.compactMap { $0.value.generated == nil ? $0.key : nil })
         compiled = try RegionCache()
+        expertCache = placements.values.contains(where: { $0.experts != nil }) ? try ExpertCache() : nil
         self.placements = placements
     }
 
@@ -332,6 +361,9 @@ public struct TensorGraph: Workload {
         guard program.rows == nil || program.rows == rows, rows <= (program.positionLimit ?? Int.max),
             let host = p.attention.scores(rows: rows, heads: p.peakHeads, limit: maxScoreElements)
         else { return nil }
+        if let plan = p.experts, (try? plan.footprint(rows: rows, hardware: identity.hardware)) == nil {
+            return nil
+        }
         guard let path = p.generated else { return host }
         // A tile contains every key and a bounded query range for every head.
         // This is a logical score limit, not a bound on the driver's allocations.
@@ -354,7 +386,7 @@ public struct TensorGraph: Workload {
 
     public func residentRoutes(for request: RequestClass) async -> Set<String> {
         guard let rows = request.shape.first else { return resident }
-        let warm = await compiled.resident(rows: rows)
+        let warm = await residentBlocks(rows: rows)
         return residentRoutes(readyBlocks: warm)
     }
 
@@ -363,6 +395,7 @@ public struct TensorGraph: Workload {
             guard let path = placement.generated, path.blocks.allSatisfy({ warm.contains($0.id) }) else {
                 return nil
             }
+            if let plan = placement.experts, !plan.keys.isSubset(of: warm) { return nil }
             return id
         })
     }
@@ -374,26 +407,55 @@ public struct TensorGraph: Workload {
     public func bind(_ request: RequestClass, route: String, resources: Resources) async throws
         -> BoundRoute<Matrix, Output>
     {
+        try await bind(request, route: route, resources: resources, checkingExperts: false)
+    }
+
+    func bind(
+        _ request: RequestClass, route: String, resources: Resources, checkingExperts: Bool
+    ) async throws -> BoundRoute<Matrix, Output> {
         guard let count = scores(request, on: route) else { throw AdmissionFailure.unavailable }
         // Every native operation preserves rows. These bytes exclude weights
         // and private driver allocations, and are a logical admission floor.
         let rows = request.shape[0]
         guard liveBytesPerRow <= resources.available / rows else { throw AdmissionFailure.insufficientMemory }
-        let remaining = resources.available - liveBytesPerRow * rows
+        var remaining = resources.available - liveBytesPerRow * rows
+        if let workspace = program.expertWorkspace, placements[route]?.experts == nil || checkingExperts {
+            let bytes = try workspace.bytes(rows)
+            guard bytes <= remaining else { throw AdmissionFailure.insufficientMemory }
+            remaining -= bytes
+        }
         guard count <= remaining / 4 else { throw AdmissionFailure.insufficientMemory }
         if let path = placements[route]?.generated {
             let bytes = path.blocks.reduce(0) { $0 + $1.weightBytes }
             // Charge parameters and two boundary copies in addition to the live tensors.
-            let free = remaining - count * 4
-            guard bytes <= free, rows <= (free - bytes) / 8 / path.maxWidth else {
+            var free = remaining - count * 4
+            let plan = placements[route]?.experts
+            if let plan {
+                if plan.mode == .parallel && !resources.permitsExploration(on: identity.hardware) {
+                    throw AdmissionFailure.unavailable
+                }
+                let footprint = try plan.footprint(rows: rows, hardware: identity.hardware)
+                guard plan.parameterBytes + footprint.scratch <= free else {
+                    throw AdmissionFailure.insufficientMemory
+                }
+                free -= plan.parameterBytes + footprint.scratch
+            }
+            guard bytes <= free, path.maxWidth == 0 || rows <= (free - bytes) / 8 / path.maxWidth else {
                 throw AdmissionFailure.insufficientMemory
             }
             do {
                 let prepared = try await compiled.prepare(path, rows: rows, metal: metal)
-                return BoundRoute(reportingSetupMS: prepared.setupMS) { input in
+                let experts: (layers: [String: ExpertExecution], setupMS: Double)
+                if let plan {
+                    guard let expertCache, let metal else { throw AdmissionFailure.unavailable }
+                    experts = try await expertCache.prepare(
+                        plan, rows: rows, regions: compiled, metal: metal, weights: weights)
+                } else { experts = ([:], 0) }
+                return BoundRoute(reportingSetupMS: prepared.setupMS + experts.setupMS) { input in
                     try require(input.rows == rows, "wrong region specialization")
                     let result = try await self.evaluate(
-                        input, route: route, profile: false, executions: prepared.blocks).output
+                        input, route: route, profile: false, executions: prepared.blocks,
+                        experts: experts.layers, checkingExperts: checkingExperts).output
                     return (result, result.residency)
                 }
             } catch let failure as AdmissionFailure {
@@ -463,7 +525,8 @@ public struct TensorGraph: Workload {
     }
 
     private func evaluate(
-        _ input: Matrix, route: String, profile: Bool, executions: [RegionExecutable] = []
+        _ input: Matrix, route: String, profile: Bool, executions: [RegionExecutable] = [],
+        experts: [String: ExpertExecution] = [:], checkingExperts: Bool = false
     ) async throws -> (
         output: Output, times: [String: Double]
     ) {
@@ -482,6 +545,16 @@ public struct TensorGraph: Workload {
             let step = steps[index]
             let expression: Expression
             switch action {
+            case .expert:
+                guard let expert = experts[step.name], let source = step.inputs.first, let metal else {
+                    throw AdaptiveError("unbound expert stage")
+                }
+                try await values.dispatch(
+                    expert, input: source, output: step.name, metal: metal,
+                    checking: checkingExperts ? weights : nil)
+                fusedGroups += expert.layer.shared?.fusedGroups ?? 0
+                if graph.lastUse[source] == index + 1 { values.release(source) }
+                continue
             case .generated(let slot, let block):
                 let region = block.region
                 try await values.dispatch(executions[slot], region: region, metal: metal)
@@ -576,11 +649,18 @@ extension TensorGraph {
             else { return nil }
             let path = p.generated ?? .empty
             guard RegionCache.canRetain(path) else { return nil }
-            return ColdLayout(route: route, generated: path, scoreBytes: scratch * 4)
+            if let plan = p.experts, !RegionCache.canRetain(GeneratedPath(path.blocks + plan.shared.blocks)) {
+                return nil
+            }
+            return ColdLayout(route: route, generated: path, scoreBytes: scratch * 4, experts: p.experts)
         }
     }
 
-    func residentBlocks(rows: Int) async -> Set<String> { await compiled.resident(rows: rows) }
+    func residentBlocks(rows: Int) async -> Set<String> {
+        var result = await compiled.resident(rows: rows)
+        if let expertCache, await expertCache.ready() { result.insert(ExpertPlan.bankKey) }
+        return result
+    }
 
     /// Does not compile, execute, access user tensors or install a plan.
     /// The estimate includes admission costs at the current residency.

@@ -10,13 +10,14 @@ struct StreamCompiler: Sendable {
         let route: Route
         let residentRows: Bool
         let layout: SequenceLayout
+        let experts: StreamExperts?
 
         // On a two-phase route immutable prompt regions are skipped during
         // decode. All other nodes execute on the original state owner.
-        var promptOnlyRegions: Bool { route.decodeStages != nil }
+        var promptOnlyRegions: Bool { route.decodeStages != nil && experts == nil }
 
         func accepts(_ key: RequestClass) -> Bool {
-            !promptOnlyRegions || key.expectedSteps > 0 || key.phase == StreamCompiler.openPhase
+            route.decodeStages == nil || key.expectedSteps > 0 || key.phase == StreamCompiler.openPhase
         }
     }
 
@@ -39,12 +40,13 @@ struct StreamCompiler: Sendable {
     }
     private let metalCache: PreparationPool<Bool, PreparedKernels>
     private let cache: RegionCache
+    private let expertCache: ExpertCache?
     let rowAnalysis: Dataflow.Analysis
     private var liveBytesPerRow: Int { rowAnalysis.peakBytes }
 
     init(
         program: TensorProgram, schema: GraphStateSchema, maxRows: Int, budget: MemoryBudget,
-        metal: MetalExecutor?, allowANE: Bool, chunkLimit: Int = 2048
+        metal: MetalExecutor?, allowANE: Bool, chunkLimit: Int = 2048, expertCache: ExpertCache? = nil
     ) throws {
         self.program = program
         self.schema = schema
@@ -72,9 +74,11 @@ struct StreamCompiler: Sendable {
         var routes = [Route]()
         func register(
             _ id: String, _ path: GeneratedPath, _ storage: GraphStateSchema.Storage,
-            residentRows: Bool = false, promptOnlyRegions: Bool = false, layout: SequenceLayout = .rows
+            residentRows: Bool = false, promptOnlyRegions: Bool = false, layout: SequenceLayout = .rows,
+            experts: StreamExperts? = nil
         ) throws {
-            func stage(_ step: TensorProgram.Step, regions: Bool) -> Route.Stage {
+            func stage(_ step: TensorProgram.Step, regions: Bool, decoding: Bool = false) -> Route.Stage {
+                if let stage = experts?.stage(step.name, decoding: decoding) { return stage }
                 if regions, let i = path.owner[step.name] {
                     let block = path.blocks[i]
                     return .init(step.name, on: block.target.backend, variant: block.id)
@@ -86,7 +90,8 @@ struct StreamCompiler: Sendable {
             }
             let input = Route.Stage("input", on: .accelerate)
             let stages = [input] + program.steps.map { stage($0, regions: true) }
-            let decode = promptOnlyRegions ? [input] + program.steps.map { stage($0, regions: false) } : nil
+            let decode = promptOnlyRegions || experts?.changes == true
+                ? [input] + program.steps.map { stage($0, regions: !promptOnlyRegions, decoding: true) } : nil
             func validate(_ schedule: [Route.Stage]) throws {
                 _ = try program.graph.cuts(for: Dictionary(uniqueKeysWithValues: schedule.map { ($0.name, $0.backend) }))
             }
@@ -100,10 +105,11 @@ struct StreamCompiler: Sendable {
             let immutable = residentRows
                 ? program.weights.values.reduce(0) { $0 + $1.elements.count * 4 }
                 : (storage == .privateMetal ? filterBytes : 0)
-            let bytes = path.blocks.reduce(immutable) { $0 + $1.weightBytes }
-            let route = Route(id, stages: stages, additionalBytes: bytes, decodeStages: decode)
+            let bytes = path.blocks.reduce(immutable) { $0 + $1.weightBytes } + (experts?.prompt.parameterBytes ?? 0)
+            let route = Route(
+                id, stages: stages, additionalBytes: bytes, decodeStages: decode, pairedControl: experts?.control)
             placements[id] = Placement(
-                path: path, storage: storage, route: route, residentRows: residentRows, layout: layout)
+                path: path, storage: storage, route: route, residentRows: residentRows, layout: layout, experts: experts)
             if id != "host" { routes.append(route) }
         }
         try register("host", GeneratedPath([]), .pagedCPU)
@@ -125,6 +131,25 @@ struct StreamCompiler: Sendable {
             let gpu = program.streamingPath(on: .metal)
             if canUseMetal {
                 try register("sequence/metal", gpu, .privateMetal)
+                if program.expertWorkspace != nil {
+                    let hardware = HardwareProfile.current()
+                    if let allGPU = try ExpertPlan(program, mode: .gpu, metal: metal, hardware: hardware) {
+                        func offer(_ prompt: ExpertPlan, _ decode: ExpertPlan) throws {
+                            let experts = StreamExperts(prompt: prompt, decode: decode, hardware: hardware)
+                            let context = prompt.negotiate(gpu, program: program)
+                            let layout = SequenceLayout(
+                                program: program, path: context, splitExperts: prompt.splitNames)
+                            try register(experts.id, context, .privateMetal, layout: layout, experts: experts)
+                        }
+                        try offer(allGPU, allGPU)
+                        if allowANE,
+                            let split = try ExpertPlan(program, mode: .parallel, metal: metal, hardware: hardware)
+                        {
+                            try offer(split, split)
+                            try offer(split, allGPU)
+                        }
+                    }
+                }
                 if canKeepRows {
                     try register("sequence/resident-metal", GeneratedPath([]), .privateMetal, residentRows: true)
                 }
@@ -167,6 +192,9 @@ struct StreamCompiler: Sendable {
                 if fused.id != ane.id { try offer("fused-ane", fused) }
             }
         }
+        if placements.values.contains(where: { $0.experts != nil }) {
+            self.expertCache = try expertCache ?? ExpertCache()
+        } else { self.expertCache = nil }
         self.placements = placements
         self.routes = routes
         cache = try RegionCache(grouped: true)
@@ -227,6 +255,7 @@ struct StreamCompiler: Sendable {
                 result.insert(Self.specialization(id, rows: rows))
             }
         }
+        if let expertCache, await expertCache.ready() { result.insert(ExpertPlan.bankKey) }
         for resident in [true, false] {
             if await metalCache.ready(resident) { result.insert(Self.kernels(resident)) }
         }
@@ -241,11 +270,19 @@ struct StreamCompiler: Sendable {
         let decoding = key.expectedSteps > 0 || key.phase == Self.openPhase
         var full = prompt
         if decoding && !shapes.contains(1) { full.formIntersection(await cache.resident(rows: 1)) }
+        var ready = Set<String>()
+        if expertCache != nil { ready = await readyComponents(key) }
         var result: Set<String> = [Self.recompute]
         let kernels = await metalCache.ready(false)
         let residentRows = await metalCache.ready(true)
         for (id, p) in placements where p.accepts(key) {
             if p.storage == .privateMetal && !(p.residentRows ? residentRows : kernels) { continue }
+            if let experts = p.experts {
+                let items = experts.items(promptRows: key.shape[0], chunk: chunkRows, decoding: decoding)
+                guard ready.contains(ExpertPlan.bankKey),
+                    items.allSatisfy({ $0.plan.shared.blocks.isEmpty || ready.contains($0.regionKey) })
+                else { continue }
+            }
             let warm = p.promptOnlyRegions ? prompt : full
             if p.path.blocks.isEmpty || warm.contains(p.path.id) { result.insert(id) }
         }
@@ -258,6 +295,7 @@ struct StreamCompiler: Sendable {
         let placement: Placement
         let shapes: [Int]
         let capacity, stateBytes, kvBytes, largestSlot, batchBytes, stepBytes, peak, stateHeadroom: Int
+        let expertItems: [StreamExperts.Item]
     }
 
     // One admission calculation for forecasting and binding. There is no
@@ -281,7 +319,34 @@ struct StreamCompiler: Sendable {
         guard immutable <= remaining, parameters <= (remaining - immutable) / shapes.count else {
             throw AdmissionFailure.insufficientMemory
         }
-        let workspace = remaining - immutable - parameters * shapes.count
+        var workspace = remaining - immutable - parameters * shapes.count
+        var expertItems = [StreamExperts.Item]()
+        var expertStep = 0
+        if let experts = placement.experts {
+            if experts.prompt.mode == .parallel && !resources.permitsExploration(on: experts.hardware) {
+                throw AdmissionFailure.unavailable
+            }
+            expertItems = experts.items(promptRows: rows, chunk: chunkRows, decoding: capacity > rows)
+            var peak = 0
+            for (index, item) in expertItems.enumerated() {
+                // The route already accounts for the bank and first dense model.
+                if index > 0 {
+                    guard item.denseBytes <= workspace else { throw AdmissionFailure.insufficientMemory }
+                    workspace -= item.denseBytes
+                }
+                let bytes = try item.plan.footprint(rows: item.key.rows, hardware: experts.hardware)
+                peak = max(peak, bytes.scratch)
+                if item.key.rows == 1 && item.key.mode == experts.decode.mode { expertStep = bytes.scratch }
+            }
+            guard peak <= workspace else { throw AdmissionFailure.insufficientMemory }
+            workspace -= peak
+        }
+        if placement.experts == nil, let cpu = program.expertWorkspace {
+            let peak = try cpu.bytes(shapes[0])
+            guard peak <= workspace else { throw AdmissionFailure.insufficientMemory }
+            workspace -= peak
+            expertStep = try cpu.bytes(1)
+        }
         // Only a closed request holds all continuation rows at once.
         // A lazy embedding source never materializes the entire prompt.
         let inputRows: Int, outputRows: Int
@@ -321,17 +386,18 @@ struct StreamCompiler: Sendable {
         // encoded resources up to the next fence. Use only remaining headroom
         // to batch work, especially for single-token and small-width graphs.
         let batchBytes = placement.storage == .privateMetal ? min(16 << 20, stateHeadroom - bytes) : 0
-        let stepBytes = outputScratch + (program.inputWidth + out) * 4 + liveBytesPerRow * views + batchBytes
+        let stepBytes = outputScratch + (program.inputWidth + out) * 4 + liveBytesPerRow * views + batchBytes + expertStep
         return Footprint(
             placement: placement, shapes: shapes, capacity: admitted, stateBytes: bytes,
             kvBytes: state.kv, largestSlot: state.largest, batchBytes: batchBytes, stepBytes: stepBytes,
-            peak: resources.available - stateHeadroom + bytes + batchBytes, stateHeadroom: stateHeadroom)
+            peak: resources.available - stateHeadroom + bytes + batchBytes, stateHeadroom: stateHeadroom,
+            expertItems: expertItems)
     }
 
     func bind(
         _ key: RequestClass, route: String, capacity: Int, resources: Resources,
         interface: Interface = .session, outputScratch: Int = 0, allowGrowth: Bool = false,
-        continuingTo limit: Int? = nil
+        continuingTo limit: Int? = nil, checkingExperts: Bool = false
     ) async throws -> StreamBinding {
         if let limit {
             guard !allowGrowth, key.phase == Self.openPhase, interface != .closed,
@@ -342,6 +408,11 @@ struct StreamCompiler: Sendable {
             interface: interface, outputScratch: outputScratch, allowGrowth: allowGrowth)
         let placement = plan.placement, shapes = plan.shapes, admitted = plan.capacity
         let path = placement.path, rows = key.shape[0]
+        if checkingExperts, let cpu = program.expertWorkspace, placement.experts != nil {
+            guard try cpu.bytes(shapes[0]) <= resources.available - plan.peak else {
+                throw AdmissionFailure.insufficientMemory
+            }
+        }
         do {
             try Task.checkCancellation()
             var setup = 0.0
@@ -364,13 +435,22 @@ struct StreamCompiler: Sendable {
                 prepared[n] = item.blocks
                 setup += item.setupMS
             }
+            var experts = [StreamExperts.Key: [String: ExpertExecution]]()
+            for item in plan.expertItems {
+                guard let expertCache, let metal else { throw AdmissionFailure.unavailable }
+                let compiled = try await expertCache.prepare(
+                    item.plan, rows: item.key.rows, regions: cache, metal: metal,
+                    weights: program.weights, includeBankSetup: experts.isEmpty)
+                experts[item.key] = compiled.layers
+                setup += compiled.setupMS
+            }
             return StreamBinding(
                 owner: owner, program: program, schema: schema, budget: budget, metal: metal, kernels: kernels,
                 placement: placement, capacity: admitted, growthLimit: limit ?? (allowGrowth ? maxRows : admitted),
                 promptRows: rows, bytes: plan.stateBytes, interface: interface, outputScratch: outputScratch,
                 setupMS: setup,
                 chunkRows: shapes[0], commandBudget: plan.batchBytes, stepBytes: plan.stepBytes,
-                prepared: prepared)
+                prepared: prepared, experts: experts, checkingExperts: checkingExperts)
         } catch is CancellationError {
             throw CancellationError()
         } catch let failure as AdmissionFailure {
@@ -396,6 +476,8 @@ struct StreamBinding: Sendable {
     let setupMS: Double
     let chunkRows, commandBudget, stepBytes: Int
     let prepared: [Int: [RegionExecutable]]
+    let experts: [StreamExperts.Key: [String: ExpertExecution]]
+    let checkingExperts: Bool
 
     func makeState() throws -> StreamState { try StreamState(self) }
 }

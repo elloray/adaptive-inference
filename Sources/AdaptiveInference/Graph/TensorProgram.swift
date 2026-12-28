@@ -17,6 +17,7 @@ public struct TensorProgram: Sendable {
             case bias(String)
             case convolution(TemporalConvolution, weight: String)
             case recurrent(RecurrentLayer)
+            case mixture(MixtureOfExperts)
             case silu, relu, sigmoid, softmax, identity
             case unary(Unary)
             case leakyRelu(alpha: Float)
@@ -40,6 +41,7 @@ public struct TensorProgram: Sendable {
                 case .gather(let id), .projection(let id), .bias(let id), .channel(_, let id, _), .convolution(_, let id): [id]
                 case .spatial(let window): window.parameters
                 case .recurrent(let layer): layer.parameters
+                case .mixture(let layer): layer.parameters
                 case .rotaryTable(let t): [t.cosine, t.sine]
                 case .normalize(_, let gain, let bias, _): [gain] + (bias.map { [$0] } ?? [])
                 default: []
@@ -49,6 +51,7 @@ public struct TensorProgram: Sendable {
             public var operation: String {
                 switch self {
                 case .projection: "projection"
+                case .mixture: "moe"
                 case .gather: "gather"
                 case .bias: "bias"
                 case .convolution: "conv1d"
@@ -111,6 +114,7 @@ public struct TensorProgram: Sendable {
     public let weights: [String: Matrix]
     public let graph: Dataflow
     public let stateSchema: GraphStateSchema?
+    let expertWorkspace: ExpertWorkspace?
     public let positionLimit: Int?
     public let managedPositions: [String]
     public let digest: String
@@ -209,6 +213,7 @@ public struct TensorProgram: Sendable {
         self.channelsFirst = channelsFirst
         self.outputChannelsFirst = outputChannelsFirst
         self.steps = ordered
+        expertWorkspace = try ExpertWorkspace(ordered, weights: weights)
         self.weights = weights.filter { used.contains($0.key) }
         let rotations = ordered.compactMap { step -> RotaryTable? in
             if case .rotaryTable(let table) = step.kernel { return table }
