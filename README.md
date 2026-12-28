@@ -43,7 +43,7 @@ See [tensor calls and streams](docs/API.md#tensor-calls-and-streams).
 | [Core ML specification, package or compiled model](docs/STREAMING.md#core-ml-models) | `call(FunctionInput("main", tensors))`, `coreMLSession()` | Default function with array features, system-owned state and whole-model compute-unit choices |
 | Stateless `.aimodel` | `call(FunctionInput)` | Function and shape, optional discovery of equivalent chains, Core AI preferences |
 | Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
-| [Stateful Core AI program](docs/STREAMING.md#opaque-core-ai-assets) | `nativeSession()`, `sequenceSession()`, `call(.recurrent(prefill:decode:))` | Bind native state or declared feedback to one loaded program. Qualify an entire declared sequence by shape and length |
+| [Stateful Core AI program](docs/STREAMING.md#opaque-core-ai-assets) | `stream()`, `nativeSession()`, `sequenceSession()`, `call(.recurrent(prefill:decode:))` | Qualify a whole sequence or a compatible change of program between completed interactive steps |
 | [ONNX subset, editable JSON and graph-bearing Safetensors](docs/EDITABLE.md) | `call(FunctionInput)`, [`session()`](docs/STREAMING.md) | Typed Swift graph, inferred KV and recurrent state, generated CPU, Metal, MPSGraph and Core ML candidates |
 | Swift `TensorProgram` or `TensorGraph` | `Adaptive.load(model: program)` or `Engine.run(Matrix)` | Same region search, plus optional prebuilt Core AI variants for `TensorGraph` |
 | [Dense Qwen2, Qwen3, Llama or Mistral](docs/API.md#text) | `generate(Prompt)` | Shared causal graph, full and sliding KV, recomputation, fused projections and compatible device routes |
@@ -123,10 +123,10 @@ output. A receipt still contains timing, shape, route and machine class.
 4. In dynamic mode the scheduler can respond to resource changes, admission
    failures and sustained observed regressions. For mixed shapes it can
    [keep devices in use](docs/API.md#consecutive-requests-with-different-shapes)
-   when a qualified resident option is competitive. An interactive Core AI
-   session keeps its original owner. Eligible [open KV streams](docs/STREAMING.md#adapting-to-an-unknown-horizon)
-   may transfer state between completed steps. An explicit device failure
-   is surfaced to the caller.
+   when a qualified resident option is competitive. Eligible [editable streams](docs/STREAMING.md#adapting-to-an-unknown-horizon)
+   and [Core AI sessions](docs/STREAMING.md#changing-the-owner-of-a-core-ai-session)
+   can transfer state between completed steps after a separate round-trip
+   comparison. An explicit device failure is surfaced to the caller.
    Workload adapters can separate extra completed work from slower service.
    [Live energy feedback](docs/API.md#when-a-power-sample-spans-many-requests)
    accepts a reliable cumulative meter, or a chip-power reader for sustained
@@ -139,9 +139,10 @@ for a deadline-sensitive load. Without samples the first call uses the
 reference. Visible graphs can then use the [cold-start policy](docs/EDITABLE.md#placement-without-a-timing-plan).
 [Sequence forecasts](docs/STREAMING.md#forecasting-a-fresh-sequence) include
 state residency, phase-specific transfers and synchronization. For eligible
-[Core AI functions](docs/STREAMING.md#program-selection-without-samples),
-repeated calls can trigger a bounded comparison of device preferences on
-generated inputs. These checks can delay the triggering call. Disabled
+[Core AI functions and families](docs/STREAMING.md#program-selection-without-samples),
+repeated calls can trigger a bounded comparison on generated inputs. The
+engine can use observed output dimensions and [declared integer domains](docs/STREAMING.md#providing-safe-input-domains)
+without replaying application data. These checks can delay the triggering call. Disabled
 learning skips these checks and automatic calibration.
 Recording real requests requires explicit application opt-in. The CLI
 never records requests for learning. An application can also supply its

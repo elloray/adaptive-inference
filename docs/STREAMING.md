@@ -17,8 +17,8 @@ resolve the public interface. The entries below provide additional control.
 | Native Swift `TensorProgram` | `Adaptive.load(model: program)`, then `engine.session()` or `engine.run(.sequence(...))` | Same compiler and budget as file import |
 | Dense language model | `generate(Prompt)` | New decoder state for each prompt |
 | [Core ML model with state](#core-ml-models) | `call(.recurrent(prefill:decode:))` or `coreMLSession()` | A separate `MLState` for the full request or interactive stream |
-| Core AI asset with declared mutable buffers | `nativeSession(startingAt:)`, then `call` | One zero-initialized state bound to its loaded program |
-| Core AI asset with `adaptive.sequence` | `call(.recurrent(prefill:decode:))` or `sequenceSession()` | One qualified preference for a closed request, or one pinned program for an interactive session |
+| Core AI asset with native mutable buffers | `stream()` or `nativeSession(startingAt:)`, then named `call` | Per-session native arrays, with independent qualification for a change of owner |
+| Core AI asset with `adaptive.sequence` | `call(.recurrent(prefill:decode:))` or `sequenceSession()` | One program per closed request, or a separately qualified interactive session |
 | Core AI functions with an application-supplied feedback ABI | `sequenceSession(contract)` | Application declares the feedback mapping and step limit |
 
 Ordinary `forward` evaluates all supplied rows from an empty history.
@@ -193,8 +193,9 @@ let result = try await engine.run(request)
   whole prompt or one continuation row. A new prefill replaces the old
   request only after success, so both reservations may briefly coexist.
   Use `reset()` first to release the old request when space is limited.
-- Each write completes on one owner. Only an eligible open KV stream can
-  [transfer ownership](#adapting-to-an-unknown-horizon) between completed writes.
+- Each write completes on one owner. Eligible [editable streams](#adapting-to-an-unknown-horizon)
+  and [Core AI sessions](#changing-the-owner-of-a-core-ai-session) can
+  transfer ownership between completed writes.
   Interleaving different sessions is supported. Overlapping calls on one
   session fail admission. Invalid inputs are rejected before mutation.
   Failed partial writes require a fresh prefill. The engine cannot replay
@@ -291,15 +292,16 @@ precedence and honors explicit modes and learning settings.
 - **Opaque programs.** [ProgramCosts](../Sources/AdaptiveInference/Scheduling/ProgramCosts.swift)
   uses public descriptors. It separates native state, old and new feedback,
   read-only retained outputs, external bindings and visible response retention.
-  `boundaryOnly` excludes hidden compute, driver scratch and dynamic output
-  extents. A declared composition can expose additional submissions and
+  `boundaryOnly` excludes hidden compute and driver scratch. A first estimate
+  leaves dynamic output sizes unknown. Later decisions can include observed
+  public extents for the exact input class. A declared composition can expose additional submissions and
   preference changes under `unqualified`. No speculative preferences are
   opened for this calculation. Descriptor equality alone cannot qualify
   an alternate implementation. A family uses its declared reference.
   `nativeSession().stateCost` and `sequenceSession().stateCost` describe
-  the pinned owner. `NativeGraphSession.estimatePlacement(for:)` prices
+  the current owner. `NativeGraphSession.estimatePlacement(for:)` prices
   a fresh start and `SequenceSession.estimatePlacement(expectedSteps:)`
-  prices a complete sequence. Replacement needs space
+  prices a complete sequence on the reference program. Replacement needs space
   for both prompts until publication.
 
 The coefficients are uncalibrated. All values are structural estimates.
@@ -334,15 +336,19 @@ application sample collection keep their existing behavior.
   projected cost as the live prefix grows. Estimated remaining savings
   must exceed 1.5 times the estimated move cost. The latter includes a
   direction-specific measured copy and fence, adjusted for live bytes
-  and previous transfers, plus the outbound comparison cost amortized
+  and previous transfers. Charge any excess time for the first resumed step
+  over the target's usual step once (`resumeOverheadMS`). Add the outbound
+  comparison cost amortized
   over completed requests weighted by the recent fraction reaching this
   decision point. The length window does not cap the reuse count.
-  Only batch-one FP32 KV with an optional absolute position can move.
-  Reserve both owners and staging together. Copy occupied K and V planes,
-  preserve wrapped slots and the absolute cursor, and publish the target
-  after the fence. A failed transfer leaves the source usable. Failed
-  model writes are never replayed. Recurrent, convolutional and opaque
-  native states stay with their owners.
+  The [FP32 transfer](../Sources/AdaptiveInference/State/KVTransfer.swift)
+  covers all live slots in one batch-one stream. Copy occupied K and V
+  planes, cumulative sums, RNN/GRU hidden vectors, LSTM hidden and cell
+  vectors and the live causal convolution suffix. A chronological suffix
+  can require two blits across the ring boundary. Preserve the absolute
+  cursor. Reserve both owners and staging together, then publish only after
+  the fence. A failed transfer leaves the source usable. Failed writes are
+  never replayed. A cursor alone needs no transfer.
 - **Feedback.** A session may move out once and return once. A return or
   two successive outbound runs saving at most 3% after transfer suspend
   further outbound moves for that class. These comparisons use observed
@@ -360,34 +366,180 @@ End-to-end latency includes that work.
 
 ## Program selection without samples
 
-On a dynamic `Adaptive.load(model: url)` with the default bundled learning
-policy, no plan and no samples, an eligible `.aimodel` starts on its
-reference preference. After three completed reference observations for an
-exact request class, a later call may pay for specialization and four
-paired, rotating comparisons on synthetic inputs. This is separate from
-the read-only descriptor estimate and does not install a plan.
+A dynamic `Adaptive.load(model: url)` with the default bundled learning
+policy, no plan and no samples starts on the reference preference. After
+three completed reference observations for an exact class, a later call
+can pay for specialization and four rotating comparisons on synthetic
+inputs. These are local to the model handle. They can delay that call.
+Fixed or frozen selection, installed plans, disabled learning and application
+sample collection do not take this path.
 
 The [probe](../Sources/AdaptiveInference/Scheduling/ProgramProbe.swift)
-requires Float16 or Float32 public inputs, fixed-size visible outputs,
-at most 32 continuation calls and a combined tensor budget of 1,048,576
-elements. The engine never guesses an integer ID domain or replays caller
-data. Assets with guarded mutable slice updates skip discovery. A declared
-`adaptive.sequence` gets a fresh state per closed run. Compare public
-outputs at every step, including shape, dtype, exact integer values and
-relative L2 below 0.005 for floating outputs. Interactive native sessions
-stay on their original program.
+uses the actual rank and dimensions of each public input, including a
+different shape at each decode step. For dynamic outputs it requires
+consistent observed dimensions and scalar types at every public port.
+Variable extents for the same key retire the comparison. The normal call
+does not retain user tensors for a retry. The combined synthetic inputs
+and public outputs are limited to 8,388,608 elements and 32 MiB, with
+additional live memory checks. Closed probes allow up to 32 continuation
+steps. Larger requests can still use the reference or a qualified plan.
 
 The [search](../Sources/AdaptiveInference/Scheduling/ProgramSearch.swift)
-considers available CPU, GPU and ANE preferences and at most one declared
-stateless composition per staged or mixed form. Mixed execution must beat
+checks available CPU, GPU and ANE preferences plus at most one declared
+stateless composition per staged or mixed form. Mutable `slice_update`
+programs use the guarded CPU reference and may compare GPU only. A
+declared family can compare its reference against up to seven variants,
+including a static function for the current shape. A sibling function in
+the same specialization can be inspected without another load. Mismatched
+shapes do not take one of the seven comparison slots. Oversized menus
+compare only intact variants across up to seven asset and preference pairs. An undeclared second asset is never treated as an
+equivalent implementation.
+
+Each closed sequence starts with private state. Reject any failed call,
+changed output shape or type, non-finite float, relative L2 of 0.005 or
+more on any floating output, or unequal integer. Integer comparisons use
+the full native width, independently of JSON. Mixed execution must beat
 every valid intact and staged control. Require three wins in four rounds
-and median relative gain above both 10% and twice its median absolute
+and a median relative gain above both 10% and twice its median absolute
 deviation. Observed reuse must cover preparation and comparison time.
 Three recent real service times with less than 3% median improvement veto
-continued use. `decision.programTrial` describes the comparison and
-`decision.route` identifies the actual selection. Preferences leave device
-assignment to Core AI. Synthetic timings cannot establish application
-correctness for all inputs or measure energy.
+continued use for closed calls. `decision.programTrial` describes the
+synthetic comparison. `decision.route` identifies the actual selection.
+A preference leaves physical device assignment to Core AI. Synthetic
+timings do not establish an application speedup or measure power.
+
+### Providing safe input domains
+
+Floating inputs default to generated Float16 or Float32 data. An integer
+port can use 0/1 data automatically only if the entire operation inventory
+is limited to supported pointwise arithmetic, constants and casts. For
+other graphs supply a data-only `adaptive.probes` JSON string in the
+asset's creator metadata, or pass `LoadOptions(programProbes:)` to replace
+the metadata. Use the actual function and port names on the reference
+asset. The example values below apply only to a model with this contract.
+
+```swift
+let probes = ProgramProbes(
+    inputs: [
+        "step": [
+            "ids": .range(lower: 0, upper: 255),
+            "positions": .coordinate(axis: 1, start: 0)
+        ]
+    ],
+    decode: [
+        "step": ["positions": .position(prompt: "ids", axis: 1)]
+    ])
+let model = try await Adaptive.load(
+    model: url, goal: .performance, options: .init(programProbes: probes))
+```
+
+```json
+{
+  "version": 1,
+  "inputs": {
+    "step": {
+      "ids": {"kind": "range", "lower": 0, "upper": 255},
+      "positions": {"kind": "coordinate", "axis": 1, "start": 0}
+    }
+  },
+  "decode": {
+    "step": {"positions": {"kind": "position", "prompt": "ids", "axis": 1}}
+  }
+}
+```
+
+`decode` overrides selected ports during continuation. Names refer to
+public inputs. Axes and decode steps are zero based. Rules create only
+comparison data. They never alter application inputs or choose a route.
+
+| `kind` | Fields | Generated value |
+| --- | --- | --- |
+| `range` | `lower`, `upper` | Integer in the inclusive interval |
+| `constant` | `value` | Same integer at every element |
+| `coordinate` | `axis`, `start` | Coordinate plus start |
+| `extent` | `input`, `axis` | Extent of another input in this call |
+| `step` | `start`, `stride` | Start plus stride times the continuation index, zero index at prefill |
+| `position` | `prompt`, `axis` | Original prompt extent plus the continuation index |
+| `vector` | `values`, `stepAt`, `stride`, optional pair `prompt` and `promptAxis` | At most 64 indices. Advance one element by stride per step and optionally add the original prompt extent to it |
+| `oneHot` | `axis`, `prompt`, `promptAxis` | One at the prompt extent plus step, zero elsewhere |
+| `prefixMask` | Same as `oneHot` plus `masked`, `appendCurrent` | Zero for old positions and optionally the last column for a separately appended current value, `masked` elsewhere |
+
+The importer cannot infer vocabulary sizes, permissible gather indices or
+the semantics of a mask. Use domains valid for the model. The generator
+checks shapes, references, arithmetic overflow and exact representability
+in the bound type, including integer-valued floating masks. Malformed
+metadata disables exploration. Unsupported classes use the reference.
+
+### Changing the owner of a Core AI session
+
+Use `model.stream()`, `model.sequenceSession()`, an explicit feedback
+contract or `model.nativeSession(startingAt:)`. The engine retains up to
+16 completed lengths per prompt shape and contract for eight classes.
+Reset, successful replacement, the sequence limit or release of a Core AI
+session closes a sample. Counts, times, function identities, shapes and
+types are enough to rebuild a synthetic prefix. The history never contains
+application tensors or private state. The first eight decode signatures
+can vary by step. A later unseen shape prevents further moves.
+
+After three comparable completions with continuation, at most four
+[stream comparisons](../Sources/AdaptiveInference/Scheduling/ProgramSessionProbe.swift)
+per engine can run before a new prompt. Four paired rounds price full
+service and decode separately. A whole-stream candidate must also match
+the reference's public and internal tensors in an independent uninterrupted
+run. The lower quartile of the recent lengths and observed reuse must
+justify the cost before starting a new prompt on that candidate.
+
+A change **during** a stream requires additional evidence. When the prefix
+includes at least three decode steps, two synthetic sessions each move away from
+the reference after the first step and return before the last. Compare
+every public output and every visible host-side state array against a
+separate uninterrupted control. Use the slower transfer time in each
+direction and charge the first resumed decode's excess time separately
+from steady steps. A [transfer](../Sources/AdaptiveInference/State/ProgramTransfer.swift)
+requires the same verified asset digest, matching state semantics and
+bounded, non-interleaved arrays with identical logical shapes and scalar
+types. The destination receives new native arrays, explicit feedback and
+retained bindings. Padding may differ. Reserve both owners, copy by logical
+strides and publish the new owner only after its next step completes.
+A failed copy leaves the old state intact. A failed submitted write is
+never replayed. No driver-private cache or Core ML `MLState` is exported.
+
+During decode use the same remaining-length, recent-time, 15% headroom
+and 1.5× cost gates as editable streams. There is at most one outbound
+move and one return. A return or two successive losses against projected
+reference service suspend that candidate. Without power evidence the
+decision explicitly falls back to latency. Read `await stream.programStatus`
+or `await session.status` for the number of compared steps, transferable
+bytes, per-direction timings, most recent proposal and completed moves.
+`stateCost` reports the current owner's reservation, including padding.
+A direct `SequenceSession(program:contract:)` stays on its supplied program.
+
+```swift
+let stream = try model.stream()
+_ = try await stream.prefill(promptInputs)
+for input in continuationInputs {
+    let output = try await stream.decode(input)
+    if let status = await stream.programStatus {
+        print(status.decision.route, status.steps, status.decision.reason)
+        if let offer = status.continuation {
+            print(offer.target, offer.estimatedMoveMS, offer.movedMS as Any)
+        }
+    }
+    print(output.keys)
+}
+try await stream.reset()
+```
+
+The [policy cases](../Tests/AdaptiveInferenceTests/ProgramProbeTests.swift)
+cover synthetic controls, integer precision and history isolation. The
+[session cases](../Tests/AdaptiveInferenceTests/ProgramRoutingTests.swift)
+use the existing `ADAPTIVE_FIXTURES` family and feedback assets. For the
+optional native round trip, `ADAPTIVE_GATED_MODEL` points directly to a
+small, existing `gated.aimodel` from the sequence experiment, with native
+`kv` and public `x`, `slot` and `mask` inputs. This test expects a fixed
+prompt and the gated decoder's appended-current convention. These names
+belong only to the fixture. The library has no dependency on its authoring
+tools. This source revision has not been built or benchmarked.
 
 ## Calibrating an unknown continuation length
 
@@ -418,8 +570,8 @@ token values. A missing mix or a route that failed a source class cannot
 authorize an open-stream choice. A hard capacity that prevents one of
 the measured continuations falls back to the host for that session only.
 Bounded sessions with `expectedSteps` keep
-using their exact class. Opaque native sessions expose `stream.preference`
-and stay pinned to a single loaded model.
+using their exact class. Core AI sessions have a separate
+[preference policy](#changing-the-owner-of-a-core-ai-session).
 
 ## Device residence
 
@@ -559,8 +711,12 @@ try await stream.reset()
 ```
 
 Use the actual entry and input names from the asset. The first entry may be
-omitted if exactly one mutable function exists. Each subsequent function must
-belong to the same loaded program and expose identical state descriptors.
+omitted for one mutable function or an unambiguous declared native start.
+Within a program, all functions in a session must expose identical resolved
+state descriptors. For multiple native entries without a declaration, `stream()`
+can resolve a unique match by input names, shape, dtype and state interface.
+If several entries match, specify them with `nativeSession`. The scheduler
+learns the continuation entry from completed calls.
 Public state descriptors do not reveal internal operator placements,
 masking rules or valid token positions.
 
@@ -601,18 +757,51 @@ try await session.reset()
   A retained input comes only from the first output and stays unchanged.
 - Omit `zeroed` if the first function produces its own initial cache or if
   the caller supplies the initial binding. Named zero inputs require a
-  fixed, compatible descriptor on the first function. The caller cannot
+  compatible descriptor with a resolved shape on the first function. The caller cannot
   override a managed binding.
 - Native state names come from the public descriptors. They have to match
   across both entries. Adaptive validates the declared names at import and
   checks shapes and scalar types before running a session.
 - Use `model.sequenceContract` or `inspect` to see the resolved mapping.
-  If there is none, pass `SequenceSession.Contract` explicitly. Adaptive
-  cannot infer cache semantics from names or equal shapes alone.
+  Without an explicit feedback declaration, supply `SequenceSession.Contract`
+  for output-to-input links. Adaptive cannot infer cache semantics from
+  names or equal shapes alone.
 
-The interactive opaque session pins one loaded program. This mapping never
-enables cross-program state migration. The ordinary stateless calibration
-path cannot qualify a native sequence.
+An ordinary stateless calibration cannot qualify a native sequence. See the
+[independent interactive checks](#changing-the-owner-of-a-core-ai-session)
+for compatible programs and the limits on a change of owner.
+
+### Bounded dynamic state
+
+Public input and output lengths can change from step to step. Each hidden
+slot must resolve to one concrete shape for the entire session. Adaptive
+intersects the fixed axes on the producer and consumer descriptors before
+allocating any state. For example, `[1, -1, 64]` and `[1, 128, -1]` resolve
+to `[1, 128, 64]`. If a dimension is still unknown, the model can include
+an optional `stateShapes` field in `adaptive.sequence`. Applications can
+provide the same field on `SequenceSession.Contract` or pass native shapes
+to `nativeSession(startingAt:stateShapes:)`.
+
+```json
+{
+  "version": 1,
+  "prefill": "begin",
+  "decode": "advance",
+  "limit": 16,
+  "links": {"prior": "updated"},
+  "stateShapes": {"prior": [1, 128, 64]}
+}
+```
+
+Keys name native buffers or decode inputs from `links` and `retained`.
+Each value supplies the **full shape**, with positive dimensions and
+matching static axes. A bound describes a particular model contract.
+Never infer capacity from an arbitrary input length. The SDK resolves
+supported non-interleaved dynamic descriptors, with at most 64 axes and
+a signed 32-bit byte limit per dynamically resolved tensor. Padded
+reservations count against the session budget. A changed feedback shape
+rejects the replacement prompt or invalidates a submitted decode.
+Unbounded or growing hidden slots require a different state protocol.
 
 ### Scheduled whole requests on declared assets
 

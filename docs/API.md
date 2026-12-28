@@ -60,22 +60,37 @@ func infer(_ url: URL, prompt: [String: NDArray], row: [String: NDArray]) async 
 logical entry or a declared Core AI composition. An oversized input to
 a streamable editable graph is sent through the tiled prompt path within
 the collected-request limit. Other Core AI models need a unique match
-by input names. If several functions match, use `call(FunctionInput)`.
+by input names, shape and scalar type. If several functions match, use
+`call(FunctionInput)`.
 For Core AI entry pairs with explicit feedback, use a stream or a closed
 recurrent request directly. The CLI `run` accepts an omitted `entry` in
 the same cases. Calibration sample files still name the exact entry.
 
 Each `stream()` creates a separate history. For editable graphs, the
 [interactive plan](STREAMING.md#calibrating-an-unknown-continuation-length)
-is visible in `await stream.graphStatus?.decision`. Opaque streams expose
-their pinned `stream.preference`. Copying an existing handle
-shares that history. Calls use the same named input and output types
-across editable graphs, Core ML and Core AI. A stream accepts only public
-inputs. An [open editable stream](STREAMING.md#adapting-to-an-unknown-horizon)
-may report a new state owner after a completed KV transfer. For explicit control over an
-editable stream's capacity or estimated steps, use `model.session()`.
-For opaque models with multiple possible owners, see the
-[state contracts](STREAMING.md#opaque-core-ai-assets).
+is visible in `await stream.graphStatus?.decision`. Copying an existing
+handle shares that history. A stream accepts only public inputs.
+For explicit control over an editable stream's capacity or estimated
+steps, use `model.session()`.
+
+Core AI streams expose the current `stream.preference` and
+`await stream.stateCost`. With no declared sequence and several mutable
+functions, the engine can resolve each call from a unique input signature
+and matching native state. The first state estimate then appears after
+prefill. Use `nativeSession(startingAt:)` with named calls or supply a
+[sequence contract](STREAMING.md#opaque-core-ai-assets) for ambiguous inputs.
+[Dynamic state slots](STREAMING.md#bounded-dynamic-state) need a concrete shape
+provided by another descriptor or a `stateShapes` declaration.
+Core ML keeps its own model-bound `MLState`.
+
+Read `await stream.programStatus` for a [dynamic Core AI stream](STREAMING.md#changing-the-owner-of-a-core-ai-session).
+Explicit `sequenceSession` and `nativeSession` handles expose the same
+report through `await session.status`. It is absent before prefill, after
+reset and when cold exploration is disabled. A trial describes the checked
+alternatives. `decision.route` and `decision.transfers` describe actual use.
+The current preference can change only after a successful operation.
+`LoadOptions(programProbes:)` accepts [input domains](STREAMING.md#providing-safe-input-domains)
+for generating comparisons without sampling application tensors.
 
 ### Reading a decision
 
@@ -186,8 +201,9 @@ a descriptor estimate with unknown compute. `unqualified` contains diagnostic
 alternatives outside the ranking. A cold recommendation never establishes
 a measured latency, energy saving or device assignment.
 For a [Core AI comparison](STREAMING.md#program-selection-without-samples),
-`decision.programTrial` records synthetic timings, exclusions and the minimum
-reuse count. Check `decision.route` to see whether the candidate actually ran.
+`decision.programTrial` records synthetic timings, exclusions, integer input
+use, observed dynamic output bytes and the minimum reuse count. Check
+`decision.route` to see whether the candidate actually ran.
 A generation receipt identifies the starting route. Follow `decision.transfers`
 in order for completed moves. `Generation.continuation` and the graph session's
 `status?.continuation` describe the latest priced transfer, including a declined
@@ -266,7 +282,7 @@ let inference = try await model.call(call.materialize())
 let outputs = try inference.output.mapValues { try TensorValues($0) }
 ```
 
-Applications with existing Core AI NDArrays should pass `FunctionInput("main", ["x": array])`. The optional JSON transport accepts `float16`, `float32`, `int32`, `int64` and `uint16`. JSON numbers must fit the transport exactly. For `int64` use integers with absolute value below 2⁵³. Shape and element count must agree. For a program taking a two-element vector named `x` a request looks like this.
+Applications with existing Core AI NDArrays should pass `FunctionInput("main", ["x": array])`. The optional JSON transport accepts `float16`, `float32` and signed or unsigned 8, 16, 32 and 64-bit integers (`int8` through `int64` and `uint8` through `uint64`). JSON numbers must fit the transport exactly. For both 64-bit integer types use magnitudes below 2⁵³. Native NDArrays retain the full integer width. Shape and element count must agree. For a program taking a two-element vector named `x` a request looks like this.
 
 ```json
 {"entry":"main","inputs":{"x":{"dtype":"float32","shape":[2],"values":[0.5,-1]}}}
@@ -781,7 +797,7 @@ Use `Dataflow` for explicit dependencies, `TensorGraph` for editable projections
 - `ProgramStore` deduplicates preparation, reports reuse and returns immutable handles. `specialize` requests the system specialization without loading a named function. `prime` resolves functions. Apple controls persistence of this cache. `ArtifactStore` publishes verified builder results separately under a content key. Only application-supplied closures build new artifacts.
 - Share a store explicitly to reuse handles across independent loads. A model handle keeps programs alive after LRU eviction. Calls on one program serialize across suspension points. A published asset, loaded function, route plan and mutable state have separate lifetimes.
 - An optional `MemoryBudget` can be shared across `LoadOptions.stateBudget`, `SequenceWorkload`, `SequenceSession` and explicit `Program.makeState(for:budget:)` calls. It covers state exposed by descriptors, logical text KV, allocated host pages or full reservations for generated stream slots. A shared `MemoryBudget` can also be passed to `Adaptive.load(model: program, stateBudget:)`. Framework-internal temporaries and the full process footprint are outside the budget. A replacement prefill reserves its state before releasing the previous prompt. Admission can fall back before dispatch. If a race consumes the last space afterwards, execution fails without replay.
-- Native states come from `Program.makeState(for:)`. A state can move between compatible functions of its owner. A failed submitted call poisons that state. Explicit KV can cross a declared compatible boundary. `SequenceSession` enforces prefill, reset and step limits.
+- Native states come from `Program.makeState(for:)`. A state object belongs to one program. A [qualified change of preference](STREAMING.md#changing-the-owner-of-a-core-ai-session) creates new state under the destination program and copies compatible arrays between completed steps. A failed submitted call poisons the affected state. Explicit KV can cross a declared compatible boundary. `SequenceSession` enforces prefill, reset and step limits.
 - Only a pre-dispatch `AdmissionFailure` can trigger immediate reselection. Explicit routes propagate the failure. A submitted inference is never replayed. A measured regression can trigger a trial after three consistent observations, with a noise margin and rollback. After a switch the controller waits for three consecutive usable observations. Three missing measurements during a trial end it without attributing a speedup. If a previously slow route recovers, it can be tried again after at least six valid observations on the replacement and a new sustained regression. Without live energy readings, energy mode uses the calibrated table and admission feedback.
 - Cache repair is opt-in. Only a cached ANE model for which **all** entries fail with the recognized Foundation lookup error is eligible. A description such as `nilError` without the original type is insufficient. The store checks memory pressure before and after acquiring the lock, reopens the entire family, then checks pressure again before attempting an intervention.
 - A caller-supplied trusted helper can prime in isolation. Its temporary home also redirects `COREAI_JIT_CACHE_DIR` if configured. A successful helper exit still requires a successful reopen in the caller. Alternatively, an application can request targeted invalidation of an owned artifact. Active references may prevent deletion. Only one final reopen is attempted. The original error and action are retained. External assets, partial failures, resource errors and failed state writes never trigger eviction. No inference is replayed.
