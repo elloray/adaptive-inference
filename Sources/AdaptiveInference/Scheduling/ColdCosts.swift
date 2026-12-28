@@ -37,6 +37,10 @@ public struct ColdStartEstimate: Codable, Sendable {
         /// The relative cost is already included in transfer.
         public internal(set) var switches: Int?
         public internal(set) var switchCost: Double?
+        /// Predicted traffic at public executor boundaries. A direct edge
+        /// still waits for its producer. Runtime backings can be declined.
+        public internal(set) var directHandoffBytes, reorderedHandoffBytes: Int?
+        public internal(set) var hostLayoutBytes, layoutSubmissions: Int?
     }
 
     public let expectedUses: Int
@@ -81,6 +85,19 @@ struct ColdCosts: Sendable {
         var metal = false, ane = false
         var state: ColdStartEstimate.StateCost?
         var switches = 0
+        var directHandoff = 0, reorderedHandoff = 0, hostLayout = 0, layoutSubmissions = 0
+
+        mutating func account(_ views: ColdViews, runs: Int = 1) {
+            boundary += views.boundary * runs
+            layout += views.layout * runs
+            hostLayout += views.hostLayout * runs
+            directHandoff += views.direct * runs
+            reorderedHandoff += views.reordered * runs
+            layoutSubmissions += views.commands * runs
+            submissions += views.commands * runs
+            overhead += Double(views.commands * runs) * 262_144
+        }
+
         var boundaryOnly = false
 
         // Fixed fence component, independent of edge volume. A resident
@@ -105,7 +122,10 @@ struct ColdCosts: Sendable {
             let build = warm ? 0 : preparation.reduce(0.0) { sum, block in
                 residentBlocks.contains(block.id) ? sum : sum + block.cost
             }
-            let transfer = overhead + switchCost + (Double(boundary) + Double(weights)) * 0.5 + Double(layout)
+            // Packing into or out of a host boundary is one pass. A
+            // separate transpose pays for a read, write and submission.
+            let layoutCost = Double(layout - hostLayout) + 0.5 * Double(hostLayout)
+            let transfer = overhead + switchCost + (Double(boundary) + Double(weights)) * 0.5 + layoutCost
             let share = build / Double(uses)
             let total = host + device + transfer + share
             let upper = host + (ane ? 1.65 : 1.35) * device + 1.5 * transfer + 2 * share
@@ -115,8 +135,11 @@ struct ColdCosts: Sendable {
                 boundaryBytes: boundary, layoutBytes: layout, packedWeightBytes: weights, peakBytes: peak,
                 submissions: submissions, score: total, upperScore: upper,
                 boundaryOnly: boundaryOnly, state: state,
-                switches: state != nil || boundaryOnly ? switches : nil,
-                switchCost: state != nil || boundaryOnly ? switchCost : nil)
+                switches: switches, switchCost: switchCost,
+                directHandoffBytes: boundaryOnly ? nil : directHandoff,
+                reorderedHandoffBytes: boundaryOnly ? nil : reorderedHandoff,
+                hostLayoutBytes: boundaryOnly ? nil : hostLayout,
+                layoutSubmissions: boundaryOnly ? nil : layoutSubmissions)
         }
     }
 
@@ -154,7 +177,7 @@ struct ColdCosts: Sendable {
         // Bound both the arithmetic below and the scope of automatic probing.
         guard analysis.peakBytes <= 512 << 20 else { throw AdmissionFailure.insufficientMemory }
         bills = try graph.analyticalLayouts(request).compactMap { path in
-            try Self.bill(path, program: program, rows: rows, analysis: analysis, profile: profile)
+            try Self.bill(path, program: program, rows: rows, analysis: analysis, profile: profile, shared: graph.metal != nil)
         }
     }
 
@@ -176,7 +199,7 @@ struct ColdCosts: Sendable {
 
     private static func bill(
         _ path: ColdLayout, program: TensorProgram, rows: Int, analysis a: Dataflow.Analysis,
-        profile: HardwareProfile
+        profile: HardwareProfile, shared: Bool
     ) throws -> Bill? {
         let stages = path.route.stages.dropFirst()
         let devices = Set(stages.map(\.backend))
@@ -194,6 +217,7 @@ struct ColdCosts: Sendable {
         }
         var views = ColdViews()
         var memo = Set<Expression>()
+        var last = Backend.accelerate
         for (stage, step) in zip(stages, program.steps) {
             guard stage.name == step.name, let width = a.bytes[step.name], let source = step.inputs.first,
                 let first = a.bytes[source], let macs = a.multiplyAccumulates[step.name]
@@ -205,6 +229,8 @@ struct ColdCosts: Sendable {
                 views.store(step.name, .host)
                 if !memo.insert(key).inserted { continue }
             }
+            if last != stage.backend { cost.switches += 1 }
+            last = stage.backend
             let input = step.inputs.reduce(0) { $0 + (a.bytes[$1] ?? 0) }
             let weight = step.kernel.parameters.reduce(0) {
                 $0 + (program.weights[$1]?.elements.count ?? 0) * 4
@@ -239,9 +265,12 @@ struct ColdCosts: Sendable {
                 let block = path.generated.blocks[generated]
                 let ane = block.target.backend == .coreMLNeuralEngine
                 if step.name == block.region.steps.first?.name {
-                    views.access(
-                        block.region.input, as: ane ? .channels : .rows,
-                        bytes: a.bytes[block.region.input] ?? 0, rows: rows)
+                    let bytes = a.bytes[block.region.input] ?? 0
+                    if shared {
+                        views.access(
+                            block.region.input, as: .init(block.order), bytes: bytes, rows: rows,
+                            backend: block.target.backend)
+                    } else { cost.boundary += bytes }
                     cost.submissions += 1
                     let setup = (ane ? 64.0 : 16.0) * 1_048_576 + Double(block.weightBytes)
                     cost.preparation.append((block.id, setup))
@@ -249,9 +278,15 @@ struct ColdCosts: Sendable {
                     cost.ane = cost.ane || ane
                     // Even a Core ML preference can bind through shared
                     // Metal buffers when the tensor executor has a device.
-                    cost.metal = cost.metal || !ane || profile.metal != nil
+                    cost.metal = cost.metal || !ane || shared
                 }
-                if step.name == block.region.output { views.store(step.name, ane ? .channels : .rows) }
+                if step.name == block.region.output {
+                    if shared { views.store(step.name, .init(block.order), backend: block.target.backend) }
+                    else {
+                        cost.boundary += width
+                        views.store(step.name, .host)
+                    }
+                }
                 cost.largest = max(cost.largest, width, weight)
                 cost.device += max(traffic / 2, arithmetic / (cpu * (ane ? 5 : 4)))
             } else if stage.backend == .metal {
@@ -276,8 +311,8 @@ struct ColdCosts: Sendable {
             }
         }
         views.access(program.output, as: .host, bytes: a.bytes[program.output] ?? 0, rows: rows)
-        cost.boundary += views.boundary
-        cost.layout += views.layout
+        if last != .accelerate { cost.switches += 1 }
+        cost.account(views)
         return cost
     }
 
@@ -347,26 +382,40 @@ struct ColdCosts: Sendable {
 /// Match ActivationStore. A fan-out needs at most one copy per value
 /// and destination order. Metal and Core ML can share a device view.
 struct ColdViews {
-    enum View: Hashable { case host, rows, channels }
+    enum View: Hashable {
+        case host, rows, channels
+        init(_ order: ResidentTensor.Order) { self = order == .rows ? .rows : .channels }
+    }
     private var views: [String: Set<View>] = ["input": [.host]]
-    private(set) var boundary = 0, layout = 0
+    private var producer = [String: (backend: Backend, view: View)]()
+    private(set) var boundary = 0, layout = 0, hostLayout = 0
+    private(set) var direct = 0, reordered = 0, commands = 0
 
     init() {}
 
-    mutating func store(_ key: String, _ view: View) { views[key] = [view] }
+    mutating func store(_ key: String, _ view: View, backend: Backend = .accelerate) {
+        views[key] = [view]
+        producer[key] = view == .host ? nil : (backend, view)
+    }
 
-    mutating func access(_ key: String, as view: View, bytes: Int, rows: Int) {
+    mutating func access(_ key: String, as view: View, bytes: Int, rows: Int, backend: Backend = .accelerate) {
         var present = views[key, default: []]
+        let distinct = rows > 1 && bytes / rows > MemoryLayout<Float>.stride
+        if let source = producer[key], view != .host && source.backend != backend {
+            if source.view != view && distinct { reordered += bytes }
+            else { direct += bytes }
+        }
         guard !present.contains(view) else { return }
-        if view == .host {
+        if view == .host || (!present.contains(.rows) && !present.contains(.channels)) {
             boundary += bytes
-            if !present.contains(.rows) && rows > 1 && bytes / rows > 4 { layout += bytes }
-        } else {
-            if !present.contains(.rows) && !present.contains(.channels) {
-                boundary += bytes
-                present.insert(.rows)
+            let packs = view == .channels || (view == .host && !present.contains(.rows))
+            if packs && distinct {
+                hostLayout += bytes
+                layout += bytes
             }
-            if !present.contains(view) && rows > 1 && bytes / rows > 4 { layout += bytes }
+        } else if distinct {
+            layout += bytes
+            commands += 1
         }
         present.insert(view)
         views[key] = present

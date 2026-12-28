@@ -77,9 +77,16 @@ enum RegionExecutable: Sendable {
     case gpu(GPURegion)
     case ane(ANERegion)
 
+    var backend: Backend {
+        switch self {
+        case .gpu: .metal
+        case .ane: .coreMLNeuralEngine
+        }
+    }
+
     var order: ResidentTensor.Order {
         switch self {
-        case .gpu: .rows
+        case .gpu(let block): block.order
         case .ane: .channels
         }
     }
@@ -189,7 +196,7 @@ struct RegionCache: Sendable {
             switch block.target {
             case .gpu:
                 guard let metal else { throw AdmissionFailure.unavailable }
-                result.append(.gpu(try GPURegion(block.region, rows: rows, metal: metal)))
+                result.append(.gpu(try GPURegion(block.region, rows: rows, metal: metal, order: block.order)))
             case .ane, .fusedANE, .tileANE, .fusedTileANE:
                 result.append(.ane(
                     try await ANERegion.prepare(

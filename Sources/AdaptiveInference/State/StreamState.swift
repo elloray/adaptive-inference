@@ -157,12 +157,12 @@ struct StreamState: Sendable {
                 try await values.dispatch(blocks[slot], region: region, metal: binding.metal)
                 consumed = [region.input]
             } else if let kernels = binding.kernels, resident || MetalSequence.handles(step.kernel) {
-                let args = try step.inputs.map { try values.device($0, .rows, metal: kernels.metal) }
+                let args = try step.inputs.map { try values.device($0, .rows, metal: kernels.metal, consumer: .metal) }
                 let batch = try pending.next(kernels.metal)
                 let y = try kernels.apply(
                     step.kernel, inputs: args, state: buffers[step.name],
                     start: position, capacity: capacity, batch: batch)
-                values.store(step.name, y)
+                values.store(step.name, y, producer: .metal)
                 try pending.encoded(bytes: y.bytes, store: &values)
                 consumed = step.inputs
             } else {

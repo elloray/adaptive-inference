@@ -1,3 +1,4 @@
+import Accelerate
 import CoreML
 import Foundation
 import Metal
@@ -11,6 +12,18 @@ public struct TensorResidency: Sendable, Equatable, Codable {
     public internal(set) var sharedHandoffs = 0
     public internal(set) var crossBackendBytes = 0
     public internal(set) var fallbackCopyBytes = 0
+    /// Only crossings between the two executors, counted per consuming edge.
+    /// Older reports did not distinguish an alias from a new allocation.
+    public struct Handoffs: Sendable, Equatable, Codable {
+        public internal(set) var directBytes = 0
+        public internal(set) var reorderedBytes = 0
+        public internal(set) var copiedBytes = 0
+        public internal(set) var crossings = 0
+    }
+    public internal(set) var handoffs: Handoffs? = Handoffs()
+    /// Packing into the first shared buffer or unpacking the final result.
+    public internal(set) var hostLayoutBytes: Int? = 0
+
     /// Command buffers committed by the explicit Metal sequence kernels.
     /// Excludes all opaque framework submissions.
     public internal(set) var sequenceSubmissions = 0
@@ -23,6 +36,14 @@ public struct TensorResidency: Sendable, Equatable, Codable {
         crossBackendBytes += other.crossBackendBytes
         fallbackCopyBytes += other.fallbackCopyBytes
         sequenceSubmissions += other.sequenceSubmissions
+        if let more = other.handoffs {
+            handoffs?.directBytes += more.directBytes
+            handoffs?.reorderedBytes += more.reorderedBytes
+            handoffs?.copiedBytes += more.copiedBytes
+            handoffs?.crossings += more.crossings
+        } else { handoffs = nil }
+        if let bytes = other.hostLayoutBytes { hostLayoutBytes? += bytes }
+        else { hostLayoutBytes = nil }
     }
 }
 
@@ -32,18 +53,27 @@ public struct TensorResidency: Sendable, Equatable, Codable {
 struct ResidentTensor: Sendable {
     enum Order: Sendable {
         case rows       // [S,C] Metal and MPSGraph
-        case channels   // [1,C,1,S] Core ML
+        case channels   // [1,C,1,S] Core ML, [C,S] MPSGraph
     }
     let rows, columns: Int
     let order: Order
     let buffer: any MTLBuffer
     var bytes: Int { rows * columns * MemoryLayout<Float>.stride }
 
-    init(_ x: Matrix, metal: MetalExecutor) throws {
+    var needsHostTranspose: Bool { order == .channels && rows > 1 && columns > 1 }
+
+    init(_ x: Matrix, order: Order = .rows, metal: MetalExecutor) throws {
         rows = x.rows
         columns = x.columns
-        order = .rows
-        buffer = try metal.copy(x.elements)
+        self.order = order
+        if order == .channels && x.rows > 1 && x.columns > 1 {
+            let storage = try metal.buffer(product([x.rows, x.columns, MemoryLayout<Float>.stride]))
+            let dst = storage.contents().bindMemory(to: Float.self, capacity: x.elements.count)
+            vDSP_mtrans(x.elements, 1, dst, 1, vDSP_Length(x.columns), vDSP_Length(x.rows))
+            buffer = storage
+        } else {
+            buffer = try metal.copy(x.elements)
+        }
     }
 
     init(rows: Int, columns: Int, order: Order, metal: MetalExecutor) throws {
@@ -62,11 +92,13 @@ struct ResidentTensor: Sendable {
 
     func host() throws -> Matrix {
         let values = withExtendedLifetime(buffer) {
-            Array(UnsafeBufferPointer(
-                start: buffer.contents().assumingMemoryBound(to: Float.self), count: rows * columns))
-        }
-        if order == .channels && rows > 1 && columns > 1 {
-            return try Matrix(rows: columns, columns: rows, values).transpose()
+            let src = buffer.contents().assumingMemoryBound(to: Float.self)
+            if needsHostTranspose {
+                var out = [Float](repeating: 0, count: rows * columns)
+                vDSP_mtrans(src, 1, &out, 1, vDSP_Length(rows), vDSP_Length(columns))
+                return out
+            }
+            return Array(UnsafeBufferPointer(start: src, count: rows * columns))
         }
         return try Matrix(rows: rows, columns: columns, values)
     }
@@ -141,7 +173,12 @@ struct ActivationStore: Sendable {
     private var matrices: [String: Matrix]
     private var rows = [String: ResidentTensor]()
     private var channels = [String: ResidentTensor]()
-    private var producers = [String: ResidentTensor.Order]()
+    private struct Producer: Sendable {
+        let backend: Backend
+        let buffer: any MTLBuffer
+        let copied: Bool
+    }
+    private var producers = [String: Producer]()
     private(set) var traffic = TensorResidency()
 
     init(_ input: Matrix) { matrices = ["input": input] }
@@ -152,6 +189,7 @@ struct ActivationStore: Sendable {
         let m = try x.host()
         matrices[id] = m
         traffic.readbackBytes += x.bytes
+        if x.needsHostTranspose { traffic.hostLayoutBytes? += x.bytes }
         return m
     }
 
@@ -162,35 +200,46 @@ struct ActivationStore: Sendable {
         return try x.lastRow()
     }
 
-    mutating func device(_ id: String, _ order: ResidentTensor.Order, metal: MetalExecutor) throws -> ResidentTensor {
+    mutating func device(
+        _ id: String, _ order: ResidentTensor.Order, metal: MetalExecutor, consumer: Backend
+    ) throws -> ResidentTensor {
         let x: ResidentTensor
         if let found = order == .rows ? rows[id] : channels[id] {
             x = found
         } else {
-            let source: ResidentTensor
-            if let existing = rows[id] ?? channels[id] {
-                source = existing
+            if let source = rows[id] ?? channels[id] {
+                x = try source.reordered(order, metal: metal)
+                if x.buffer !== source.buffer { traffic.deviceLayoutBytes += x.bytes }
             } else {
-                source = try ResidentTensor(host(id), metal: metal)
-                traffic.uploadedBytes += source.bytes
-                rows[id] = source
+                x = try ResidentTensor(host(id), order: order, metal: metal)
+                traffic.uploadedBytes += x.bytes
+                if x.needsHostTranspose { traffic.hostLayoutBytes? += x.bytes }
             }
-            x = try source.reordered(order, metal: metal)
-            if x.order != source.order && x.rows > 1 && x.columns > 1 { traffic.deviceLayoutBytes += x.bytes }
             if order == .rows { rows[id] = x } else { channels[id] = x }
         }
         if let owner = producers[id] {
             traffic.sharedHandoffs += 1
-            if owner != order { traffic.crossBackendBytes += x.bytes }
+            if owner.backend != consumer {
+                traffic.crossBackendBytes += x.bytes
+                traffic.handoffs?.crossings += 1
+                // Classify the original producer, even on a cached second read.
+                if owner.copied { traffic.handoffs?.copiedBytes += x.bytes }
+                else if owner.buffer !== x.buffer { traffic.handoffs?.reorderedBytes += x.bytes }
+                else { traffic.handoffs?.directBytes += x.bytes }
+            }
         }
         return x
     }
 
-    mutating func store(_ id: String, _ value: Matrix) { matrices[id] = value }
+    mutating func store(_ id: String, _ value: Matrix) {
+        release(id)
+        matrices[id] = value
+    }
 
-    mutating func store(_ id: String, _ value: ResidentTensor, copied: Bool = false) {
+    mutating func store(_ id: String, _ value: ResidentTensor, copied: Bool = false, producer: Backend) {
+        release(id)
         if value.order == .rows { rows[id] = value } else { channels[id] = value }
-        producers[id] = value.order
+        producers[id] = Producer(backend: producer, buffer: value.buffer, copied: copied)
         if copied { traffic.fallbackCopyBytes += value.bytes }
     }
 
@@ -212,12 +261,12 @@ struct ActivationStore: Sendable {
 
     mutating func dispatch(_ executable: RegionExecutable, region: TensorRegion, metal: MetalExecutor?) async throws {
         if let metal {
-            let arg = try device(region.input, executable.order, metal: metal)
+            let arg = try device(region.input, executable.order, metal: metal, consumer: executable.backend)
             let result = try await executable.run(arg, metal: metal)
             try require(
                 result.value.rows == arg.rows && result.value.columns == region.outputWidth,
                 "incorrect resident region result")
-            store(region.output, result.value, copied: result.copied)
+            store(region.output, result.value, copied: result.copied, producer: executable.backend)
         } else {
             let arg = try host(region.input)
             let result = try await executable.run(arg)

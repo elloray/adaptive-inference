@@ -286,7 +286,7 @@ public struct TensorGraph: Workload {
         self.mixed = mixed
         identity = try PlanIdentity(
             model: Evidence.digest(Evidence.data(signature)),
-            revision: "tensor-graph-v8", routes: candidates, hardware: hardware)
+            revision: "tensor-graph-v9", routes: candidates, hardware: hardware)
         resident = Set(placements.compactMap { $0.value.generated == nil ? $0.key : nil })
         compiled = try RegionCache()
         self.placements = placements

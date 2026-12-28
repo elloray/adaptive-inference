@@ -175,11 +175,11 @@ extension StreamCompiler {
                     flush()
                     enter(unit)
                     let ane = unit == .coreMLNeuralEngine
-                    let order: ColdViews.View = ane ? .channels : .rows
+                    let order = ColdViews.View(regions.blocks[generated].order)
                     let source = (rowAnalysis.bytes[region.input] ?? 0) * rows
                     if metal != nil {
-                        views.access(region.input, as: order, bytes: source, rows: rows)
-                        views.store(step.name, order)
+                        views.access(region.input, as: order, bytes: source, rows: rows, backend: unit)
+                        views.store(step.name, order, backend: unit)
                     } else {
                         bill.boundary += (source + bytes * rows) * runs
                         views.store(step.name, .host)
@@ -191,9 +191,9 @@ extension StreamCompiler {
                     enter(unit)
                     let order: ColdViews.View = unit == .metal ? .rows : .host
                     for name in step.inputs {
-                        views.access(name, as: order, bytes: (rowAnalysis.bytes[name] ?? 0) * rows, rows: rows)
+                        views.access(name, as: order, bytes: (rowAnalysis.bytes[name] ?? 0) * rows, rows: rows, backend: unit)
                     }
-                    views.store(step.name, order)
+                    views.store(step.name, order, backend: unit)
                     if unit == .metal {
                         encoders += 1
                         pendingBytes += bytes * rows
@@ -203,8 +203,7 @@ extension StreamCompiler {
             }
             flush()
             enter(.accelerate)
-            bill.boundary += views.boundary * runs
-            bill.layout += views.layout * runs
+            bill.account(views, runs: runs)
             if outputRows > 0 {
                 let before = views.boundary, layout = views.layout
                 views.access(
@@ -212,6 +211,7 @@ extension StreamCompiler {
                     rows: vocabulary == nil ? rows : 1)
                 bill.boundary += views.boundary - before
                 bill.layout += views.layout - layout
+                bill.hostLayout += views.layout - layout
             }
         }
         try phase(

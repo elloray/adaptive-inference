@@ -22,6 +22,27 @@ struct GeneratedBlock: Sendable {
     let region: TensorRegion
     let weightBytes: Int
     let fusedGroups: Int
+    let order: ResidentTensor.Order
+
+    init(
+        id: String, target: Target, region: TensorRegion, weightBytes: Int,
+        fusedGroups: Int, channelMajor: Bool = false
+    ) {
+        self.id = target == .gpu && channelMajor ? id + "-cs" : id
+        self.target = target
+        self.region = region
+        self.weightBytes = weightBytes
+        self.fusedGroups = fusedGroups
+        self.order = target == .gpu && !channelMajor ? .rows : .channels
+    }
+
+    /// A separate executable with its own preparation and calibration key.
+    func matchingANE() -> Self {
+        guard target == .gpu, order == .rows else { return self }
+        return Self(
+            id: id, target: target, region: region, weightBytes: weightBytes,
+            fusedGroups: fusedGroups, channelMajor: true)
+    }
 }
 
 struct GeneratedPath: Sendable {
@@ -220,11 +241,18 @@ extension TensorProgram {
             let before = alternatives(prefix), after = alternatives(suffix)
             // Compare both device directions and both host remainders.
             // Include the same legal rewrites inside a heterogeneous path.
-            for first in before {
-                for second in after where first.target.backend != second.target.backend {
-                    propose([first, second])
+            let pairs = before.flatMap { first in
+                after.compactMap { second in
+                    first.target.backend != second.target.backend ? [first, second] : nil
                 }
             }
+            // Both sides consume the exact same producer output. Let the
+            // scheduler compare a common layout with an explicit transpose.
+            // A single row or channel has identical linear offsets already.
+            if rows != 1 && widths[suffix.input] != 1 {
+                for pair in pairs { propose(pair.map { $0.matchingANE() }) }
+            }
+            for pair in pairs { propose(pair) }
             for variant in before + after { propose([variant]) }
             if result.count >= limit { return result }
         }
