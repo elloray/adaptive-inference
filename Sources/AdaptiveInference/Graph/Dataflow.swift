@@ -36,6 +36,7 @@ public struct Dataflow: Sendable {
     public enum Operation: Sendable {
         case input(TensorShape)
         case linear(channels: Int)
+        case gather(channels: Int)
         case convolution(TemporalConvolution, channels: Int)
         case recurrent(RecurrentLayer)
         case activation
@@ -83,6 +84,9 @@ public struct Dataflow: Sendable {
             case .input: throw AdaptiveError("invalid input")
             case .linear(let channels):
                 try require(sources.count == 1, "linear arity")
+                return try output(channels)
+            case .gather(let channels):
+                try require(sources.count == 1 && first.dimensions.last == 1, "gather expects one index per row")
                 return try output(channels)
             case .recurrent(let layer):
                 try require(sources.count == 1 && first.dimensions.count >= 2, "recurrent input arity")

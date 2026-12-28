@@ -81,7 +81,7 @@ enum ONNX {
             graphInputs.nodes, inputs: graphInputs.inputs, output: graphInputs.output, hints: hints,
             weights: weights, opset: opset, budget: budget, cachePorts: graphInputs.caches,
             recurrentPorts: graphInputs.recurrences)
-        let managed = inputs.filter { $0.dtype == 7 }.map(\.name)
+        let managed = graphInputs.position.map { [$0] } ?? []
         try require(program.managedPositions == managed, "unowned position input")
         return program
     }
@@ -92,6 +92,17 @@ enum ONNX {
         let dtype: Int
         var rank: Int { dimensions.count }
         var batched: Bool { rank == 3 }
+
+        // The row IR packs one validated integer into a singleton channel.
+        // Keep the original dtype for ABI construction and inspection.
+        init(expandingIndex port: Port) throws {
+            try require(
+                (port.dtype == 6 || port.dtype == 7) && (port.rank == 1 || port.rank == 2),
+                "expected [S] or [1,S] lookup indices")
+            name = port.name
+            dimensions = port.dimensions + [1]
+            dtype = port.dtype
+        }
 
         func sequence(channelsFirst: Bool) throws -> (rows: Int?, width: Int) {
             guard rank == 2 || rank == 3, !batched || dimensions[0] == 1, !channelsFirst || batched,

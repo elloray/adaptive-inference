@@ -9,7 +9,7 @@ extension EditableModel {
 
         struct Step: Decodable {
             enum Kind: String, Decodable {
-                case projection, bias, silu, relu, sigmoid, softmax, identity, add, multiply, attention
+                case projection, gather, bias, silu, relu, sigmoid, softmax, identity, add, multiply, attention
                 case subtract, divide, power, minimum, maximum, concatenate, mean, layerNorm, rmsNorm, headRMSNorm
                 case tanh, gelu, geluTanh, erf, negate, absolute, exp, log, sqrt, reciprocal, logSoftmax
                 case leakyRelu, rotary, rotaryTable, cumulativeSum, slice, conv1d, rnn, gru, lstm
@@ -56,6 +56,9 @@ extension EditableModel {
                     "invalid editable step or misplaced attribute")
                 let kernel: TensorGraph.Step.Kernel
                 switch op {
+                case .gather:
+                    guard let weight, inputs.count == 1 else { throw AdaptiveError("expected an index and table") }
+                    kernel = .gather(weight)
                 case .projection, .bias:
                     guard let weight, inputs.count == 1 else {
                         throw AdaptiveError("expected a unary operation and a weight")

@@ -185,6 +185,7 @@ extension Dataflow.Operation {
         switch self {
         case .input: "input"
         case .linear: "linear"
+        case .gather: "gather"
         case .convolution: "conv1d"
         case .recurrent(let layer): layer.kind.rawValue
         case .activation: "activation"

@@ -53,6 +53,16 @@ extension ONNX {
                 return try recurrent(node, channels: width)
             case "Conv":
                 return try convolution(node, channels: width)
+            case "Gather":
+                // Only an immutable row table indexed by a public integer
+                // input. TensorProgram verifies the source's type and readers.
+                guard args.count == 2, values == [args[1]], width == 1,
+                    let table = weights[args[0]], table.rank == 2, let matrix = table.matrix,
+                    attrs.keys.allSatisfy({ $0 == "axis" }),
+                    case .integer(let axis) = attrs["axis"] ?? .integer(0), axis == 0 || axis == -2
+                else { throw AdaptiveError("expected row lookup in a fixed rank-two table") }
+                kernel = .gather(try parameter(args[0]))
+                channels = matrix.columns
             case "MatMul", "Gemm":
                 let gemm = node.op == "Gemm"
                 guard (gemm ? rank == 2 : attrs.isEmpty),

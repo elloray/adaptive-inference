@@ -182,7 +182,7 @@ and timings can be sensitive.
 | --- | --- | --- |
 | `.aimodel` file or directory | Exposed function descriptions and compatible NDArrays | System default, CPU for guarded mutable updates, or an allowed explicit `preference` |
 | Directory with `adaptive-graph.json` | Named reference, equivalent stateless implementations, per-asset fingerprints | The manifest's reference |
-| [ONNX file](EDITABLE.md#supported-onnx-contract) | Synchronized Float32 inputs, one data output, optional validated attention or recurrent state ports | Host, or a pinned graph route |
+| [ONNX file](EDITABLE.md#supported-onnx-contract) | Synchronized Float32 features or integer indices, one data output, optional validated attention or recurrent state ports | Host, or a pinned graph route |
 | Directory with [`adaptive-tensors.json`](EDITABLE.md) | Named operations, inline Float32 or adjacent Safetensors weights | Host, or a pinned graph route |
 | Single [Safetensors file](EDITABLE.md#external-and-embedded-weights) | Embedded version 2 graph and exact parameter inventory | Host, or a pinned graph route |
 | Directory with `echo-model.json` | Verified ASR export, tokenizer, embedding scales, audio encoder and mutable decoder | System encoder, neural-engine decoder preference on hosts exposing one, greedy prefill |
@@ -199,7 +199,7 @@ let inference = try await model.call(call.materialize())
 let outputs = try inference.output.mapValues { try TensorValues($0) }
 ```
 
-Applications with existing Core AI NDArrays should pass `FunctionInput("main", ["x": array])`. The optional JSON transport accepts `float16`, `float32`, `int32` and `uint16`. Shape and element count must agree. For a program taking a two-element vector named `x` a request looks like this.
+Applications with existing Core AI NDArrays should pass `FunctionInput("main", ["x": array])`. The optional JSON transport accepts `float16`, `float32`, `int32`, `int64` and `uint16`. JSON numbers must fit the transport exactly. For `int64` use integers with absolute value below 2⁵³. Shape and element count must agree. For a program taking a two-element vector named `x` a request looks like this.
 
 ```json
 {"entry":"main","inputs":{"x":{"dtype":"float32","shape":[2],"values":[0.5,-1]}}}

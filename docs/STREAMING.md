@@ -171,7 +171,7 @@ let result = try await engine.run(request)
   and `promptChunkRows` for the independent context and scratch limits.
 - A closed `sequence` can be longer than a single `forward`. Its
   `maxCollectedRows` covers the whole prompt and every continuation row.
-  Combined Float32 inputs and visible outputs are limited to 64 MiB per
+  Combined external inputs and visible outputs are limited to 64 MiB per
   collected request. The session, rotary-table, state and available-memory
   limits also apply. This is a logical I/O limit, not a process memory cap.
 - A session prepares the prompt chunk size, any shorter tail and any

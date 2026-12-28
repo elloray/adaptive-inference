@@ -8,6 +8,7 @@ extension ONNX {
         let nodes: [Node]
         let inputs: [Port]
         let output: Port
+        let position: String?
         let caches: [String: ManagedCache]
         let recurrences: [String: TensorProgram.RecurrentPorts]
     }
@@ -19,14 +20,21 @@ extension ONNX {
         hints: [Port], opset: Int
     ) throws -> SequenceInterface {
         let ports = inputs + outputs
-        let positionInputs = inputs.filter { $0.dtype == 7 }
+        // A position input and a user index input can both be Int64.
+        // The operator's formal operand decides who supplies it.
+        let positionNames = Set(nodes.compactMap { node -> String? in
+            node.op == "RotaryEmbedding" && node.inputs.count == 4 ? node.inputs[3] : nil
+        })
+        let positionInputs = inputs.filter { positionNames.contains($0.name) }
         let position = positionInputs.first
         try require(
-            positionInputs.count <= 1 && Set(ports.map(\.name)).count == ports.count
-                && ports.allSatisfy { ($0.dtype == 1 || $0.name == position?.name) && weights[$0.name] == nil },
+            positionInputs.count <= 1 && positionNames.count == positionInputs.count
+                && Set(ports.map(\.name)).count == ports.count
+                && inputs.allSatisfy { [1, 6, 7].contains($0.dtype) } && outputs.allSatisfy { $0.dtype == 1 }
+                && ports.allSatisfy { weights[$0.name] == nil },
             "duplicate, defaulted or unsupported ONNX interface")
         if let position {
-            try require(position.rank == 2 && position.dimensions[0] == 1, "invalid position_ids shape")
+            try require(position.dtype == 7 && position.rank == 2 && position.dimensions[0] == 1, "invalid position_ids shape")
         }
         let source = Dictionary(uniqueKeysWithValues: inputs.map { ($0.name, $0) })
         let sink = Dictionary(uniqueKeysWithValues: outputs.map { ($0.name, $0) })
@@ -53,7 +61,15 @@ extension ONNX {
         let present = sink.filter { $0.value.rank == 4 }
         let reserved = claimed.union(past.keys).union(present.keys)
         let privatePorts = reserved.union(positionInputs.map { $0.name })
-        let data = inputs.filter { !privatePorts.contains($0.name) }
+        let data = try inputs.filter { !privatePorts.contains($0.name) }.map { port -> Port in
+            if port.dtype == 1 { return port }
+            for node in nodes where node.inputs.contains(port.name) {
+                try require(
+                    node.op == "Gather" && node.inputs.count == 2 && node.inputs[1] == port.name
+                        && node.inputs[0] != port.name, "unsupported use of ONNX integer data")
+            }
+            return try Port(expandingIndex: port)
+        }
         let results = outputs.filter { !privatePorts.contains($0.name) }
         guard let first = data.first, let output = results.first, results.count == 1, data.count <= 32,
             first.rank == 2 || first.rank == 3, data.allSatisfy({ $0.rank == first.rank }), output.rank == first.rank
@@ -74,7 +90,7 @@ extension ONNX {
                 guard opset >= 23, first.rank == 3, node.inputs.count == 6, node.inputs[3].isEmpty,
                     caches[node.output] == nil, let k = past[node.inputs[4]], let v = past[node.inputs[5]],
                     let nextK = present[node.outputs[1]], let nextV = present[node.outputs[2]],
-                    k.dimensions[0] == 1, let heads = k.dimensions[1], k.dimensions[2] == nil,
+                    k.dtype == 1, v.dtype == 1, k.dimensions[0] == 1, let heads = k.dimensions[1], k.dimensions[2] == nil,
                     let width = k.dimensions[3], [v, nextK, nextV].allSatisfy({ $0.dimensions == k.dimensions })
                 else { throw AdaptiveError("invalid Attention past/present contract") }
                 for port in [k, v, nextK, nextV] {
@@ -96,7 +112,8 @@ extension ONNX {
                 },
             "unpaired, shared, or observable ONNX state ports")
         return SequenceInterface(
-            nodes: stripped, inputs: data, output: output, caches: caches, recurrences: recurrences)
+            nodes: stripped, inputs: data, output: output, position: position?.name,
+            caches: caches, recurrences: recurrences)
     }
 
     static func verifyCaches(_ caches: [String: ManagedCache], program: TensorProgram) throws {

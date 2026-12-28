@@ -22,6 +22,7 @@ public struct EditableModel: Workload {
         public let entry = "forward"
         public let input: String
         public let inputs: [TensorProgram.Input]
+        public let indexBounds: [String: Int]
         public let rows: Int?
         public let batched: Bool
         public let channelsFirst, outputChannelsFirst: Bool
@@ -122,13 +123,15 @@ public struct EditableModel: Workload {
             crossing[route.id] = try boundaryBytes(route.stages)
             if let decode = route.decodeStages { decodeCrossing[route.id] = try boundaryBytes(decode) }
         }
+        let externalBytes = 4 * (program.inputWidth + width + program.inputs.filter { $0.indexType == .int64 }.count)
         summary = Summary(
-            input: program.input, inputs: program.inputs, rows: program.rows, batched: program.batched,
+            input: program.input, inputs: program.inputs, indexBounds: program.indexBounds,
+            rows: program.rows, batched: program.batched,
             channelsFirst: program.channelsFirst, outputChannelsFirst: program.outputChannelsFirst,
             inputWidth: program.inputWidth, maxRows: program.rows ?? maxRows,
             managedPositions: program.managedPositions, output: program.output, outputWidth: width, state: schema,
             maxSessionRows: stream?.maxRows, promptChunkRows: stream?.chunkRows,
-            maxCollectedRows: stream.map { min($0.maxRows, (64 << 20) / 4 / (program.inputWidth + width)) },
+            maxCollectedRows: stream.map { min($0.maxRows, (64 << 20) / externalBytes) },
             operations: Dictionary(grouping: values, by: \.operation).mapValues(\.count),
             values: values, peakLiveBytesPerRow: analysis.peakBytes, boundaryBytesPerRow: crossing,
             decodeBoundaryBytesPerRow: decodeCrossing)

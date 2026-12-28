@@ -4,7 +4,7 @@ import CoreAI
 /// An optional transport for small graph requests and calibration fixtures.
 /// Applications that already have NDArrays can call FunctionInput directly.
 public struct TensorValues: Codable, Sendable {
-    public enum DType: String, Sendable, Codable { case float32, float16, int32, uint16 }
+    public enum DType: String, Sendable, Codable { case float32, float16, int32, int64, uint16 }
     public let shape: [Int]
     public let dtype: DType
     public let values: [Double]
@@ -19,6 +19,13 @@ public struct TensorValues: Codable, Sendable {
     private func validate() throws {
         let n = try product(shape)
         try require(n == values.count && values.allSatisfy(\.isFinite), "invalid tensor data")
+        // JSON transport represents numbers as Double. Never silently round
+        // Int64 tensor values outside the consecutive safe-integer interval.
+        if dtype == .int64 {
+            try require(
+                values.allSatisfy { abs($0) < 9_007_199_254_740_992 && Int64(exactly: $0) != nil },
+                "int64 tensor outside the exact JSON range")
+        }
     }
 
     public init(_ tensor: NDArray) throws {
@@ -32,6 +39,9 @@ public struct TensorValues: Codable, Sendable {
         case .int32:
             try self.init(
                 shape: tensor.shape, dtype: .int32, values: tensor.values(Int32.self).map(Double.init))
+        case .int64:
+            try self.init(
+                shape: tensor.shape, dtype: .int64, values: tensor.values(Int64.self).map(Double.init))
         case .uint16:
             try self.init(
                 shape: tensor.shape, dtype: .uint16, values: tensor.values(UInt16.self).map(Double.init))
@@ -56,6 +66,8 @@ public struct TensorValues: Codable, Sendable {
                     guard let i = Int32(exactly: v) else { throw AdaptiveError("invalid int32") }
                     return i
                 }, shape)
+        case .int64:
+            return try NDArray(values.map { Int64($0) }, shape)
         case .uint16:
             return try NDArray(
                 values.map { v -> UInt16 in
@@ -73,7 +85,7 @@ public struct TensorValues: Codable, Sendable {
         for (key, tensor) in output {
             let a = try Self(tensor), b = try Self(reference.tensor(key))
             guard a.shape == b.shape, a.dtype == b.dtype else { return false }
-            if a.dtype == .int32 || a.dtype == .uint16 {
+            if a.dtype == .int32 || a.dtype == .int64 || a.dtype == .uint16 {
                 if a.values != b.values { return false }
                 continue
             }

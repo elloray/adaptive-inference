@@ -13,6 +13,7 @@ public struct TensorProgram: Sendable {
     public struct Step: Sendable {
         public enum Kernel: Hashable, Sendable {
             case projection(String)
+            case gather(String)
             case bias(String)
             case convolution(TemporalConvolution, weight: String)
             case recurrent(RecurrentLayer)
@@ -33,7 +34,7 @@ public struct TensorProgram: Sendable {
 
             var parameters: [String] {
                 switch self {
-                case .projection(let id), .bias(let id), .channel(_, let id, _), .convolution(_, let id): [id]
+                case .gather(let id), .projection(let id), .bias(let id), .channel(_, let id, _), .convolution(_, let id): [id]
                 case .recurrent(let layer): layer.parameters
                 case .rotaryTable(let t): [t.cosine, t.sine]
                 case .normalize(_, let gain, let bias, _): [gain] + (bias.map { [$0] } ?? [])
@@ -44,6 +45,7 @@ public struct TensorProgram: Sendable {
             public var operation: String {
                 switch self {
                 case .projection: "projection"
+                case .gather: "gather"
                 case .bias: "bias"
                 case .convolution: "conv1d"
                 case .recurrent(let layer): layer.kind.rawValue
@@ -83,6 +85,8 @@ public struct TensorProgram: Sendable {
     /// The external input name is canonicalized to "input" in steps and graph.
     public let input, output: String
     public let inputs: [Input]
+    /// Each external integer port accepts values in [-bound, bound).
+    public let indexBounds: [String: Int]
     public let cachePorts: [String: CachePorts]
     public let recurrentPorts: [String: RecurrentPorts]
     public let inputWidth: Int
@@ -116,7 +120,7 @@ public struct TensorProgram: Sendable {
         channelsFirst: Bool = false, outputChannelsFirst: Bool = false,
         steps declared: [Step], weights: [String: Matrix],
         output: String, preserveOrder: Bool, inventoryDigest: String? = nil,
-        ports: [Input]? = nil, cachePorts: [String: CachePorts] = [:],
+        ports: [Input]? = nil, indexBounds: [String: Int] = [:], cachePorts: [String: CachePorts] = [:],
         recurrentPorts: [String: RecurrentPorts] = [:]
     ) throws {
         try require(
@@ -129,6 +133,9 @@ public struct TensorProgram: Sendable {
         var digests = [String: String]()
         for declaration in declared {
             let name = declaration.name
+            if case .gather = declaration.kernel {
+                try require(!indexBounds.isEmpty, "declare an integer gather input")
+            }
             try require(
                 name != input && name != "input" && definitions[name] == nil
                     && (input == "input" || !declaration.inputs.contains("input")),
@@ -169,6 +176,7 @@ public struct TensorProgram: Sendable {
         let used = Set(ordered.flatMap { $0.kernel.parameters })
         self.input = input
         self.inputs = ports ?? [Input(input, width: inputWidth)]
+        self.indexBounds = indexBounds
         self.cachePorts = cachePorts
         self.recurrentPorts = recurrentPorts
         self.output = output

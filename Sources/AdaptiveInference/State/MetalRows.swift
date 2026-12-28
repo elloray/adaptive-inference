@@ -6,6 +6,7 @@ import MetalPerformanceShaders
 /// prompt tiles, tails, single tokens and concurrent sessions.
 struct MetalRows: Sendable {
     private enum Kernel: String, CaseIterable {
+        case lookup = "adaptive_gather_rows"
         case vector = "adaptive_projection_vector"
         case finite = "adaptive_projection_finite"
         case activation = "adaptive_row_activation"
@@ -26,7 +27,7 @@ struct MetalRows: Sendable {
     static func supports(_ kernel: TensorProgram.Step.Kernel) -> Bool {
         switch kernel {
         case .unary(.erf), .unary(.gelu): false
-        case .projection, .bias, .normalize, .silu, .relu, .sigmoid, .identity, .slice,
+        case .gather, .projection, .bias, .normalize, .silu, .relu, .sigmoid, .identity, .slice,
             .leakyRelu, .mean, .softmax, .unary, .concatenate: true
         default: false
         }
@@ -77,6 +78,14 @@ struct MetalRows: Sendable {
         }
         switch kernel {
         case .identity: return x
+        case .gather(let name):
+            let table = try parameter(name)
+            try require(x.columns == 1 && table.rows <= 1 << 24, "invalid Metal lookup table")
+            let y = try output(table.columns)
+            try dispatch(
+                .lookup, y.rows * y.columns, [x.buffer, table.buffer, y.buffer],
+                [UInt32(table.rows), UInt32(table.columns)])
+            return y
         case .projection(let name):
             let w = try parameter(name)
             try require(w.columns == x.columns, "invalid projection geometry")
@@ -169,6 +178,21 @@ struct MetalRows: Sendable {
 
         inline void require_finite(float v, device atomic_uint *invalid) {
             if (!isfinite(v)) atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+        }
+
+        kernel void adaptive_gather_rows(
+            device const float *ids [[buffer(0)]], device const float *table [[buffer(1)]],
+            device float *y [[buffer(2)]], device atomic_uint *invalid [[buffer(6)]],
+            constant uint *p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+            uint width=p[1];
+            float index=ids[i/width], count=float(p[0]);
+            if (!isfinite(index) || index < -count || index >= count || index != trunc(index)) {
+                atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+                y[i]=0.0f;
+                return;
+            }
+            uint row=uint(index < 0.0f ? index+count : index);
+            y[i]=table[row*width + i%width];
         }
 
         kernel void adaptive_projection_vector(

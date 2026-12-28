@@ -31,7 +31,7 @@ the following `call.json` for three positions.
 
 The Swift decoder reads the [ONNX wire format](https://github.com/onnx/onnx/blob/v1.20.0/onnx/onnx.proto3).
 It accepts standard-domain IR versions 7–13, opsets 13–25, up to 32 synchronized
-Float32 data inputs and one data output. Supported layouts are `[S,C]`,
+Float32 feature or integer index inputs and one Float32 data output. Feature layouts are `[S,C]`,
 `[1,S,C]` and `[1,C,S]` with static channels and a fixed or dynamic sequence
 length. Axis order is constrained by operators, explicit transposes and
 symbolic time dimensions. Ambiguous pointwise graphs default to channels
@@ -40,6 +40,7 @@ the row count. The internal request shape is `[S,sum(input widths)]`.
 
 | Operator | Supported semantics |
 | --- | --- |
+| [Gather](https://onnx.ai/onnx/operators/onnx__Gather.html) | Rank-two Float32 table, axis 0 or −2, with Int32 or Int64 indices of shape `[S]` or `[1,S]`. Supports the CPU and resident Metal lookup. |
 | Constant, MatMul, Gemm | Inline dense Float32, bounded integer shape/axis constants, matrix on the right. Rank-two Gemm with unit scaling, optional right transpose and channel bias. |
 | [Cast](https://onnx.ai/onnx/operators/onnx__Cast.html) | Constant Float16, BFloat16 or Float32 to Float32. |
 | [DequantizeLinear](https://onnx.ai/onnx/operators/onnx__DequantizeLinear.html) | Constant Int8 or UInt8 to Float32 with positive Float32 scalar or per-axis scales. The optional zero point must have the source dtype and the scale shape. |
@@ -84,6 +85,26 @@ sequences use bounded chunks. External ONNX weights, sparse tensors,
 custom operations, control flow, arbitrary masks and unsupported
 broadcasting fail import. No model-supplied executable code is loaded.
 Treat the model itself as a trusted asset.
+
+### Indexed inputs
+
+An application can supply IDs directly when the graph declares a lookup.
+For a batched port called `ids` this is a complete input, provided that
+its tables have at least three rows.
+
+```json
+{"entry":"forward","inputs":{"ids":{"dtype":"int64","shape":[1,3],"values":[0,2,1]}}}
+```
+
+`inspect` lists the port's `indexType` and the exclusive upper bound in
+`editable.indexBounds`. For a table with N rows, indices in `[-N,N)` are
+valid. Negative indices count from the end of each table. Shared ID inputs
+must be valid for every reader. The Swift adapter checks the original integer
+values before packing them into one exact Float32 channel. Tables are limited
+to 2²⁴ rows and the model's parameter budget. A separate position input for
+rotary embedding belongs to the session. Index ports cannot be used as float
+features. Input IDs need no vocabulary, tokenizer, or language-model policy
+inside the graph executor.
 
 ## JSON model and request
 
@@ -143,7 +164,7 @@ print(output, result.receipt.decision)
 
 ## JSON operators and limits
 
-Each input has shape `[rows, channels]` with finite Float32 elements. All
+Feature inputs have shape `[rows, channels]` with finite Float32 elements. All
 steps preserve the row count. The default input is `input`. For several
 ports declare, for example, `"inputs":[{"name":"x","width":2},{"name":"y","width":1}]`
 with `"inputWidth":3` and use the external names in the steps. Each step
@@ -152,6 +173,7 @@ has a unique name. `output` names one step. The ordinary entry is `forward`.
 
 | Operator | Semantics and fields |
 | --- | --- |
+| `gather` | One input declared with `{"name":"ids","width":1,"indexType":"int32"}` or `int64`. Pass `[rows]` indices. `weight` names a `[vocabulary,channels]` table. |
 | `projection`, `bias` | One input. `weight` names a matrix with shape `[output,input]` or a one-row bias. A projection computes x × Wᵀ. |
 | `silu`, `sigmoid`, `relu`, `leakyRelu`, `identity`, `tanh`, `gelu`, `geluTanh`, `erf` | One input. Optional `slope` for `leakyRelu` defaults to 0.01. |
 | `negate`, `absolute`, `exp`, `log`, `sqrt`, `reciprocal` | One elementwise input |

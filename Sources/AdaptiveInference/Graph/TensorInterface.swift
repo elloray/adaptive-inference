@@ -3,12 +3,22 @@ import Foundation
 
 public extension TensorProgram {
     struct Input: Hashable, Codable, Sendable {
+        public enum IndexType: String, Codable, Sendable { case int32, int64 }
         public let name: String
         public let width: Int
+        /// An index port drops the trailing singleton channel in the public ABI.
+        public let indexType: IndexType?
 
         public init(_ name: String, width: Int) {
             self.name = name
             self.width = width
+            indexType = nil
+        }
+
+        public init(_ name: String, indices type: IndexType) {
+            self.name = name
+            width = 1
+            indexType = type
         }
     }
 
@@ -50,6 +60,8 @@ extension TensorProgram {
         else { throw AdaptiveError("invalid input port declarations") }
         let total = ports.reduce(0) { $0 + $1.width }
         try require(total <= 65536, "combined input is too wide")
+        let bounds = try Self.gatherBounds(ports, steps: steps, weights: weights)
+        try require(bounds.isEmpty || !channelsFirst, "index inputs require time-major rows")
         var lowered = steps
         if ports.count > 1 {
             var reserved = Set(steps.map(\.name)).union(names)
@@ -79,7 +91,7 @@ extension TensorProgram {
             input: ports.count == 1 ? first.name : "input", inputWidth: total, rows: rows, batched: batched,
             channelsFirst: channelsFirst, outputChannelsFirst: outputChannelsFirst,
             steps: lowered, weights: weights, output: output, preserveOrder: false,
-            ports: ports, cachePorts: cachePorts, recurrentPorts: recurrentPorts)
+            ports: ports, indexBounds: bounds, cachePorts: cachePorts, recurrentPorts: recurrentPorts)
     }
 
     func checkedRows(_ tensors: [String: NDArray], limit: Int) throws -> Int {
@@ -87,7 +99,17 @@ extension TensorProgram {
         var count: Int?
         for port in inputs {
             guard let x = tensors[port.name] else { throw AdaptiveError("missing graph input \(port.name)") }
-            let n = try checkedRows(x, limit: limit, width: port.width)
+            let n: Int
+            if let type = port.indexType {
+                let shape = x.shape
+                guard shape.count == (batched ? 2 : 1), !batched || shape[0] == 1,
+                    x.scalarType == (type == .int32 ? .int32 : .int64), let length = shape.last,
+                    length > 0, length <= limit, rows == nil || rows == length
+                else { throw AdaptiveError("invalid index shape or integer type") }
+                n = length
+            } else {
+                n = try checkedRows(x, limit: limit, width: port.width)
+            }
             try require(count == nil || count == n, "graph inputs have different sequence lengths")
             count = n
         }
@@ -97,13 +119,20 @@ extension TensorProgram {
 
     func matrix(_ tensors: [String: NDArray], limit: Int) throws -> Matrix {
         let n = try checkedRows(tensors, limit: limit)
-        if inputs.count == 1 { return try matrix(tensors.tensor(inputs[0].name), limit: limit) }
+        if inputs.count == 1, inputs[0].indexType == nil {
+            return try matrix(tensors.tensor(inputs[0].name), limit: limit)
+        }
         let values = try inputs.map { port -> Matrix in
             let x = try tensors.tensor(port.name)
+            if let type = port.indexType {
+                guard let bound = indexBounds[port.name] else { throw AdaptiveError("missing gather bound") }
+                return try Matrix.indices(x, type: type, bound: bound)
+            }
             let data = try x.values(Float.self)
             if channelsFirst { return try Matrix(rows: port.width, columns: n, data).transpose() }
             return try Matrix(rows: n, columns: port.width, data)
         }
+        if values.count == 1 { return values[0] }
         return try Matrix.concatenateChannels(values)
     }
 }

@@ -293,6 +293,7 @@ protocol Scalar: BitwiseCopyable {
 extension Float16: Scalar { static let kind = NDArray.ScalarType.float16 }
 extension Float: Scalar { static let kind = NDArray.ScalarType.float32 }
 extension Int32: Scalar { static let kind = NDArray.ScalarType.int32 }
+extension Int64: Scalar { static let kind = NDArray.ScalarType.int64 }
 extension UInt16: Scalar { static let kind = NDArray.ScalarType.uint16 }
 
 extension NDArray {

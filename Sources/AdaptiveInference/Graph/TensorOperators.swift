@@ -5,6 +5,9 @@ extension TensorProgram.Step.Kernel {
     /// for declarations that will be pruned and for executable values.
     func descriptor(_ weights: [String: Matrix], signature: inout [String]) throws -> Dataflow.Operation {
         switch self {
+        case .gather(let id):
+            guard let table = weights[id] else { throw AdaptiveError("missing gather table") }
+            return .gather(channels: table.columns)
         case .projection(let id):
             guard let weight = weights[id] else { throw AdaptiveError("missing projection") }
             return .linear(channels: weight.rows)
@@ -68,6 +71,7 @@ extension TensorProgram.Step.Kernel {
             guard let m = weights[id] else { throw AdaptiveError("missing tensor parameter") }
             let valid: Bool
             switch self {
+            case .gather: valid = width == 1 && m.rows <= 1 << 24
             case .projection: valid = m.columns == width
             case .convolution(let conv, _):
                 try conv.validate(filter: m, width: width)
@@ -97,6 +101,8 @@ extension TensorProgram.Step.Kernel {
             return value
         }
         switch self {
+        case .gather(let name):
+            return try x.gatherRows(from: parameter(name))
         case .projection(let name):
             let w = try parameter(name)
             if pointwise { return try device.pointwise(x.transpose(), weights: w).transpose() }

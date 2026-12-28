@@ -45,6 +45,10 @@ extension ONNX {
         let ports = try inputs.map { port -> TensorProgram.Input in
             let other = try port.sequence(channelsFirst: channelsFirst)
             try require(other.rows == shape.rows, "expected synchronized ONNX sequence lengths")
+            if port.dtype == 6 || port.dtype == 7 {
+                try require(!channelsFirst && other.width == 1, "invalid ONNX index order")
+                return .init(port.name, indices: port.dtype == 6 ? .int32 : .int64)
+            }
             return .init(port.name, width: other.width)
         }
         var widths = Dictionary(uniqueKeysWithValues: ports.map { ($0.name, $0.width) })

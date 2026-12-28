@@ -35,7 +35,7 @@ extension ONNX {
                 case "Transpose" where adapter: requireChannels = false
                 case "Conv": requireChannels = true
                 case "BatchNormalization": requireChannels = inputs.first?.rank == 3
-                case "MatMul", "Gemm", "LayerNormalization", "RMSNormalization", "Attention", "RotaryEmbedding":
+                case "Gather", "MatMul", "Gemm", "LayerNormalization", "RMSNormalization", "Attention", "RotaryEmbedding":
                     requireChannels = false
                 case "Transpose":
                     try require(
