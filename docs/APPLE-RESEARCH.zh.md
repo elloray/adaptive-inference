@@ -44,7 +44,8 @@ Apple 基础模型的[逐算子精度选择](https://machinelearning.apple.com/r
 | ANSA、UPSCALE | [图分析](../Sources/AdaptiveInference/Graph/Analysis.swift)按依赖排序，追踪共享输入、最后一次读取、动态形状和逻辑存活量。[切分器](../Sources/AdaptiveInference/Graph/Partitioning.swift)先把共用状态及不可转移值的读者放在同一设备，再用有限预算尝试多处分割。 |
 | MobileOne、LLM in a Flash | [路线估算](../Sources/AdaptiveInference/Graph/Dataflow.swift)区分常驻与冷加载，也区分计算、传递与临时内存。调用端提供分段耗时和方向相关的传递开销，缺少可用传递路径的候选被排除。此处没有实现闪存分页。 |
 | MobileOne、Talaria | [计时筛选](../Sources/AdaptiveInference/Graph/TimingScreen.swift)只在未接功率计的校准中处理普通混合投影。以开发样本上各阶段的耗时中位数初选，实测范围可能重叠时保留复测机会。已计入 MPS 调用的打包、等待和回读不再收费。是否启用仍取决于完整请求的数值检查及多轮结果。 |
-| 可观察的切分理由 | [可编辑模型](EDITABLE.md)通过 `inspect` 展示依赖、读者、逻辑存活量和不同路线的跨界字节。当前文件格式限小型二维 Float32 图，投影可用 CPU 与 MPS。它不负责生成 ANE 程序。 |
+| 可观察的切分理由 | [可编辑模型](EDITABLE.md)通过 `inspect` 展示依赖、读者、逻辑存活量和不同路线的跨界字节。ONNX 子集和 JSON 共用 [TensorProgram](../Sources/AdaptiveInference/Graph/TensorProgram.swift)，支持二维及 ONNX 的单批次三维 Float32 接口。 |
+| ANE Transformer | [生成器](../Sources/AdaptiveInference/Runtime/ANEGraph.swift)将可见投影转为通道优先的 1×1 卷积，比较同源投影融合、按头处理及保留完整 K/V 的查询分块。生成的是 Core ML 模型，允许系统回退 CPU。仅对支持的无状态片段生成候选，未经实机验证。 |
 | 共享分支和设备边界 | 对提供组合声明的 Core AI 模型，[程序拓扑](../Sources/AdaptiveInference/Models/ProgramTopology.swift)尝试把有直接依赖关系的中间函数一起切换偏好。搜索时只知道命名值，无法由此判断真实传输量。 |
 
 例如，某张量既有残差读者，又被两个分支使用。同一张量出现在同一消费者的两个参数时只计一条传递边。若两个不同消费者都跨设备取值，通用估算按两次算，直到执行器明确提供复用依据。可组合 Core AI 函数的初筛只统计跨界的不同张量名，用来决定先考察哪些组合。两种数字都不能当成硬件传输次数。

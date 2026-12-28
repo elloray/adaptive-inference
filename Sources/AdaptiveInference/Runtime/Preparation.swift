@@ -129,6 +129,7 @@ public enum AdmissionFailure: Error, Sendable {
     case busy
     case insufficientMemory
     case unavailable
+    case specialization(domain: String, code: Int)
 }
 
 public struct Lookahead: Sendable {

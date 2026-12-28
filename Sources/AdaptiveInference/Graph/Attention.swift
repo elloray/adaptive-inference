@@ -86,7 +86,18 @@ public struct Attention: Hashable, Codable, Sendable {
                                 let key = (b * keys + j) * kvWidth + kv
                                 var dot: Float = 0
                                 for d in 0..<width { dot += q.elements[query + d] * k.elements[key + d] }
-                                scores[address(h, i, j)] = dot * factor
+                                var scaled = dot * factor
+                                if !dot.isFinite {
+                                    // A legal scaled dot product can fit Float even when
+                                    // the unscaled sum overflows. Keep the hot path FP32.
+                                    var sum = 0.0
+                                    for d in 0..<width {
+                                        sum += Double(q.elements[query + d]) * Double(k.elements[key + d])
+                                    }
+                                    scaled = Float(sum / sqrt(Double(width)))
+                                    try require(scaled.isFinite, "non-finite attention score")
+                                }
+                                scores[address(h, i, j)] = scaled
                             }
                         }
                     }

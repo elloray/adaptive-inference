@@ -34,8 +34,8 @@ The next ordinary request still uses the original objective.
 | Stateless `.aimodel` | `call(FunctionInput)` | Function and shape, optional discovery of equivalent chains, Core AI preferences |
 | Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
 | Recurrent programs | `SequenceWorkload`, `SequenceSession` | Choose by shape and step count, pin native state, explicit tensor links or recomputation for the session |
-| [Editable tensor directory](docs/EDITABLE.md) | `call(FunctionInput)` | Small, unordered Float32 graphs with CPU and MPS placement search |
-| Editable `TensorGraph` | `Engine.run(Matrix)` | CPU operations, MPS projections, verified Core AI regions and whole functions |
+| [ONNX subset and editable JSON](docs/EDITABLE.md) | `call(FunctionInput)` | Swift graph import, generated CPU, MPSGraph and Core ML candidates |
+| `TensorProgram` and `TensorGraph` | `Engine.run(Matrix)` | Typed operators, region search and optional prebuilt Core AI variants |
 | Dense Qwen2 package | `generate(Prompt)` | Full recomputation, paged CPU, fused projections, MPS and supplied static programs |
 | Supported quantized Qwen3-ASR export | `transcribe(Waveform)` | Accelerate features, encoder preference, prefill strategy, pinned stateful decoder |
 | Custom model | `Workload` and `Engine.run` | Application-defined operations with a common qualification and scheduling protocol |
@@ -54,7 +54,12 @@ a qualified pipeline that uses one preference. See [the comparison in the
 decision receipt](docs/API.md#when-to-split-a-graph) for matched savings,
 noise and the reason a boundary was accepted or rejected.
 
-For a worked model and a request, see [the editable model example](docs/EDITABLE.md).
+The [native graph importer](docs/EDITABLE.md) is under development and has
+not been built or validated on this branch. Supported ONNX files can use the
+same load call as other models. For a graph with one input named `X`, use
+`try await model.call(FunctionInput("forward", ["X": tensor]))`. Inspect the
+file for its actual input name, rank and channel count. Generated Core ML
+routes permit CPU fallback. A region boundary currently passes through host memory.
 The [Apple research notes](docs/APPLE-RESEARCH.zh.md) explain the design tradeoffs
 and separate ideas for future work from measured results.
 

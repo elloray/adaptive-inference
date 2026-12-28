@@ -6,9 +6,22 @@ import Foundation
 public struct EditableModel: Workload {
     public static let filename = "adaptive-tensors.json"
 
+    public enum Format: String, Sendable {
+        case onnx, editable
+    }
+
+    /// Source recognition only. The decoder still validates the entire asset.
+    public static func format(at root: URL) -> Format? {
+        if root.pathExtension.lowercased() == "onnx" { return .onnx }
+        if FileManager.default.fileExists(atPath: root.appending(path: filename).path) { return .editable }
+        return nil
+    }
+
     public struct Summary: Encodable, Sendable {
         public let entry = "forward"
-        public let input = "input"
+        public let input: String
+        public let rows: Int?
+        public let batched: Bool
         public let inputWidth, maxRows: Int
         public let output: String
         public let outputWidth: Int
@@ -32,7 +45,9 @@ public struct EditableModel: Workload {
         }
 
         struct Step: Decodable {
-            enum Kind: String, Decodable { case projection, silu, add, attention }
+            enum Kind: String, Decodable {
+                case projection, bias, silu, relu, sigmoid, softmax, identity, add, multiply, attention
+            }
             let name: String
             let op: Kind
             let inputs: [String]
@@ -47,21 +62,31 @@ public struct EditableModel: Workload {
                     "invalid editable step")
                 let kernel: TensorGraph.Step.Kernel
                 switch op {
-                case .projection:
+                case .projection, .bias:
                     guard let weight, attention == nil, causal == nil, inputs.count == 1 else {
-                        throw AdaptiveError("expected a unary projection and a weight")
+                        throw AdaptiveError("expected a unary operation and a weight")
                     }
-                    kernel = .projection(weight)
+                    kernel = op == .projection ? .projection(weight) : .bias(weight)
                 case .attention:
                     guard let attention, let causal, weight == nil, inputs.count == 3 else {
                         throw AdaptiveError("expected Q, K, V, head dimensions and a causal flag")
                     }
                     kernel = .attention(attention, causal: causal)
-                case .silu, .add:
+                default:
+                    let binary = op == .add || op == .multiply
                     try require(
                         weight == nil && attention == nil && causal == nil
-                            && inputs.count == (op == .silu ? 1 : 2), "invalid pointwise operation")
-                    kernel = op == .silu ? .silu : .add
+                            && inputs.count == (binary ? 2 : 1), "invalid pointwise operation")
+                    switch op {
+                    case .silu: kernel = .silu
+                    case .relu: kernel = .relu
+                    case .sigmoid: kernel = .sigmoid
+                    case .softmax: kernel = .softmax
+                    case .identity: kernel = .identity
+                    case .add: kernel = .add
+                    case .multiply: kernel = .multiply
+                    default: throw AdaptiveError("unknown pointwise operation")
+                    }
                 }
                 return .init(name, kernel, inputs: inputs)
             }
@@ -77,22 +102,68 @@ public struct EditableModel: Workload {
     public let parameterBytes: Int
     public let identity: PlanIdentity
     public let graph: TensorGraph
+    public var program: TensorProgram { graph.program }
     public var baseline: String { graph.baseline }
     public var graphExecutions: [String: GraphExecution] { graph.graphExecutions }
     public var resident: Set<String> { graph.resident }
 
     public init(at directory: URL, trustedDigest: String? = nil, budget: Int? = nil) throws {
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
-        let url = try AssetInventory.checkedURL(root, Self.filename)
+        let onnx = Self.format(at: root) == .onnx
+        let url = try onnx
+            ? AssetInventory.checkedURL(root.deletingLastPathComponent(), root.lastPathComponent)
+            : AssetInventory.checkedURL(root, Self.filename)
         let length = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? -1
-        try require((1...(8 << 20)).contains(length), "invalid editable manifest size")
+        let limit = (onnx ? 128 : 8) << 20
+        try require((1...limit).contains(length), "invalid editable model size")
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         guard let data = try file.read(upToCount: length + 1), data.count == length else {
-            throw AdaptiveError("editable manifest changed while reading")
+            throw AdaptiveError("editable model changed while reading")
         }
         let digest = Evidence.digest(data)
-        try require(trustedDigest == nil || trustedDigest == digest, "untrusted editable manifest")
+        try require(trustedDigest == nil || trustedDigest == digest, "untrusted editable model")
+        let program = try onnx
+            ? ONNX.decode(data, budget: min(budget ?? Int.max, 64 << 20))
+            : Self.decodeManifest(data, budget: budget)
+        let model = try TensorGraph(program: program, maxPlacements: 32, maxScoreElements: 1 << 22)
+        // All supported operations preserve rows. Bound the total logical
+        // activations, including branches. TensorGraph also checks scratch.
+        let analysis = try model.graph.analyze(specializations: ["input": [1, program.inputWidth]])
+        let perRow = analysis.bytes.values.reduce(0, +)
+        guard let width = analysis.shapes[program.output]?.dimensions.last, perRow > 0, perRow <= 64 << 20 else {
+            throw AdaptiveError("invalid editable output or activation size")
+        }
+        let graph = model.graph
+        let operations = Dictionary(uniqueKeysWithValues: program.steps.map { ($0.name, $0.kernel.operation) })
+        let values = graph.nodes.map { node in
+            Summary.Value(
+                name: node.name, operation: operations[node.name] ?? node.operation.kind, inputs: node.inputs,
+                depth: analysis.depth[node.name]!, readers: analysis.fanOut[node.name]!,
+                lastUse: graph.lastUse[node.name]!, bytesPerRow: analysis.bytes[node.name]!)
+        }
+        var crossing = [String: Int]()
+        for route in model.identity.routes {
+            let placement = Dictionary(uniqueKeysWithValues: route.stages.map { ($0.name, $0.backend) })
+            let cuts = try graph.cuts(for: placement)
+            crossing[route.id] = cuts.reduce(0) { $0 + analysis.bytes[$1.source]! }
+        }
+        let maxRows = min(2048, (64 << 20) / perRow)
+        try require((program.rows ?? 1) <= maxRows, "fixed rows exceed activation budget")
+        summary = Summary(
+            input: program.input, rows: program.rows, batched: program.batched,
+            inputWidth: program.inputWidth, maxRows: program.rows ?? maxRows,
+            output: program.output, outputWidth: width,
+            operations: Dictionary(grouping: values, by: \.operation).mapValues(\.count),
+            values: values, peakLiveBytesPerRow: analysis.peakBytes, boundaryBytesPerRow: crossing)
+        parameterBytes = program.weights.values.reduce(0) { $0 + $1.elements.count * 4 }
+        self.graph = model
+        identity = try PlanIdentity(
+            model: digest, revision: (onnx ? "onnx-1/" : "editable-2/") + model.identity.revision,
+            routes: model.identity.routes, hardware: model.identity.hardware)
+    }
+
+    private static func decodeManifest(_ data: Data, budget: Int?) throws -> TensorProgram {
         let spec = try JSONDecoder().decode(Manifest.self, from: data)
         try require(
             spec.version == 1 && (1...65536).contains(spec.inputWidth) && (1...128).contains(spec.steps.count)
@@ -112,65 +183,55 @@ public struct EditableModel: Workload {
             matrices[name] = try Matrix(rows: weight.rows, columns: weight.columns, weight.values)
             bytes += weight.values.count * 4
         }
-        let metal = matrices.isEmpty ? nil : (try? MetalExecutor())
-        let model = try TensorGraph(
-            inputWidth: spec.inputWidth, steps: steps, weights: matrices, metal: metal,
-            maxPlacements: 32, maxScoreElements: 1 << 22, output: spec.output)
-        // All supported operations preserve rows. Bound the total logical
-        // activations, including branches. TensorGraph also checks scratch.
-        let analysis = try model.graph.analyze(specializations: ["input": [1, spec.inputWidth]])
-        let perRow = analysis.bytes.values.reduce(0, +)
-        guard let width = analysis.shapes[spec.output]?.dimensions.last, perRow > 0, perRow <= 64 << 20 else {
-            throw AdaptiveError("invalid editable output or activation size")
-        }
-        let graph = model.graph
-        let values = graph.nodes.map { node in
-            Summary.Value(
-                name: node.name, operation: node.operation.kind, inputs: node.inputs,
-                depth: analysis.depth[node.name]!, readers: analysis.fanOut[node.name]!,
-                lastUse: graph.lastUse[node.name]!, bytesPerRow: analysis.bytes[node.name]!)
-        }
-        var crossing = [String: Int]()
-        for route in model.identity.routes {
-            let placement = Dictionary(uniqueKeysWithValues: route.stages.map { ($0.name, $0.backend) })
-            let cuts = try graph.cuts(for: placement)
-            crossing[route.id] = cuts.reduce(0) { $0 + analysis.bytes[$1.source]! }
-        }
-        summary = Summary(
-            inputWidth: spec.inputWidth, maxRows: min(2048, (64 << 20) / perRow),
-            output: spec.output, outputWidth: width, operations: analysis.operationCounts,
-            values: values, peakLiveBytesPerRow: analysis.peakBytes, boundaryBytesPerRow: crossing)
-        parameterBytes = bytes
-        self.graph = model
-        identity = try PlanIdentity(
-            model: digest, revision: "editable-1/" + model.identity.revision,
-            routes: model.identity.routes, hardware: model.identity.hardware)
+        return try TensorProgram(
+            input: "input", inputWidth: spec.inputWidth, steps: steps, weights: matrices, output: spec.output)
     }
 
     private func tensor(_ input: FunctionInput) throws -> NDArray {
         guard input.entry == summary.entry, input.tensors.count == 1,
             let tensor = input.tensors[summary.input], tensor.scalarType == .float32,
-            tensor.shape.count == 2, (1...summary.maxRows).contains(tensor.shape[0]),
-            tensor.shape[1] == summary.inputWidth
-        else { throw AdaptiveError("expected forward(input) with a compatible 2D float32 tensor") }
+            tensor.shape.count == (summary.batched ? 3 : 2),
+            !summary.batched || tensor.shape[0] == 1,
+            let rows = tensor.shape.dropLast().last, (1...summary.maxRows).contains(rows),
+            summary.rows == nil || rows == summary.rows,
+            tensor.shape.last == summary.inputWidth
+        else { throw AdaptiveError("expected forward(\(summary.input)) with a compatible float32 tensor") }
         return tensor
     }
 
     public func classify(_ input: FunctionInput) throws -> RequestClass {
-        try RequestClass(summary.entry, shape: tensor(input).shape)
+        try RequestClass(summary.entry, shape: Array(tensor(input).shape.suffix(2)))
     }
 
     public func available(for request: RequestClass) async -> Set<String> {
-        await graph.available(for: request)
+        guard let rows = request.shape.first, rows <= summary.maxRows else { return [] }
+        return await graph.available(for: request)
+    }
+
+    public func residentRoutes(for request: RequestClass) async -> Set<String> {
+        await graph.residentRoutes(for: request)
+    }
+
+    public func bind(_ request: RequestClass, route: String, resources: Resources) async throws
+        -> BoundRoute<FunctionInput, [String: NDArray]>
+    {
+        guard let rows = request.shape.first, rows <= summary.maxRows else { throw AdmissionFailure.unavailable }
+        let bound = try await graph.bind(request, route: route, resources: resources)
+        return BoundRoute(setupMS: bound.setupMS) { input in
+            let result = try await bound.run(self.matrix(input)).tensor
+            let shape = (self.summary.batched ? [1] : []) + [result.rows, result.columns]
+            return [self.summary.output: try NDArray(result.elements, shape)]
+        }
     }
 
     public func admit(_ request: RequestClass, route: String, resources: Resources) async throws {
-        try await graph.admit(request, route: route, resources: resources)
+        _ = try await bind(request, route: route, resources: resources)
     }
 
     private func matrix(_ input: FunctionInput) throws -> Matrix {
         let value = try tensor(input)
-        return try Matrix(rows: value.shape[0], columns: summary.inputWidth, value.values(Float.self))
+        return try Matrix(
+            rows: value.shape[summary.batched ? 1 : 0], columns: summary.inputWidth, value.values(Float.self))
     }
 
     public func calibrationRoutes(_ input: FunctionInput, candidates: Set<String>) async throws -> Set<String> {
@@ -178,7 +239,7 @@ public struct EditableModel: Workload {
     }
 
     public func execute(_ input: FunctionInput, route: String) async throws -> [String: NDArray] {
-        let result = try await graph.execute(matrix(input), route: route).tensor
-        return [summary.output: try NDArray(result.elements, [result.rows, result.columns])]
+        let bound = try await bind(classify(input), route: route, resources: .current())
+        return try await bound.run(input)
     }
 }

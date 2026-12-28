@@ -224,6 +224,7 @@ public struct Scheduler: Sendable {
 
         var objective = goal
         var options = scores(goal)
+        var skippedCold = false
         if goal != .performance {
             // An unmetered intact graph must not leave only a slower
             // reference and a partition in the energy comparison.
@@ -234,7 +235,15 @@ public struct Scheduler: Sendable {
                 && feasible.contains { $0.id == baseline }
             if !graphExecutions.isEmpty || missingReference || options.count < 2 {
                 let timed = scores(.performance)
-                if missingReference || timed.count > options.count {
+                let measured = Set(options.map(\.name))
+                let missing = timed.filter { !measured.contains($0.name) }
+                if !missingReference, options.count >= 2, !missing.isEmpty,
+                    missing.allSatisfy({ !resident.contains($0.name) && groups[$0.name]?.warm[goal] != nil })
+                {
+                    // All routes have warm energy evidence. A cold alternative
+                    // without setup joules cannot enter the measured comparison.
+                    skippedCold = true
+                } else if missingReference || !missing.isEmpty {
                     objective = .performance
                     options = timed
                 }
@@ -362,6 +371,7 @@ public struct Scheduler: Sendable {
             next.missing = 0
             update = next
         }
+        if skippedCold { reason += ". Cold alternatives without setup energy excluded" }
         var decision = Decision(
             route: pick.name, requested: goal, objective: objective,
             calibrated: goal == objective,

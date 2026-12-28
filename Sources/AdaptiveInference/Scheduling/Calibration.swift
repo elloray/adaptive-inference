@@ -13,7 +13,7 @@ public enum Goal: String, Codable, CaseIterable, Sendable {
 }
 
 public enum Backend: Codable, Hashable, Sendable {
-    case accelerate, metal, coreAI(Preference)
+    case accelerate, metal, coreAI(Preference), coreMLNeuralEngine
 }
 
 /// The runtime owns the implementations. A plan references only locally registered routes.

@@ -82,8 +82,8 @@ during calibration installs the plan for automatic discovery.
 
 The dense text executor with MPS uses `dense-text-v2`. Measurements before
 that revision could include temporary Metal buffers retained across requests.
-Editable graphs now use `tensor-graph-v6` for the new placement search,
-admission and timing screen. Recalibrate older editable plans including
+Editable graphs now use `tensor-graph-v7` with a typed IR and shape-specific
+preparation. File imports use `editable-2/` or `onnx-1/` as a revision prefix. Recalibrate older editable plans including
 host-only graphs. Plans for composed Core AI functions change if their
 candidate lists change. Weight and program files are unchanged.
 

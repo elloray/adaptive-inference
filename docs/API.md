@@ -182,6 +182,7 @@ and timings can be sensitive.
 | --- | --- | --- |
 | `.aimodel` file or directory | Exposed function descriptions and compatible NDArrays | System default, or an explicit `preference` |
 | Directory with `adaptive-graph.json` | Named reference, equivalent stateless implementations, per-asset fingerprints | The manifest's reference |
+| [ONNX file](EDITABLE.md#supported-onnx-contract) | One Float32 input, one output, supported visible operators | Host, or a pinned graph route |
 | Directory with [`adaptive-tensors.json`](EDITABLE.md) | Inline Float32 weights and named operations | Host, or a pinned graph route |
 | Directory with `echo-model.json` | Verified ASR export, tokenizer, embedding scales, audio encoder and mutable decoder | System encoder, neural-engine decoder preference on hosts exposing one, greedy prefill |
 | Directory with `config.json` | Supported Qwen2 dense causal architecture, tokenizer and Safetensors file or shard index | Accelerate projections and paged CPU KV |
@@ -299,7 +300,17 @@ Only a qualified function can compete for a particular request class. A broken o
 
 ### An editable graph
 
-Use `TensorGraph` when the importer can supply the actual operations.
+File import and native Swift share `TensorProgram`. Construct
+`TensorGraph(program: program)` to request automatic region generation,
+or pass `generateRegions: false` to keep only the original route types.
+`program.steps` contains the ordered executable operations. `program.analyze(rows:)`
+checks the concrete shape. The external input name is available as
+`program.input` and is normalized to `input` in the internal graph.
+For a [supported file](EDITABLE.md), `Adaptive.load(model:goal:)` does this
+automatically. Use `EditableModel(at:)` to inspect the IR before running it.
+
+The original `TensorGraph(inputWidth:steps:weights:...)` initializer keeps
+its explicit device menu.
 For example, the following two projections can share a single product
 because they consume the same input. It takes no device directives to
 make the engine compare CPU projections, MPS projections, partial placements
@@ -401,7 +412,16 @@ offset. `maxScoreElements` bounds the temporary score array. A candidate
 that cannot fit does not enter calibration. Admission checks current
 available memory before submitting work. These are explicit storage checks.
 The OS may allocate additional buffers. `maxPlacements` limits the number
-of routes, including the host reference, to 16 by default.
+of routes, including the host reference, to 16 by default for the original
+initializer and 32 for the program initializer.
+
+The program initializer can also pack independent projections into one
+Core ML convolution at preparation time. Its prepared parameters are part
+of the specialization. `Workload.bind` retains the selected implementation
+through completion. Existing workloads inherit an adapter that calls
+`admit` before dispatch and then delegates to `execute`. Implement
+`residentRoutes(for:)` when readiness depends on shape. See the [generation
+and cache contract](EDITABLE.md#from-operators-to-an-executable-route).
 
 An importer can also supply `TensorGraph.Variant` for a prebuilt Core AI
 implementation, including an isolated region with one input and one output.

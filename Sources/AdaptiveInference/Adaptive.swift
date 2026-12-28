@@ -1,5 +1,17 @@
 import Foundation
 
+/// Strongly retain the admitted implementation through the output fence.
+/// The closure accepts individual requests and never captures a caller's input.
+public struct BoundRoute<Input: Sendable, Output: Sendable>: Sendable {
+    public let setupMS: Double
+    public let run: @Sendable (Input) async throws -> Output
+
+    public init(setupMS: Double = 0, run: @escaping @Sendable (Input) async throws -> Output) {
+        self.setupMS = setupMS
+        self.run = run
+    }
+}
+
 /// A workload supplies legal routes and owns all model-specific interpretation.
 /// A route is pinned from the first state write through the final output fence.
 public protocol Workload: Sendable {
@@ -11,6 +23,9 @@ public protocol Workload: Sendable {
     /// A multi-stage workflow alone does not establish a graph partition.
     var graphExecutions: [String: GraphExecution] { get }
     var resident: Set<String> { get async }
+    /// A compiled specialization may only be warm for one shape.
+    func residentRoutes(for request: RequestClass) async -> Set<String>
+    func bind(_ request: RequestClass, route: String, resources: Resources) async throws -> BoundRoute<Input, Output>
     var availableRoutes: Set<String> { get async }
     func available(for request: RequestClass) async -> Set<String>
     /// Optional timing shortlist during unmetered enrollment. Only qualified
@@ -27,8 +42,13 @@ public protocol Workload: Sendable {
 
 public extension Workload {
     var graphExecutions: [String: GraphExecution] { [:] }
+    func residentRoutes(for request: RequestClass) async -> Set<String> { await resident }
     func calibrationRoutes(_ input: Input, candidates: Set<String>) async throws -> Set<String> {
         candidates
+    }
+    func bind(_ request: RequestClass, route: String, resources: Resources) async throws -> BoundRoute<Input, Output> {
+        try await admit(request, route: route, resources: resources)
+        return BoundRoute { try await self.execute($0, route: route) }
     }
     func variableWork(_ output: Output) -> VariableWork? { nil }
     var availableRoutes: Set<String> { Set(identity.routes.map(\.id)) }
@@ -86,7 +106,8 @@ public actor Engine<Model: Workload> {
     public nonisolated let goal: Goal
     private let mode: ExecutionMode
     private var readingMeter = false
-    private var cooldown = [String: Int]()
+    private var cooldown = [RequestClass: [String: Int]]()
+    private var repeated: (request: RequestClass, count: Int)?
     private var scheduler: Scheduler
     private let resources: @Sendable () -> Resources
     private let meter: CumulativeEnergyMeter?
@@ -206,30 +227,40 @@ public actor Engine<Model: Workload> {
             }
         }
         let decision: Decision
+        let bound: BoundRoute<Model.Input, Model.Output>
         var allowed = await model.available(for: request)
         var declined = [String: String]()
         switch mode {
         case .fixed(let id):
             try require(allowed.contains(id), "explicit route is unavailable")
-            try await model.admit(request, route: id, resources: live)
+            bound = try await model.bind(request, route: id, resources: live)
             decision = Decision(
                 route: id, requested: goal, objective: goal, calibrated: false,
                 reason: "explicit route", switched: false, estimatedMS: nil, estimatedMJ: nil)
         case .dynamic, .frozen:
-            for (id, remaining) in cooldown where remaining > 0 {
+            for (id, remaining) in cooldown[request] ?? [:] where remaining > 0 {
                 allowed.remove(id)
                 declined[id] = "temporary admission backoff"
-                cooldown[id] = remaining - 1
+                cooldown[request]?[id] = remaining > 1 ? remaining - 1 : nil
             }
-            let resident = await model.resident
+            if cooldown[request]?.isEmpty == true { cooldown.removeValue(forKey: request) }
+            let resident = await model.residentRoutes(for: request)
+            // Extrapolate only from consecutive completed calls of this shape.
+            // No examples are retained and frozen plans stay deterministic.
+            var expectedUses = 1
+            if case .dynamic = mode, let repeated, repeated.request == request {
+                expectedUses = repeated.count
+            }
             while true {
                 let proposal = try scheduler.propose(
-                    request, goal: goal, resources: live, resident: resident, allowed: allowed)
+                    request, goal: goal, resources: live, resident: resident, allowed: allowed,
+                    expectedUses: expectedUses)
                 let candidate = proposal.decision
                 do {
-                    try await model.admit(request, route: candidate.route, resources: live)
+                    let binding = try await model.bind(request, route: candidate.route, resources: live)
                     try Task.checkCancellation()
                     guard scheduler.accept(proposal) else { throw AdmissionFailure.unavailable }
+                    bound = binding
                     decision = candidate
                     break
                 } catch let failure as AdmissionFailure {
@@ -237,7 +268,7 @@ public actor Engine<Model: Workload> {
                     // safe implementation. A later request can try it again.
                     guard candidate.estimatedMS != nil else { throw failure }
                     declined[candidate.route] = String(describing: failure)
-                    cooldown[candidate.route] = 3
+                    cooldown[request, default: [:]][candidate.route] = 3
                     allowed.remove(candidate.route)
                     guard !allowed.isEmpty else { throw failure }
                 }
@@ -251,11 +282,14 @@ public actor Engine<Model: Workload> {
         let submitted = ContinuousClock.now
         let result: Model.Output
         do {
-            result = try await model.execute(input, route: decision.route)
+            result = try await bound.run(input)
         } catch {
             // No replay of a partially submitted request. Resource failures can
             // exclude a route for the next request, input errors cannot.
             if error is ProgramFailure { scheduler.exclude(decision.route) }
+            if error is RegionExecutionFailure, decision.estimatedMS != nil {
+                cooldown[request, default: [:]][decision.route] = 3
+            }
             throw error
         }
         let completed = ContinuousClock.now
@@ -279,6 +313,12 @@ public actor Engine<Model: Workload> {
                 decision, for: request, ms: executionMS, mj: energy, work: work)
         }
         scheduler.recordCompletion(decision, for: request)
+        if decision.graph != nil {
+            let previous = repeated.flatMap { $0.request == request ? $0.count : nil } ?? 0
+            repeated = (request, min(4096, previous + 1))
+        } else {
+            repeated = nil
+        }
         completedRequest = true
         if let completedReference, decision.route == model.baseline,
             decision.estimatedMS == nil, !Task.isCancelled

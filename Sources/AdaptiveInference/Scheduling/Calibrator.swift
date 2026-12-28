@@ -77,9 +77,9 @@ public enum Calibrator {
             let admitted = await model.available(for: key)
             let order = model.identity.routes.map(\.id).filter { admitted.contains($0) && failed[$0] == nil }
             try require(order.contains(model.baseline), "reference unavailable")
-            try await model.admit(key, route: model.baseline, resources: .current())
+            let anchor = try await model.bind(key, route: model.baseline, resources: .current())
             var reference = [M.Output]()
-            for input in inputs { reference.append(try await model.execute(input, route: model.baseline)) }
+            for input in inputs { reference.append(try await anchor.run(input)) }
             let work = reference.prefix(set.examples.count).compactMap { model.variableWork($0) }
             let meanUnits =
                 work.count == set.examples.count
@@ -92,15 +92,28 @@ public enum Calibrator {
                 issues[model.baseline] == nil && issues.keys.allSatisfy(admitted.contains)
                     && issues.values.allSatisfy { !$0.isEmpty }, "invalid qualification result")
             var mismatches = Set(issues.keys)
+            func recordFailure(_ error: Error, for name: String) throws {
+                if error is CancellationError || name == model.baseline { throw error }
+                try Task.checkCancellation()
+                let reason = String(describing: error)
+                if error is AdmissionFailure || error is RegionExecutionFailure {
+                    // One shape may fail to compile or need too much workspace.
+                    // Keep all independent, qualified shapes of the same route.
+                    mismatches.insert(name)
+                    rejected.append(.init(request: key, route: name, reason: reason))
+                } else {
+                    failed[name] = reason
+                }
+            }
             for name in order {
                 if let reason = issues[name] {
                     rejected.append(.init(request: key, route: name, reason: reason))
                     continue
                 }
                 do {
-                    try await model.admit(key, route: name, resources: .current())
+                    let bound = try await model.bind(key, route: name, resources: .current())
                     for (input, truth) in zip(inputs, reference) {
-                        let output = try await model.execute(input, route: name)
+                        let output = try await bound.run(input)
                         if try !equivalent(output, truth) {
                             try require(name != model.baseline, "reference is not reproducible")
                             mismatches.insert(name)
@@ -108,10 +121,7 @@ public enum Calibrator {
                             break
                         }
                     }
-                } catch is CancellationError { throw CancellationError() } catch {
-                    if name == model.baseline { throw error }
-                    failed[name] = String(describing: error)
-                }
+                } catch { try recordFailure(error, for: name) }
             }
 
             // Preserve the same ordered input distribution. Repeat only whole
@@ -141,13 +151,13 @@ public enum Calibrator {
                     let name = timingOrder[(i + shift) % timingOrder.count]
                     if failed[name] != nil || mismatches.contains(name) { continue }
                     do {
-                        try await model.admit(key, route: name, resources: .current())
+                        let bound = try await model.bind(key, route: name, resources: .current())
                         let before = ContinuousClock.now
                         var warm = 0
                         repeat {
                             try Task.checkCancellation()
                             let i = warm % set.examples.count
-                            _ = try await model.execute(set.examples[i], route: name)
+                            _ = try await bound.run(set.examples[i])
                             warm += 1
                         } while warm < minimumWarmups || milliseconds(.now - before) < warmupMS
                         let warmMS = milliseconds(.now - before)
@@ -159,7 +169,7 @@ public enum Calibrator {
                             try Task.checkCancellation()
                             results.removeAll(keepingCapacity: true)
                             for input in set.examples {
-                                results.append(try await model.execute(input, route: name))
+                                results.append(try await bound.run(input))
                                 count += 1
                             }
                         } while milliseconds(.now - tick) < minimumMS
@@ -181,14 +191,11 @@ public enum Calibrator {
                             .init(
                                 name, request: key, round: round, sequence: sequence, ms: ms,
                                 mj: measured?.meanMJ(in: window), samples: measured?.samples ?? 0,
-                                correct: true, requestCount: count,
+                                correct: true, loadMS: bound.setupMS, requestCount: count,
                                 timing: .init(
                                     start: start.timeIntervalSince1970, end: end.timeIntervalSince1970,
                                     warmMS: warmMS, warmups: warm), meanUnits: meanUnits))
-                    } catch is CancellationError { throw CancellationError() } catch {
-                        if name == model.baseline { throw error }
-                        failed[name] = String(describing: error)
-                    }
+                    } catch { try recordFailure(error, for: name) }
                 }
             }
         }

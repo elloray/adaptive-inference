@@ -190,3 +190,15 @@ private struct Branches: Workload {
     let result = try trials.choose(forward, goal: .performance, resources: live)
     #expect(result.route == "a/b" && result.reason.contains("former route no longer eligible"))
 }
+
+@Test func missingColdSetupJoulesStillAllowsMeasuredWarmComparisons() throws {
+    let graph = try Branches(split: [6, 6, 6], load: 4)
+    var policy = try graph.scheduler()
+    let resources = simulated(graph.identity.hardware)
+    let available: Set<String> = ["reference", "a/b"]
+    let cold = try policy.choose(forward, goal: .energy, resources: resources, resident: available)
+    #expect(cold.calibrated && cold.route == "a/b" && cold.estimatedMJ == 6)
+    #expect(cold.reason.contains("setup energy"))
+    let ready = try policy.choose(forward, goal: .energy, resources: resources, resident: available.union(["z"]))
+    #expect(ready.calibrated && ready.route == "z" && ready.estimatedMJ == 3)
+}

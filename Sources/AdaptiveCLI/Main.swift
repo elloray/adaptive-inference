@@ -23,7 +23,8 @@ private let help = """
     UNIT is system, cpu, gpu or ane. Direct uses system defaults unless explicitly overridden.
     Automatic speech loading prefers a single ANE decoder on compatible hosts.
     Dynamic run, generate and transcribe accept --learning bundled|disabled and --power-file JSONL.
-    For adaptive-tensors.json packages use run with forward(input). Optionally pin a route with --route.
+    For ONNX or adaptive-tensors.json use run with entry forward and the input name from inspect.
+    Optionally pin a route with --route.
     A model with samples may calibrate once at load. Without samples or a plan the baseline runs.
     Explicit plan errors are fatal. The CLI never collects user inputs.
     Use ADAPTIVE_PLAN_DIRECTORY to isolate CLI plans from the system model cache.
@@ -169,11 +170,12 @@ struct CLI {
                     Inspection(
                         kind: "family", digest: model.identity.model, programs: model.summaries,
                         parameterBytes: nil))
-            } else if FileManager.default.fileExists(atPath: root.appending(path: EditableModel.filename).path) {
+            } else if let format = EditableModel.format(at: root) {
                 let model = try EditableModel(at: root, trustedDigest: digest)
                 try write(
                     Inspection(
-                        kind: "editable", digest: model.identity.model, programs: [],
+                        kind: format.rawValue,
+                        digest: model.identity.model, programs: [],
                         parameterBytes: model.parameterBytes, candidates: model.identity.routes,
                         editable: model.summary))
             } else if FileManager.default.fileExists(atPath: root.appending(path: "echo-model.json").path) {

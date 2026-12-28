@@ -34,7 +34,7 @@ public extension Adaptive {
             try require(options.preference == nil, "graph calibration compares all available preferences")
             if root.pathExtension != "aimodel" {
                 if !FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path),
-                    FileManager.default.fileExists(atPath: root.appending(path: EditableModel.filename).path)
+                    EditableModel.format(at: root) != nil
                 {
                     let model = try openEditable(root, options: options)
                     return try await tune(model, samples: samples, power: power)

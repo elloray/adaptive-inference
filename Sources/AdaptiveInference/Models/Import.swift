@@ -265,7 +265,7 @@ extension Adaptive {
         if files.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
             return try await openFamily(root, goal: goal, options: options)
         }
-        if files.fileExists(atPath: root.appending(path: EditableModel.filename).path) {
+        if EditableModel.format(at: root) != nil {
             let model = try openEditable(root, options: options)
             let setup = try await options.enroll(
                 root, identity: model.identity, baseline: model.baseline, mode: options.mode
@@ -289,7 +289,7 @@ extension Adaptive {
                     model, goal: goal, mode: options.mode, options: options, sample: LearningSample.text))
         }
         throw AdaptiveError(
-            "unknown model package. Expected a registered workload, a supported configuration or an .aimodel")
+            "unknown model package. Expected a registered workload, a supported configuration, .onnx or .aimodel")
     }
 
     public static func loadSpeech(_ package: QwenASR, goal: Goal, options: LoadOptions = .init()) async throws

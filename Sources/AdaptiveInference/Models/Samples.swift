@@ -24,9 +24,9 @@ public extension TuningInputs {
         try decode(Data(contentsOf: source), root: source.deletingLastPathComponent(), model: model)
     }
 
-    /// Keep a file or directory .aimodel byte-for-byte unchanged.
+    /// Keep single-file ONNX and Core AI assets byte-for-byte unchanged.
     static func sampleURL(for model: URL) -> URL {
-        if model.pathExtension == "aimodel" {
+        if model.pathExtension == "aimodel" || EditableModel.format(at: model) == .onnx {
             return model.deletingLastPathComponent().appending(path: model.lastPathComponent + ".samples.json")
         }
         return model.appending(path: "adaptive-samples.json")
@@ -76,9 +76,8 @@ public extension TuningInputs {
             return try CalibrationSet(examples: examples, qualification: checks, sequenceDigest: sequence)
         }
 
-        if model.pathExtension == "aimodel"
+        if model.pathExtension == "aimodel" || EditableModel.format(at: model) != nil
             || FileManager.default.fileExists(atPath: model.appending(path: GraphFamily.filename).path)
-            || FileManager.default.fileExists(atPath: model.appending(path: EditableModel.filename).path)
         {
             return try .graph(
                 batches(FunctionCall.self).map { batch in

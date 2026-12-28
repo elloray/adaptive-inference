@@ -1,25 +1,10 @@
 import Foundation
 import CoreAI
 
-/// An editable graph has a small, explicit operator set. Weights and dimensions
-/// are fixed at import. Intermediate buffers and expression reuse are request-local.
+/// Editable graphs bind immutable weights and channel dimensions at import.
+/// Row count can vary. Intermediates and expression reuse are request-local.
 public struct TensorGraph: Workload {
-    public struct Step: Sendable {
-        public enum Kernel: Hashable, Sendable {
-            case projection(String)
-            case silu
-            case add
-            case attention(Attention, causal: Bool)
-        }
-        let name: String
-        let kernel: Kernel
-        let inputs: [String]
-        public init(_ name: String, _ kernel: Kernel, inputs: [String]) {
-            self.name = name
-            self.kernel = kernel
-            self.inputs = inputs
-        }
-    }
+    public typealias Step = TensorProgram.Step
 
     /// A prebuilt function may replace the whole graph or a named, contiguous
     /// single-input / single-output region. The caller asserts equivalence.
@@ -59,7 +44,7 @@ public struct TensorGraph: Workload {
         public let boundaries: Int
     }
 
-    private struct Expression: Hashable {
+    private struct Expression: Hashable, Sendable {
         let kernel: Step.Kernel
         let inputs: [String]
         let backend: Backend
@@ -70,11 +55,54 @@ public struct TensorGraph: Workload {
         let output: String
         let hidden: Set<String>
     }
+    /// Lower the host portions once. A generated block is one instruction,
+    /// regardless of how many original operators it replaces. Preserve the
+    /// original indices for last-use release and diagnostic timing.
+    private struct Schedule: Sendable {
+        enum Action: Sendable {
+            case native(Expression)
+            case generated(Int, GeneratedBlock)
+            case supplied(Region)
+            case fused(ProjectionGroup)
+        }
+
+        let instructions: [(Int, Action)]
+        let readers: [Expression: Int]
+
+        init(
+            _ steps: [Step], gpu: Set<String>, generated: GeneratedPath?,
+            supplied: Region?, groups: [String: ProjectionGroup]
+        ) {
+            var instructions = [(Int, Action)]()
+            var readers = [Expression: Int]()
+            for (index, step) in steps.enumerated() {
+                if let generated, let slot = generated.owner[step.name] {
+                    let block = generated.blocks[slot]
+                    if step.name == block.region.output { instructions.append((index, .generated(slot, block))) }
+                } else if let supplied, supplied.hidden.contains(step.name) || supplied.output == step.name {
+                    if step.name == supplied.output { instructions.append((index, .supplied(supplied))) }
+                } else if let group = groups[step.name] {
+                    if step.name == group.outputs.first { instructions.append((index, .fused(group))) }
+                } else {
+                    let key = Expression(
+                        kernel: step.kernel, inputs: step.inputs,
+                        backend: gpu.contains(step.name) ? .metal : .accelerate)
+                    instructions.append((index, .native(key)))
+                    readers[key, default: 0] += 1
+                }
+            }
+            self.instructions = instructions
+            self.readers = readers
+        }
+    }
+
     private struct Placement: Sendable {
+        let schedule: Schedule
         let gpu: Set<String>
         let cuts: Int
         let pointwise: Bool
         let region: Region?
+        let generated: GeneratedPath?
         let fused: Bool
         let attention: AttentionLayout
         let peakHeads: Int
@@ -83,6 +111,8 @@ public struct TensorGraph: Workload {
     public let identity: PlanIdentity
     public let baseline = "host"
     public let resident: Set<String>
+    public let program: TensorProgram
+    private let compiled: RegionCache
     public let graph: Dataflow
     public var graphExecutions: [String: GraphExecution] {
         // The first stage describes the input binding. It is not a CPU
@@ -107,68 +137,40 @@ public struct TensorGraph: Workload {
         variants: [Variant] = [], maxPlacements: Int = 16, maxScoreElements: Int = 1 << 26,
         output: String? = nil
     ) throws {
-        guard let last = declared.last, (1...128).contains(maxPlacements), inputWidth > 0 else {
-            throw AdaptiveError("invalid graph or placement limit")
-        }
+        guard let last = declared.last else { throw AdaptiveError("empty tensor graph") }
+        let program = try TensorProgram(
+            input: "input", inputWidth: inputWidth, rows: nil, steps: declared, weights: weights,
+            output: output ?? last.name, preserveOrder: output == nil)
+        // Keep the explicit placement menu of the original low-level initializer.
+        try self.init(
+            program: program, metal: metal, variants: variants, maxPlacements: maxPlacements,
+            maxScoreElements: maxScoreElements, generateRegions: false)
+    }
+
+    /// Build a bounded menu from the same semantic IR on all devices.
+    /// No driver compilation or inference is needed at import time.
+    public init(
+        program: TensorProgram, metal: MetalExecutor? = (try? MetalExecutor()),
+        variants: [Variant] = [], maxPlacements: Int = 32, maxScoreElements: Int = 1 << 26,
+        generateRegions: Bool = true
+    ) throws {
+        try require((1...128).contains(maxPlacements), "invalid placement limit")
         try require((1...(Int.max / 4)).contains(maxScoreElements), "invalid attention score budget")
+        let steps = program.steps, weights = program.weights, inputWidth = program.inputWidth
+        let graph = program.graph, nodes = graph.nodes
+        self.program = program
+        self.graph = graph
+        self.steps = steps
         self.maxScoreElements = maxScoreElements
         self.weights = weights
         self.metal = metal
         width = inputWidth
-        var nodes: [Dataflow.Node] = [try .init("input", .input(TensorShape([-1, inputWidth])))]
-        var definitions = [String: Step]()
-        var tokens = [String: [String]]()
-        var digests = [String: String]()
-        for step in declared {
-            let op: Dataflow.Operation
-            var signature = [step.name, String(step.inputs.count)] + step.inputs
-            switch step.kernel {
-            case .projection(let id):
-                guard let weight = weights[id] else { throw AdaptiveError("missing projection \(id)") }
-                op = .linear(channels: weight.rows)
-                let digest = digests[id] ?? weight.elements.withUnsafeBytes { Evidence.digest(Data($0)) }
-                digests[id] = digest
-                signature += ["projection", id, String(weight.rows), String(weight.columns), digest]
-            case .silu: op = .activation; signature.append("silu")
-            case .add: op = .residual; signature.append("add")
-            case .attention(let heads, let causal):
-                op = .attention(heads)
-                signature += [
-                    "attention", String(heads.heads), String(heads.kvHeads), String(heads.width),
-                    String(causal),
-                ]
-            }
-            tokens[step.name] = signature
-            definitions[step.name] = step
-            nodes.append(.init(step.name, op, inputs: step.inputs))
-        }
-        let graph: Dataflow
-        let shapes: [String: TensorShape]
-        if let output {
-            try require(output != "input", "expected a computed output")
-            (graph, shapes) = try Dataflow.imported(nodes, outputs: [output])
-        } else {
-            graph = try Dataflow(nodes, outputs: [last.name])
-            shapes = graph.shapes
-        }
-        // Check the external weights of discarded branches as well. The
-        // Dataflow operation itself knows only the number of output channels.
-        for step in declared {
-            if case .projection(let id) = step.kernel {
-                try require(
-                    shapes[step.inputs[0]]?.dimensions.last == weights[id]?.columns, "weight shape mismatch")
-            }
-        }
-        nodes = graph.nodes
-        self.graph = graph
-        let steps = nodes.compactMap { definitions[$0.name] }
-        self.steps = steps
+        let hardware = HardwareProfile.current()
         let linear = steps.compactMap { step -> String? in
             if case .projection = step.kernel { return step.name }
             return nil
         }
-        let signature = ["input", String(inputWidth), String(maxScoreElements)]
-            + steps.flatMap { tokens[$0.name]! }
+        let signature = [program.digest, String(maxScoreElements)]
         let unit = try graph.analyze(specializations: ["input": [1, inputWidth]])
         self.liveBytesPerRow = unit.peakBytes
         let projections = ProjectionGroup.discover(steps, weights: weights)
@@ -182,14 +184,17 @@ public struct TensorGraph: Workload {
         var placements = [String: Placement]()
         func register(
             _ id: String, gpu: Set<String>, pointwise: Bool = false, region: Region? = nil,
-            fused: Bool = false, attention: AttentionLayout = .streamed
+            fused: Bool = false, attention: AttentionLayout = .streamed, generated: GeneratedPath? = nil
         ) throws {
             guard placements[id] == nil else { throw AdaptiveError("duplicate placement \(id)") }
             if placements.count >= maxPlacements { return }
             var stages = [Route.Stage]()
             var peak = 0
             for node in nodes {
-                if let region, region.hidden.contains(node.name) || region.output == node.name {
+                if let generated, let slot = generated.owner[node.name] {
+                    let block = generated.blocks[slot]
+                    stages.append(.init(node.name, on: block.target.backend, variant: block.id))
+                } else if let region, region.hidden.contains(node.name) || region.output == node.name {
                     let item = region.kernel
                     let stamp = try Evidence.digest(
                         Evidence.data([
@@ -215,10 +220,14 @@ public struct TensorGraph: Workload {
             }
             let cuts = try graph.cuts(
                 for: Dictionary(uniqueKeysWithValues: stages.map { ($0.name, $0.backend) }))
+            let schedule = Schedule(
+                steps, gpu: gpu, generated: generated, supplied: region, groups: fused ? projections : [:])
             placements[id] = Placement(
-                gpu: gpu, cuts: cuts.count, pointwise: pointwise, region: region,
+                schedule: schedule,
+                gpu: gpu, cuts: cuts.count, pointwise: pointwise, region: region, generated: generated,
                 fused: fused, attention: attention, peakHeads: peak)
-            candidates.append(Route(id, stages: stages))
+            let parameters = generated?.blocks.reduce(0) { $0 + $1.weightBytes } ?? 0
+            candidates.append(Route(id, stages: stages, additionalBytes: parameters))
         }
         try register("host", gpu: [])
         for variant in variants {
@@ -243,6 +252,11 @@ public struct TensorGraph: Workload {
             for layout in layouts {
                 try register("attention/" + layout.rawValue, gpu: [], attention: layout)
             }
+        }
+        if generateRegions {
+            let paths = program.generatedPaths(
+                gpu: metal != nil, ane: hardware.neuralEngines > 0, limit: min(12, maxPlacements - placements.count))
+            for path in paths { try register(path.id, gpu: [], generated: path) }
         }
         var mixed = Set<String>()
         if metal != nil && linear.count > 1 && placements.count < maxPlacements {
@@ -271,8 +285,10 @@ public struct TensorGraph: Workload {
         self.mixed = mixed
         identity = try PlanIdentity(
             model: Evidence.digest(Evidence.data(signature)),
-            revision: "tensor-graph-v6", routes: candidates)
-        resident = Set(candidates.map(\.id))
+            revision: "tensor-graph-v7", routes: candidates, hardware: hardware)
+        resident = Set(placements.compactMap { $0.value.generated == nil ? $0.key : nil })
+        let largest = placements.values.compactMap(\.generated).flatMap(\.blocks).map(\.weightBytes).max()
+        compiled = try RegionCache(largestBlockBytes: largest ?? 0)
         self.placements = placements
     }
 
@@ -302,6 +318,7 @@ public struct TensorGraph: Workload {
 
     public func classify(_ input: Matrix) throws -> RequestClass {
         try require(input.columns == width, "incorrect graph input channels")
+        try require(program.rows == nil || program.rows == input.rows, "incorrect fixed row count")
         return RequestClass("forward", shape: [input.rows, width])
     }
 
@@ -310,14 +327,47 @@ public struct TensorGraph: Workload {
             let rows = request.shape.first, rows > 0, request.shape[1] == width, let p = placements[id]
         else { return nil }
         if let n = p.region?.kernel.rows, n != rows { return nil }
-        return p.attention.scores(rows: rows, heads: p.peakHeads, limit: maxScoreElements)
+        guard program.rows == nil || program.rows == rows,
+            let host = p.attention.scores(rows: rows, heads: p.peakHeads, limit: maxScoreElements)
+        else { return nil }
+        guard let path = p.generated else { return host }
+        // A tile contains every key and a bounded query range for every head.
+        // This is a logical score limit, not a bound on the driver's allocations.
+        var peak = host
+        if path.denseHeads > 0 {
+            guard rows <= maxScoreElements / rows / path.denseHeads else { return nil }
+            peak = max(peak, rows * rows * path.denseHeads)
+        }
+        if path.tiledHeads > 0 {
+            let tile = ANEGraph.queryTile
+            guard rows > tile && tile <= maxScoreElements / rows / path.tiledHeads else { return nil }
+            peak = max(peak, rows * tile * path.tiledHeads)
+        }
+        return peak
     }
 
     public func available(for request: RequestClass) async -> Set<String> {
-        resident.filter { scores(request, on: $0) != nil }
+        Set(placements.keys.filter { scores(request, on: $0) != nil })
+    }
+
+    public func residentRoutes(for request: RequestClass) async -> Set<String> {
+        guard let rows = request.shape.first else { return resident }
+        let warm = await compiled.resident(rows: rows)
+        return resident.union(placements.compactMap { id, placement -> String? in
+            guard let path = placement.generated, path.blocks.allSatisfy({ warm.contains($0.id) }) else {
+                return nil
+            }
+            return id
+        })
     }
 
     public func admit(_ request: RequestClass, route: String, resources: Resources) async throws {
+        _ = try await bind(request, route: route, resources: resources)
+    }
+
+    public func bind(_ request: RequestClass, route: String, resources: Resources) async throws
+        -> BoundRoute<Matrix, Output>
+    {
         guard let count = scores(request, on: route) else { throw AdmissionFailure.unavailable }
         // Every native operation preserves rows. These bytes exclude weights
         // and private driver allocations, and are a logical admission floor.
@@ -325,10 +375,36 @@ public struct TensorGraph: Workload {
         guard liveBytesPerRow <= resources.available / rows else { throw AdmissionFailure.insufficientMemory }
         let remaining = resources.available - liveBytesPerRow * rows
         guard count <= remaining / 4 else { throw AdmissionFailure.insufficientMemory }
+        if let path = placements[route]?.generated {
+            let bytes = path.blocks.reduce(0) { $0 + $1.weightBytes }
+            // Charge parameters and two boundary copies in addition to the live tensors.
+            let free = remaining - count * 4
+            guard bytes <= free, rows <= (free - bytes) / 8 / path.maxWidth else {
+                throw AdmissionFailure.insufficientMemory
+            }
+            do {
+                let prepared = try await compiled.prepare(path, rows: rows, metal: metal)
+                return BoundRoute(setupMS: prepared.setupMS) { input in
+                    try require(input.rows == rows, "wrong region specialization")
+                    return try await self.evaluate(
+                        input, route: route, profile: false, executions: prepared.blocks).output
+                }
+            } catch let failure as AdmissionFailure {
+                throw failure
+            } catch {
+                try Task.checkCancellation()
+                let source = error as NSError
+                throw AdmissionFailure.specialization(domain: source.domain, code: source.code)
+            }
+        }
         if placements[route]?.fused == true {
             for (name, group) in groups where group.outputs.first == name {
                 try group.checkTemporaryBytes(rows: rows, available: remaining)
             }
+        }
+        return BoundRoute { input in
+            try require(input.rows == rows, "wrong graph specialization")
+            return try await self.evaluate(input, route: route, profile: false).output
         }
     }
 
@@ -374,10 +450,13 @@ public struct TensorGraph: Workload {
     }
 
     public func execute(_ input: Matrix, route: String) async throws -> Output {
-        try await evaluate(input, route: route, profile: false).output
+        let bound = try await bind(classify(input), route: route, resources: .current())
+        return try await bound.run(input)
     }
 
-    private func evaluate(_ input: Matrix, route: String, profile: Bool) async throws -> (
+    private func evaluate(
+        _ input: Matrix, route: String, profile: Bool, executions: [RegionExecutable] = []
+    ) async throws -> (
         output: Output, times: [String: Double]
     ) {
         var times = [String: Double]()
@@ -385,41 +464,43 @@ public struct TensorGraph: Workload {
         guard let placement = placements[route], scores(request, on: route) != nil else {
             throw AdmissionFailure.unavailable
         }
+        try require(executions.count == (placement.generated?.blocks.count ?? 0), "unbound graph route")
         var values = ["input": input]
         var reused = 0, fusedGroups = 0
         var memo = [Expression: Matrix]()
-        func key(_ step: Step) -> Expression {
-            Expression(
-                kernel: step.kernel, inputs: step.inputs,
-                backend: placement.gpu.contains(step.name) ? .metal : .accelerate)
-        }
-        let visible = steps.filter { step in
-            guard let region = placement.region else { return true }
-            return !region.hidden.contains(step.name) && region.output != step.name
-        }
-        var remaining = Dictionary(grouping: visible, by: key).mapValues(\.count)
-        for (index, step) in steps.enumerated() {
-            if let region = placement.region {
-                if region.hidden.contains(step.name) { continue }
-                if region.output == step.name {
-                    let variant = region.kernel
-                    guard let arg = values[region.input], let n = graph.shapes[region.output]?.dimensions.last,
-                        variant.rows == nil || variant.rows == arg.rows
-                    else {
-                        throw AdaptiveError("missing input or wrong function specialization")
-                    }
-                    let x = try NDArray(arg.elements, [1, arg.rows, arg.columns])
-                    let y = try await variant.program.run(variant.entry, inputs: [variant.input: x])
-                    let scores = try y.tensor(variant.output).values(Float.self, shape: [1, arg.rows, n])
-                    values[step.name] = try Matrix(rows: arg.rows, columns: n, scores)
-                    if let use = graph.lastUse[region.input], use <= index + 1 {
-                        values.removeValue(forKey: region.input)
-                    }
-                    continue
+        var remaining = placement.schedule.readers
+        for (index, action) in placement.schedule.instructions {
+            let step = steps[index]
+            let expression: Expression
+            switch action {
+            case .generated(let slot, let block):
+                let region = block.region
+                guard let arg = values[region.input] else { throw AdaptiveError("missing region input") }
+                let result = try await executions[slot].run(arg)
+                try require(
+                    result.rows == arg.rows && result.columns == region.outputWidth, "incorrect region result")
+                values[step.name] = result
+                fusedGroups += block.fusedGroups
+                if let last = graph.lastUse[region.input], last <= index + 1 {
+                    values.removeValue(forKey: region.input)
                 }
-            }
-            if placement.fused, let group = groups[step.name] {
-                guard step.name == group.outputs.first else { continue }
+                continue
+            case .supplied(let region):
+                let variant = region.kernel
+                guard let arg = values[region.input], let n = graph.shapes[region.output]?.dimensions.last,
+                    variant.rows == nil || variant.rows == arg.rows
+                else {
+                    throw AdaptiveError("missing input or wrong function specialization")
+                }
+                let x = try NDArray(arg.elements, [1, arg.rows, arg.columns])
+                let y = try await variant.program.run(variant.entry, inputs: [variant.input: x])
+                let scores = try y.tensor(variant.output).values(Float.self, shape: [1, arg.rows, n])
+                values[step.name] = try Matrix(rows: arg.rows, columns: n, scores)
+                if let use = graph.lastUse[region.input], use <= index + 1 {
+                    values.removeValue(forKey: region.input)
+                }
+                continue
+            case .fused(let group):
                 guard let arg = values[group.input] else { throw AdaptiveError("missing projection source") }
                 let device: ProjectionDevice
                 if placement.gpu.contains(step.name), let metal {
@@ -434,8 +515,9 @@ public struct TensorGraph: Workload {
                     values.removeValue(forKey: group.input)
                 }
                 continue
+            case .native(let key):
+                expression = key
             }
-            let expression = key(step)
             remaining[expression, default: 1] -= 1
             if let value = memo[expression] {
                 reused += 1
@@ -461,6 +543,16 @@ public struct TensorGraph: Workload {
                         try placement.pointwise
                         ? device.pointwise(args[0].transpose(), weights: parameter).transpose()
                         : device.project(args[0], weights: parameter)
+                case .bias(let name): y = try args[0].adding(weights[name]!.elements)
+                case .identity: y = args[0]
+                case .relu: y = try args[0].map { max(0, $0) }
+                case .sigmoid:
+                    y = try args[0].map { x in
+                        let e = expf(-abs(x))
+                        return x >= 0 ? 1 / (1 + e) : e / (1 + e)
+                    }
+                case .softmax: y = try args[0].rowSoftmax()
+                case .multiply: y = try args[0].combine(args[1], *)
                 case .silu: y = try args[0].silu()
                 case .add: y = try args[0].combine(args[1], +)
                 case .attention(let geometry, let causal):

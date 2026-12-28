@@ -34,7 +34,7 @@
                                                   │
                               选择整条路线，建立本次请求的状态
                                                   │
-                         Accelerate / Metal、MPS / Core AI
+                         Accelerate / Metal、MPSGraph / Core ML / Core AI
                                                   │
                              等待完成，交付输出与决策记录
                                                   │
@@ -48,6 +48,7 @@
 | 单个不透明 `.aimodel` | 检查入口、输入输出和状态描述，按入口及输入类别选择设备偏好 | 开放中间激活或导出另一份等价程序，才能改变图内边界 |
 | 单个自带组合声明的 `.aimodel` | 从输出反查生产者，识别分支、合流和残差，校验共享张量的所有读者，比较原入口与分段偏好 | 确认哪些函数共享语义和命名规则。可内嵌独立样本，无须给出执行顺序、设备或路线表 |
 | 等价程序包 | 选择静态或动态函数，比较整图与已声明的分段路径 | 说明哪些程序计算相同的结果，给出兼容的张量接口 |
+| [ONNX 子集和可编辑 JSON](EDITABLE.md) | 通过统一的 `TensorProgram` 分析依赖和权重，自动生成 CPU、MPSGraph 和 Core ML 候选。尚未编译或实测 | 模型需在支持的算子、形状和内存范围内。自动选择需要配对样本或匹配的计划 |
 | 原生可编辑的 `TensorGraph` | 按依赖和形状检查投影、残差、激活和注意力，比较宿主、MPS 和已提供的 Core AI 区域，记录跨区交接 | 为新算子声明可执行语义，提供需要近似改写时的容差与独立参考 |
 | 带状态的序列 | 按提示形状和生成步数选计算图与缓存方案，准入时检查预算，运行期间固定状态所有者 | 要跨设备迁移，必须提供显式、可验证的状态变换 |
 | 现有量化语音包 | 识别原生入口和状态，选择编码偏好与预填策略，用完成的实际解码工作量校正后续反馈 | 只发布整体解码器时，框架无法逐层重新放置它的内部算子 |
@@ -73,7 +74,7 @@
 
 | # | 能力 | 实现位置 | 验证和限制 |
 | --- | --- | --- | --- |
-| 07 | 组件及实验 · BC1S、1×1 投影、QKV 融合 | `Runtime/Projection`、`Graph/TensorGraph`、`experiments/oracles/graphs.py` | `projectionBackends` 与单层独立 FP32 参考。Swift 可选择预先生成的卷积图。`Rewrites` 另从可编辑图推导共享输入的投影组合，不能改写系统封装图内部权重 |
+| 07 | 组件及实验 · BC1S、1×1 投影、QKV 融合 | `Runtime/Projection`、`Graph/TensorGraph`、`experiments/oracles/graphs.py` | `projectionBackends` 与单层独立 FP32 参考。Swift 也可生成 Core ML 卷积图，候选允许 CPU 回退，尚未实测。`Rewrites` 另从可编辑图推导共享输入的投影组合，不能改写系统封装图内部权重 |
 | 08 | 组件 · 批量头、逐头、分组、GQA、交叉及因果注意力 | `Graph/Attention` | `attentionAxesAndTiles` 用独立 FP64 参考校验多个 batch、因果偏移、有效长度和四维 key 轴归一化 |
 | 09 | 组件及实验 · 查询分块 | `Attention.Strategy`、`experiments/oracles/attention.py` | `inferredRewritesMatchIndependentReference` 与 `pruneScratchBeforeExecution` 验证自动生成的 128 / 256 / 512 分块保留全部 K/V，去掉相同尾块并限制分数缓冲。独立图生成另限制静态展开规模 |
 | 10 | 入口 · 静态、动态、多形状、局部失败 | `Models/GraphFamily`、`Runtime/Program` | `familyDispatch` 在同一资产中选静态入口，未见长度走动态参考。缺失函数和错误结果分别排除 |
