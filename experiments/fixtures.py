@@ -97,6 +97,44 @@ def feedback(directory):
     dump(directory / "feedback-samples.json", [{"examples": [call(1)], "qualification": [call(2)]}])
 
 
+def growing_cache(directory):
+    """Two dynamic links grow on different axes. No cache extents in the contract."""
+    from coreai import authoring as ai
+    from coreai.runtime import AIModelAssetMetadata
+
+    def tensor(shape, name=None):
+        return Annotated[ai.Value, ai.TensorType(shape, np.float32, name=name)]
+
+    prompt = tensor((1, -1, 4))
+    key = tensor((1, 4, -1))
+    row = tensor((1, 1, 4))
+    next_key = tensor((1, 4, -1), "columns")
+    next_value = tensor((1, -1, 4), "rows")
+    with ai.Module.create() as module:
+
+        @ai.graph
+        def start(x: prompt) -> tuple[tensor((1, -1, 4), "y"), next_key, next_value]:
+            values = ai.add(x, x)
+            return ai.add(values, x), ai.transpose(x, np.uint32([0, 2, 1])), values
+
+        @ai.graph
+        def step(x: row, a: key, b: prompt) -> tuple[tensor((1, 1, 4), "y"), next_key, next_value]:
+            keys = ai.concat(2, [a, ai.transpose(x, np.uint32([0, 2, 1]))])
+            values = ai.concat(1, [b, ai.add(x, x)])
+            logits = ai.broadcasting_mul(ai.batch_matmul(x, keys), np.float32(0.5))
+            return ai.batch_matmul(ai.softmax(logits, 2), values), keys, values
+
+    meta = AIModelAssetMetadata()
+    meta.set_custom("adaptive.sequence", json.dumps({
+        "version": 1,
+        "prefill": "start",
+        "decode": "step",
+        "limit": 16,
+        "links": {"a": "columns", "b": "rows"},
+    }))
+    ai.AIProgram(module).save_asset(directory / "growing.aimodel", metadata=meta)
+
+
 def family(directory):
     """Same logical function, dynamic reference and two static entries in one asset."""
     from coreai import authoring as ai
@@ -376,8 +414,12 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("out", type=Path)
     cli.add_argument("--model", type=Path)
+    cli.add_argument("--growing-cache-only", action="store_true", help="Author just the small dynamic attention asset")
     args = cli.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
+    if args.growing_cache_only:
+        growing_cache(args.out)
+        raise SystemExit(0)
     if args.model is None:
         args.model = args.out / "tiny"
         fixture(args.model)
