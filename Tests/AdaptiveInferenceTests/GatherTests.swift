@@ -113,7 +113,7 @@ private extension ONNXWire {
 private extension ONNXWire {
     static func translatedIndices(
         type: Int = 6, cast: Int = 7, offset: Int = 5, useShift: Bool = true,
-        shared: Bool = false, extra: Data = Data()
+        shared: Bool = false, scale: Int? = nil, reversed: Bool = false, extra: Data = Data()
     ) -> Data {
         var graph = text(2, "indirect")
         let shape = bytes(1, text(2, "length"))
@@ -122,11 +122,23 @@ private extension ONNXWire {
         graph.append(node("Identity", ["z"], "first"))
         graph.append(node("Cast", ["first"], "wide", attr("to", cast)))
         graph.append(weight("T", [3, 2], [1, 2, 3, 4, 5, 6]))
-        if useShift {
-            graph.append(index("delta", [offset]))
-            graph.append(node("Sub", ["wide", "delta"], "shift"))
+        func constant(_ name: String, _ value: Int) -> Data {
+            if cast == 6 { return bytes(5, text(8, name) + int(2, 6) + int(5, value)) }
+            return index(name, [value])
         }
-        graph.append(node("Gather", ["T", useShift ? "shift" : "wide"], shared ? "left" : "y"))
+        var operand = "wide"
+        if let scale {
+            graph.append(constant("stride", scale))
+            graph.append(node("Mul", ["stride", operand], "scaled"))
+            operand = "scaled"
+        }
+        if useShift {
+            graph.append(constant("delta", offset))
+            let inputs = reversed ? ["delta", operand] : [operand, "delta"]
+            graph.append(node("Sub", inputs, "shift"))
+            operand = "shift"
+        }
+        graph.append(node("Gather", ["T", operand], shared ? "left" : "y"))
         if shared {
             graph.append(node("Gather", ["T", "wide"], "right"))
             graph.append(node("Add", ["left", "right"], "y"))
@@ -160,19 +172,21 @@ private extension ONNXWire {
     #expect(try extended.probe(rows: 1, pass: 1).elements == [2])
 }
 
-@Test func lookupInferenceRejectsNarrowingAndEscapingAliases() throws {
+@Test func lookupInferenceRejectsOverflowAndEscapingAliases() throws {
     let extra = ONNXWire.node("Identity", ["wide"], "unused")
     for data in [
-        ONNXWire.translatedIndices(type: 7, cast: 6, useShift: false),
+        ONNXWire.translatedIndices(type: 7, cast: 1, useShift: false),
+        ONNXWire.translatedIndices(scale: 0),
         ONNXWire.translatedIndices(offset: Int.min),
         ONNXWire.translatedIndices(extra: extra),
         ONNXWire.translatedIndices(offset: 6, shared: true),
     ] {
         #expect(throws: AdaptiveError.self) { try ONNX.decode(data, budget: 128) }
     }
-    let shifted = try IntegerDomain(-3, 2).translatedBack(by: .min)
+    let expression = IndexTransform(scale: 1, offset: .min)
+    let shifted = try expression.preimage(of: IntegerDomain(-3, 2))
     #expect(shifted.lower == Int64.max - 2 && shifted.upper == Int64.max)
-    #expect(throws: AdaptiveError.self) { try IntegerDomain(0, 3).translatedBack(by: .min) }
+    #expect(throws: AdaptiveError.self) { try expression.preimage(of: IntegerDomain(0, 3)) }
 }
 
 @Test func typedIdentityChainsIntersectEveryReaderWithoutFloatingRegions() throws {
@@ -214,4 +228,34 @@ private extension ONNXWire {
     let singleton = try ONNX.decode(ONNXWire.translatedIndices(offset: 5, shared: true), budget: 128)
     let one = try IntegerDomain(2, 2)
     #expect(singleton.indexRanges["z"] == one)
+}
+
+@Test func stridedAndReversedLookupsPreserveAllIntermediateIntegerWidths() throws {
+    // Int64 ID -> exact Int32 -> 2*id + 1 in an Int32 scalar path.
+    let strided = try ONNX.decode(
+        ONNXWire.translatedIndices(type: 7, cast: 6, offset: -1, scale: 2), budget: 128)
+    let ids = try NDArray([Int64(-2), -1, 0], [3])
+    let valid = try IntegerDomain(-2, 0)
+    #expect(strided.indexRanges["z"] == valid)
+    #expect(try strided.matrix(["z": ids], limit: 3).elements == [-3, -1, 1])
+    let wrap = try NDArray([Int64(1) << 32], [1])
+    #expect(throws: AdaptiveError.self) { try strided.matrix(["z": wrap], limit: 1) }
+
+    let reverse = try ONNX.decode(ONNXWire.translatedIndices(offset: 1, scale: 2, reversed: true), budget: 128)
+    let reversed = try IntegerDomain(0, 2)
+    #expect(reverse.indexRanges["z"] == reversed)
+    let forward = try NDArray([Int32(0), 1, 2], [3])
+    #expect(try reverse.matrix(["z": forward], limit: 3).elements == [1, -1, -3])
+    let empty = IndexTransform(scale: -5, offset: 2)
+    #expect(throws: AdaptiveError.self) { try empty.preimage(of: IntegerDomain(-2, 1)) }
+
+    // The final expression is the identity but an earlier addition
+    // would have overflowed for every strictly positive input.
+    let boundary = Int128(Int32.max)
+    let guarded = try IndexTranslation(type: .int64)
+        .applying(adding: boundary, type: .int32)
+        .applying(adding: -boundary, type: .int64)
+        .lookingUp(rows: 3)
+    let constrained = try IntegerDomain(-3, 0)
+    #expect(guarded.domain == constrained)
 }

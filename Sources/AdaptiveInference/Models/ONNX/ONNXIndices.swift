@@ -7,7 +7,7 @@ extension ONNX {
     }
 
     /// Follow the indices operand backwards, never the spelling of an input.
-    /// Keep a typed proof through every alias and constant shift. Record
+    /// Keep a typed proof through aliases and scalar arithmetic. Record
     /// it per reader, since one input may reach several different rows.
     static func resolveIndices(
         _ nodes: [Node], inputs: [Port], outputs: [Port], hints: [Port],
@@ -51,25 +51,34 @@ extension ONNX {
             case "Cast" where args.count == 1:
                 let prior = try source(args[0])
                 guard case .integer(let type)? = attrs["to"],
-                    type == prior.type || (prior.type == 6 && type == 7),
+                    type == 6 || type == 7,
                     attrs.keys.allSatisfy({ $0 == "to" || (opset >= 19 && $0 == "saturate") }),
                     (attrs["saturate"] ?? .integer(1)) == .integer(1)
-                else { throw AdaptiveError("expected a lossless ONNX index cast") }
-                result = Source(input: prior.input, type: type, mapping: prior.mapping)
-            case "Add", "Sub":
+                else { throw AdaptiveError("expected a signed integer ONNX index cast") }
+                // A narrowing conversion is accepted only on the subset
+                // where the intermediate value is exactly representable.
+                let mapped = try prior.mapping.applying(type: type == 6 ? .int32 : .int64)
+                result = Source(input: prior.input, type: type, mapping: mapped)
+            case "Add", "Sub", "Mul":
                 guard args.count == 2, attrs.isEmpty else { throw AdaptiveError("invalid index arithmetic") }
-                let index = node.op == "Add" && weights[args[0]] != nil ? 1 : 0
+                let index = weights[args[0]] == nil ? 0 : 1
                 let prior = try source(args[index])
                 let key = args[1 - index]
                 guard let constant = weights[key], constant.rank <= 1, constant.dtype == prior.type,
-                    let values = constant.indices, values.count == 1, let value = Int64(exactly: values[0]),
-                    node.op != "Sub" || value != .min else {
-                    throw AdaptiveError("expected an integer scalar added to or subtracted from an index")
+                    let values = constant.indices, values.count == 1, let value = Int64(exactly: values[0]) else {
+                    throw AdaptiveError("expected one integer index and a same-type scalar constant")
                 }
                 constants.insert(key)
-                let shift = try prior.mapping.adding(
-                    node.op == "Add" ? value : -value, type: prior.type == 6 ? .int32 : .int64)
-                result = Source(input: prior.input, type: prior.type, mapping: shift)
+                let type: TensorProgram.Input.IndexType = prior.type == 6 ? .int32 : .int64
+                let mapped: IndexTranslation
+                switch node.op {
+                case "Mul": mapped = try prior.mapping.applying(multiplier: value, type: type)
+                case "Sub" where index == 1:
+                    mapped = try prior.mapping.applying(multiplier: -1, adding: Int128(value), type: type)
+                case "Sub": mapped = try prior.mapping.applying(adding: -Int128(value), type: type)
+                default: mapped = try prior.mapping.applying(adding: Int128(value), type: type)
+                }
+                result = Source(input: prior.input, type: prior.type, mapping: mapped)
             default: throw AdaptiveError("unsupported ONNX index producer")
             }
             folded.insert(name)

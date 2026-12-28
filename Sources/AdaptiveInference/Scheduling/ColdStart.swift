@@ -384,7 +384,7 @@ extension TensorProgram {
                     let raw = row == 0 ? (pass.isMultiple(of: 2) ? domain.lower : domain.upper)
                         : domain.lower + Int64((rng >> 32) % span)
                     try mapping.write(raw, into: &data, at: i)
-                    i += mapping.offsets.count
+                    i += mapping.transforms.count
                     continue
                 }
                 for _ in 0..<port.width {

@@ -63,7 +63,7 @@ extension TensorProgram {
             let packing = try IndexPacking(readers: Array(readers.values))
             mappings[port.name] = packing
             for (name, reader) in readers {
-                columns[name] = packing.offsets.firstIndex(of: reader.offset)
+                columns[name] = packing.transforms.firstIndex(of: reader.transform)
             }
         }
         try require(Set(translations.keys).isSubset(of: columns.keys), "unbound index translation")
@@ -77,7 +77,7 @@ extension Matrix {
     /// 2^24 is exactly representable. Neither clipping nor rounding is used.
     static func indices(_ x: NDArray, type: TensorProgram.Input.IndexType, mapping: IndexPacking) throws -> Matrix {
         func checked<T: FixedWidthInteger>(_ values: [T]) throws -> Matrix {
-            let width = mapping.offsets.count
+            let width = mapping.transforms.count
             var ids = [Float](repeating: 0, count: try product([values.count, width]))
             for (row, value) in values.enumerated() {
                 if row.isMultiple(of: 4096) { try Task.checkCancellation() }

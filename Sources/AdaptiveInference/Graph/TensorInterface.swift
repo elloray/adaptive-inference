@@ -71,7 +71,7 @@ extension TensorProgram {
         let bounds = lookup.bounds
         try require(bounds.isEmpty || !channelsFirst, "index inputs require time-major rows")
         let source = ports.count == 1 ? first.name : "input"
-        let total = ports.reduce(0) { $0 + (lookup.mappings[$1.name]?.offsets.count ?? $1.width) }
+        let total = ports.reduce(0) { $0 + (lookup.mappings[$1.name]?.transforms.count ?? $1.width) }
         try require(total <= 65536, "combined input is too wide")
         var lowered = lookup.steps
         if ports.count > 1 || total > first.width {
@@ -85,7 +85,7 @@ extension TensorProgram {
             var slices = [Step](), aliases = [String: [String]]()
             var offset = 0, serial = 0
             for port in ports {
-                let count = lookup.mappings[port.name]?.offsets.count ?? 1
+                let count = lookup.mappings[port.name]?.transforms.count ?? 1
                 for _ in 0..<count {
                     var id: String
                     repeat {
