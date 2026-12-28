@@ -12,7 +12,7 @@ struct StreamState: Sendable {
     private var pages = [String: PagedKV]()
     private var vectors = [String: [Float]]()
     private var histories = [String: Matrix]()
-    private var buffers = [String: any MTLBuffer]()
+    private var buffers = [String: MetalAllocation]()
     private(set) var position = 0
     private(set) var traffic = TensorResidency()
     private(set) var entrance: StageEntrance?
@@ -29,7 +29,7 @@ struct StreamState: Sendable {
         let pool = try MemoryBudget(bytes: growing ? binding.budget.limit : binding.bytes)
         for slot in binding.schema.slots {
             if let kernels = binding.kernels {
-                buffers[slot.node] = try kernels.allocate(slot, capacity: binding.capacity)
+                buffers[slot.node] = try kernels.allocate(slot, capacity: binding.capacity).map(MetalAllocation.init)
                 continue
             }
             switch slot.kind {
@@ -190,7 +190,7 @@ struct StreamState: Sendable {
                 }
                 let batch = try pending.next(kernels.metal)
                 let y = try kernels.apply(
-                    step.kernel, inputs: args, state: buffers[step.name],
+                    step.kernel, inputs: args, state: buffers[step.name]?.buffer,
                     start: position, capacity: capacity, batch: batch, outputOrder: layout.output(step.name))
                 values.store(step.name, y, producer: .metal)
                 try pending.encoded(bytes: y.bytes, store: &values)
@@ -278,7 +278,7 @@ extension StreamState {
         let device = upload ? result.buffers : buffers
         let staging = try metal.buffer(layout.bytes)
         let copies = try layout.segments.map { span -> (KVTransfer.Segment, any MTLBuffer) in
-            guard let memory = device[span.name], memory.device === metal.device,
+            guard let memory = device[span.name]?.buffer, memory.device === metal.device,
                 span.device <= memory.length - span.bytes, span.shared <= staging.length - span.bytes
             else { throw AdmissionFailure.unavailable }
             return (span, memory)

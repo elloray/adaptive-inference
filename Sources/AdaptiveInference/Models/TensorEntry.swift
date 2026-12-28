@@ -136,7 +136,7 @@ public struct TensorStream: Sendable {
             case .program(let stream): return stream.stateCost
             case .native(let stream): return stream.stateCost
             case .pair(let stream, _): return await stream.stateCost
-            case .editable(let stream):
+            case .editable(let stream, _):
                 guard let status = await stream.status else { return nil }
                 if status.migrations == 0, let forecast = status.decision.coldStart {
                     let owner = status.decision.route == forecast.reference.route

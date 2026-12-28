@@ -4,7 +4,7 @@ import Metal
 /// Model-scoped, immutable, and independent of both token count and the
 /// destination of the dense branch. Tied matrices occupy one bank slice.
 struct MetalExperts: Sendable {
-    private let bank, descriptors: any MTLBuffer
+    private let bank, descriptors: MetalAllocation
     private let pipelines: [ExpertKernel: any MTLComputePipelineState]
     private let geometry: MixtureOfExperts.Geometry
     private let count, k: Int
@@ -45,8 +45,8 @@ struct MetalExperts: Sendable {
             }
         }
         try require(cursor == capacity, "expert bank size changed")
-        bank = storage
-        descriptors = try metal.copy(records)
+        bank = MetalAllocation(storage)
+        descriptors = try MetalAllocation(metal.copy(records))
         pipelines = try metal.sequencePipelines(ExpertKernel.allCases, source: ExpertKernel.source)
     }
 
@@ -120,13 +120,13 @@ struct MetalExperts: Sendable {
         func encode(_ op: ExpertKernel, _ n: Int, _ buffers: [any MTLBuffer]) throws {
             try dispatch(op, command: command, rows: rows, order: x.order, grid: n, buffers: [invalid] + buffers)
         }
-        try encode(.logits, rows * count, [x.buffer, bank, logits])
+        try encode(.logits, rows * count, [x.buffer, bank.buffer, logits])
         try encode(.select, rows, [logits, ids, mass])
         if geometry.maxHidden > 0 {
-            try encode(.expand, slots * geometry.maxHidden, [x.buffer, bank, descriptors, ids, hidden])
+            try encode(.expand, slots * geometry.maxHidden, [x.buffer, bank.buffer, descriptors.buffer, ids, hidden])
         }
         try encode(
-            .reduce, rows * geometry.output, [x.buffer, bank, descriptors, ids, mass, hidden, y.buffer])
+            .reduce, rows * geometry.output, [x.buffer, bank.buffer, descriptors.buffer, ids, mass, hidden, y.buffer])
         let work = Work(command: command, invalid: invalid, ids: ids, result: y)
         if let dense { try encodeJoin(dense, into: work, command: command) }
         return work

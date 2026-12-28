@@ -105,11 +105,14 @@ struct DenseConfiguration: Decodable {
         let rotary = config.rope_parameters ?? config.rope_scaling
         let theta = rotary?.rope_theta ?? config.rope_theta ?? 10000
         let epsilon = config.rms_norm_eps ?? 1e-6
+        for case let parameters? in [config.rope_scaling, config.rope_parameters] {
+            let standard = (parameters.rope_type ?? "default") == "default" && (parameters.type ?? "default") == "default"
+            try require(
+                standard && (parameters.partial_rotary_factor ?? 1) == 1 && (parameters.rope_theta ?? theta) == theta,
+                "unsupported rotary configuration")
+        }
         try require(
-            [config.rope_scaling, config.rope_parameters].compactMap { $0 }.allSatisfy {
-                ($0.rope_type ?? "default") == "default" && ($0.type ?? "default") == "default"
-                    && ($0.partial_rotary_factor ?? 1) == 1 && ($0.rope_theta ?? theta) == theta
-            } && (config.rope_theta ?? theta) == theta && (config.partial_rotary_factor ?? 1) == 1
+            (config.rope_theta ?? theta) == theta && (config.partial_rotary_factor ?? 1) == 1
                 && dimension.isMultiple(of: 2) && theta.isFinite && theta > 0
                 && epsilon.isFinite && epsilon > 0,
             "unsupported rotary configuration")

@@ -3,6 +3,15 @@ import Metal
 import MetalPerformanceShaders
 import Synchronization
 
+/// Retain a Metal allocation across executor hops. The SDK buffer exposes
+/// mutable bytes. We publish immutable parameters and completed activations,
+/// or keep a single writer in a session until its command buffer completes.
+/// This internal handle supplies no implicit synchronization.
+struct MetalAllocation: @unchecked Sendable {
+    let buffer: any MTLBuffer
+    init(_ buffer: any MTLBuffer) { self.buffer = buffer }
+}
+
 /// Synchronous CPU-facing boundary. MPS descriptors and commands belong to the
 /// individual call. Only immutable pipelines and a thread-safe queue are shared.
 public final class MetalExecutor: Sendable {

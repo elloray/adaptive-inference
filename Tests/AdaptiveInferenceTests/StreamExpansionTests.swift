@@ -11,7 +11,7 @@ private func growingGraph() throws -> TensorProgram {
         input: "x", inputWidth: 1,
         steps: [
             .init("local", .attention(g, causal: true, window: 2), inputs: ["x", "x", "x"]),
-            .init("filtered", .convolution(conv, "f"), inputs: ["x"]),
+            .init("filtered", .convolution(conv, weight: "f"), inputs: ["x"]),
             .init("result", .attention(g, causal: true), inputs: ["x", "filtered", "local"]),
         ],
         weights: ["f": Matrix(rows: 1, columns: 5, [0.125, -0.5, 0.125, 0.5, 0.25])], output: "result")

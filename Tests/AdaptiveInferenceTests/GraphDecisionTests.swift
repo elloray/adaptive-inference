@@ -97,7 +97,8 @@ private struct Branches: Workload {
     let energy = try fallback.choose(forward, goal: .energy, resources: simulated(missing.identity.hardware))
     #expect(energy.route == "a/b" && energy.measuredGoal == .performance && energy.estimatedMJ == nil)
     #expect(energy.graph?.mixed?.referenceCost == 8 && !energy.calibrated)
-    let marginal = try Branches(direct: [9.8, 9.8, 9.8], split: [9.6, 9.6, 9.6])
+    let marginal = try Branches(
+        direct: [9.8, 9.8, 9.8], split: [9.6, 9.6, 9.6], directEnergy: [10, 10, 10])
     var close = try marginal.scheduler()
     let simple = try close.choose(forward, goal: .performance, resources: simulated(marginal.identity.hardware))
     #expect(simple.route == "reference" && simple.graph?.mixed?.reference == "a/b")
@@ -105,6 +106,16 @@ private struct Branches: Workload {
     var staged = try adjacent.scheduler()
     let retained = try staged.choose(forward, goal: .performance, resources: simulated(adjacent.identity.hardware))
     #expect(retained.route == "reference" && retained.graph?.mixed?.reference == "s")
+}
+
+@Test func aJointWholeGraphWinDoesNotRelaxTheSplitMargin() throws {
+    let graph = try Branches(direct: [9.8, 9.8, 9.8], split: [9.6, 9.6, 9.6])
+    var policy = try graph.scheduler()
+    let decision = try policy.choose(forward, goal: .performance, resources: simulated(graph.identity.hardware))
+    #expect(decision.route == "a/b")
+    let mixed = try #require(decision.graph?.mixed)
+    #expect(mixed.reference == "a/b" && mixed.candidate == "z")
+    #expect(!mixed.accepted && mixed.wins == 3 && mixed.medianSaving < 0.03)
 }
 
 @Test func aLoadOrFailedAdmissionCanChangeTheWholeComparator() async throws {

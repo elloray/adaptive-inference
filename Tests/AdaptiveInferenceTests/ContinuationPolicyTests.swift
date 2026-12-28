@@ -141,7 +141,7 @@ import Testing
     let program = try TensorProgram(
         input: "x", inputWidth: 1,
         steps: [
-            .init("f", .convolution(filter, "filter"), inputs: ["x"]),
+            .init("f", .convolution(filter, weight: "filter"), inputs: ["x"]),
             .init("hidden", .recurrent(cell), inputs: ["f"]),
             .init("memory", .cumulativeSum(exclusive: false), inputs: ["hidden"]),
             .init("y", .attention(g, causal: true, window: 3), inputs: ["x", "f", "memory"]),

@@ -18,7 +18,8 @@ struct MetalRows: Sendable {
         var simd: Bool { self == .vector || self == .norm || self == .reduction }
     }
     struct Weight: Sendable {
-        let buffer: any MTLBuffer
+        let storage: MetalAllocation
+        var buffer: any MTLBuffer { storage.buffer }
         let rows, columns: Int
     }
     private let weights: [String: Weight]

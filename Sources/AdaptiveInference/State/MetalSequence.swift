@@ -36,7 +36,8 @@ struct MetalSequence: Sendable {
             guard let m = program.weights[name], m.elements.count <= Int(UInt32.max),
                 m.elements.count <= metal.device.maxBufferLength / 4
             else { throw AdmissionFailure.insufficientMemory }
-            weights[name] = MetalRows.Weight(buffer: try metal.copy(m.elements), rows: m.rows, columns: m.columns)
+            weights[name] = try MetalRows.Weight(
+                storage: MetalAllocation(metal.copy(m.elements)), rows: m.rows, columns: m.columns)
         }
         parameters = weights
         residentRows = resident ? try MetalRows(metal, weights: weights) : nil

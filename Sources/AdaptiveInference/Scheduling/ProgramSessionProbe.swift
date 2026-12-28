@@ -235,7 +235,7 @@ extension ProgramSearch {
         let programs = placements.mapValues(\.owner)
         let order = programs.keys.sorted { $0.rawValue < $1.rawValue }
         let rounds = 4
-        var samples = [Preference: [SequenceProbe.Sample]]()
+        var collected = [Preference: [SequenceProbe.Sample]]()
         for round in 0..<rounds {
             try check()
             let sequence = try SequenceProbe(
@@ -249,7 +249,7 @@ extension ProgramSearch {
                     let (sample, result) = try await sequence.measure(program, budget: budget, current: current, check: check)
                     guard ProgramResponse(result) == response else { throw ProbeFailure.unknownOutput }
                     values[unit] = result
-                    samples[unit, default: []].append(sample)
+                    collected[unit, default: []].append(sample)
                 } catch is CancellationError { throw CancellationError() }
                 catch ProbeFailure.unavailable { throw ProbeFailure.unavailable }
                 catch {
@@ -265,6 +265,7 @@ extension ProgramSearch {
             }
         }
         try check()
+        let samples = collected
         let valid = order.filter { issues[$0.rawValue] == nil && samples[$0]?.count == rounds }
         func times(_ unit: Preference, decode: Bool) -> [Double] {
             (samples[unit] ?? []).map { decode ? $0.decodeMS / Double(steps) : $0.total }

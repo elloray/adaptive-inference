@@ -29,6 +29,38 @@ public struct Profile: Codable, Sendable {
         }
     }
 
+    private typealias Run = @Sendable () async throws -> [Float]
+
+    private static func probe(
+        _ name: String, reference: [Float], iterations: Int,
+        prepare: () async throws -> Run
+    ) async throws -> ProbeReading {
+        do {
+            let start = ContinuousClock.now
+            let call = try await prepare()
+            let prepared = ContinuousClock.now
+            var worst = 0.0, firstMS = 0.0
+            var times = [Double]()
+            for i in 0...iterations {
+                try Task.checkCancellation()
+                let tick = ContinuousClock.now
+                let result = try await call()
+                let duration = milliseconds(.now - tick)
+                if i == 0 { firstMS = duration } else { times.append(duration) }
+                let actual = try Matrix(rows: 1, columns: result.count, result)
+                let expected = try Matrix(rows: 1, columns: reference.count, reference)
+                worst = max(worst, try actual.relativeError(to: expected))
+            }
+            return ProbeReading(
+                name: name, setupMS: milliseconds(prepared - start), firstMS: firstMS,
+                warmMS: median(times), maximumError: worst, failure: worst < 0.005 ? nil : "numerical gate")
+        } catch is CancellationError { throw CancellationError() } catch {
+            return ProbeReading(
+                name: name, setupMS: nil, firstMS: nil, warmMS: nil, maximumError: nil,
+                failure: String(describing: type(of: error)))
+        }
+    }
+
     public static func measure(transform: Transform? = nil, iterations: Int = 12) async throws -> Self {
         try require((1...10000).contains(iterations), "invalid probe count")
         let hardware = HardwareProfile.current()
@@ -40,53 +72,25 @@ public struct Profile: Codable, Sendable {
             (0..<size * size).map {
                 $0 / size == $0 % size ? 1 : 0
             })
-        typealias Run = @Sendable () async throws -> [Float]
-        func measure(
-            _ name: String, reference: [Float],
-            prepare: () async throws -> Run
-        ) async throws -> ProbeReading {
-            do {
-                let start = ContinuousClock.now
-                let call = try await prepare()
-                let prepared = ContinuousClock.now
-                var worst = 0.0, firstMS = 0.0
-                var times = [Double]()
-                for i in 0...iterations {
-                    try Task.checkCancellation()
-                    let tick = ContinuousClock.now
-                    let result = try await call()
-                    let duration = milliseconds(.now - tick)
-                    if i == 0 { firstMS = duration } else { times.append(duration) }
-                    let actual = try Matrix(rows: 1, columns: result.count, result)
-                    let expected = try Matrix(rows: 1, columns: reference.count, reference)
-                    worst = max(worst, try actual.relativeError(to: expected))
-                }
-                return ProbeReading(
-                    name: name, setupMS: milliseconds(prepared - start), firstMS: firstMS,
-                    warmMS: median(times), maximumError: worst, failure: worst < 0.005 ? nil : "numerical gate")
-            } catch is CancellationError { throw CancellationError() } catch {
-                return ProbeReading(
-                    name: name, setupMS: nil, firstMS: nil, warmMS: nil, maximumError: nil,
-                    failure: String(describing: type(of: error)))
-            }
-        }
         probes.append(
-            try await measure("host-copy", reference: x.elements) {
+            try await probe("host-copy", reference: x.elements, iterations: iterations) {
                 { x.elements.withUnsafeBufferPointer { Array($0) } }
             })
         probes.append(
-            try await measure("accelerate", reference: x.elements) {
+            try await probe("accelerate", reference: x.elements, iterations: iterations) {
                 { try ProjectionDevice.cpu.project(x, weights: identity).elements }
             })
         probes.append(
-            try await measure("mps", reference: x.elements) {
+            try await probe("mps", reference: x.elements, iterations: iterations) {
                 let device = try MetalExecutor()
                 return { try ProjectionDevice.gpu(device).project(x, weights: identity).elements }
             })
         if let transform {
             for unit in Preference.allCases {
                 probes.append(
-                    try await measure("coreai/" + unit.rawValue, reference: transform.reference) {
+                    try await probe(
+                        "coreai/" + unit.rawValue, reference: transform.reference, iterations: iterations
+                    ) {
                         let runner = try await BoundFunction(
                             asset: transform.asset, entry: transform.entry, preference: unit)
                         return { try await runner.run(transform.input, storage: .managed).values }

@@ -66,7 +66,8 @@ struct ResidentTensor: Sendable {
     }
     let rows, columns: Int
     let order: Order
-    let buffer: any MTLBuffer
+    private let allocation: MetalAllocation
+    var buffer: any MTLBuffer { allocation.buffer }
     var bytes: Int { rows * columns * MemoryLayout<Float>.stride }
 
     var needsHostTranspose: Bool { order == .channels && rows > 1 && columns > 1 }
@@ -79,9 +80,9 @@ struct ResidentTensor: Sendable {
             let storage = try metal.buffer(product([x.rows, x.columns, MemoryLayout<Float>.stride]))
             let dst = storage.contents().bindMemory(to: Float.self, capacity: x.elements.count)
             vDSP_mtrans(x.elements, 1, dst, 1, vDSP_Length(x.columns), vDSP_Length(x.rows))
-            buffer = storage
+            allocation = MetalAllocation(storage)
         } else {
-            buffer = try metal.copy(x.elements)
+            allocation = try MetalAllocation(metal.copy(x.elements))
         }
     }
 
@@ -89,13 +90,13 @@ struct ResidentTensor: Sendable {
         self.rows = rows
         self.columns = columns
         self.order = order
-        buffer = try metal.buffer(product([rows, columns, MemoryLayout<Float>.stride]))
+        allocation = try MetalAllocation(metal.buffer(product([rows, columns, MemoryLayout<Float>.stride])))
     }
 
     private init(alias x: ResidentTensor, order: Order) {
         rows = x.rows
         columns = x.columns
-        buffer = x.buffer
+        allocation = x.allocation
         self.order = order
     }
 
@@ -223,7 +224,8 @@ struct ActivationStore: Sendable {
     private var channels = [String: ResidentTensor]()
     private struct Producer: Sendable {
         let backend: Backend
-        let buffer: any MTLBuffer
+        // The views keep the allocation alive until release(_:) clears both.
+        let buffer: ObjectIdentifier
         let copied: Bool
     }
     private var producers = [String: Producer]()
@@ -240,7 +242,7 @@ struct ActivationStore: Sendable {
         case .device(let x, let backend):
             matrices = [:]
             if x.value.order == .rows { rows["input"] = x.value } else { channels["input"] = x.value }
-            producers["input"] = Producer(backend: backend, buffer: x.value.buffer, copied: x.copied)
+            producers["input"] = Producer(backend: backend, buffer: ObjectIdentifier(x.value.buffer), copied: x.copied)
         }
     }
 
@@ -249,7 +251,7 @@ struct ActivationStore: Sendable {
             // A fan-out may have cached a converted view for a different
             // reader. Preserve the producer's actual layout and copy status.
             for view in [rows[id], channels[id]] {
-                if let x = view, x.buffer === source.buffer {
+                if let x = view, ObjectIdentifier(x.buffer) == source.buffer {
                     return .device(ResidentResult(value: x, copied: source.copied), source.backend)
                 }
             }
@@ -314,14 +316,14 @@ struct ActivationStore: Sendable {
                 traffic.handoffs?.crossings += 1
                 // Classify the original producer, even on a cached second read.
                 if owner.copied { traffic.handoffs?.copiedBytes += x.bytes }
-                else if owner.buffer !== x.buffer { traffic.handoffs?.reorderedBytes += x.bytes }
+                else if owner.buffer != ObjectIdentifier(x.buffer) { traffic.handoffs?.reorderedBytes += x.bytes }
                 else { traffic.handoffs?.directBytes += x.bytes }
             }
         }
         if let start {
             let mode: EncoderDecoderActivity.Handoff
             if let source = producers[id] {
-                mode = source.copied ? .fallbackCopy : (source.buffer === x.buffer ? .shared : .reordered)
+                mode = source.copied ? .fallbackCopy : (source.buffer == ObjectIdentifier(x.buffer) ? .shared : .reordered)
             } else { mode = .upload }
             entrance = StageEntrance(mode, on: consumer, ms: milliseconds(.now - start))
         }
@@ -336,7 +338,7 @@ struct ActivationStore: Sendable {
     mutating func store(_ id: String, _ value: ResidentTensor, copied: Bool = false, producer: Backend) {
         release(id)
         if value.order == .rows { rows[id] = value } else { channels[id] = value }
-        producers[id] = Producer(backend: producer, buffer: value.buffer, copied: copied)
+        producers[id] = Producer(backend: producer, buffer: ObjectIdentifier(value.buffer), copied: copied)
         if copied { traffic.fallbackCopyBytes += value.bytes }
     }
 

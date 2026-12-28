@@ -91,19 +91,19 @@ struct StreamExpansion: Sendable {
     /// The original buffers stay readable if any allocation, encoding or
     /// completion fails. No private buffer is mapped or staged through a CPU.
     func resized(
-        _ original: [String: any MTLBuffer], using kernels: MetalSequence
-    ) throws -> [String: any MTLBuffer] {
+        _ original: [String: MetalAllocation], using kernels: MetalSequence
+    ) throws -> [String: MetalAllocation] {
         guard !moves.isEmpty else { return original }
         var result = original
         var transfers = [(Move, any MTLBuffer, any MTLBuffer)]()
         for move in moves {
             try Task.checkCancellation()
-            guard let old = original[move.slot.node], old.length / move.planes >= move.oldStride,
+            guard let old = original[move.slot.node]?.buffer, old.length / move.planes >= move.oldStride,
                 let new = try kernels.allocate(move.slot, capacity: capacity),
                 new.length / move.planes >= move.newStride, move.newStride > move.oldStride
             else { throw AdaptiveError("invalid private state growth") }
             transfers.append((move, old, new))
-            result[move.slot.node] = new
+            result[move.slot.node] = MetalAllocation(new)
         }
         let command = try kernels.metal.commandBuffer()
         guard let blit = command.makeBlitCommandEncoder() else { throw AdmissionFailure.unavailable }

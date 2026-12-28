@@ -105,18 +105,31 @@ private func coldProduct(_ width: Int, activation: Bool, generated: Bool = false
 }
 
 @Test func syntheticGateNeverNeedsTheRequestOrAnOutOfRangeIndex() async throws {
+    let table = try fixture(3, 3)
     let program = try TensorProgram(
         inputs: [.init("idx", indices: .int64), .init("f", width: 3)],
         steps: [
             .init("v", .gather("table"), inputs: ["idx"]),
             .init("y", .add, inputs: ["v", "f"]),
-        ], weights: ["table": fixture(3, 3)], output: "y")
+        ], weights: ["table": table], output: "y")
     let a = try program.probe(rows: 5, pass: 0)
     let b = try program.probe(rows: 5, pass: 1)
     #expect(a != b)
-    for i in 0..<5 {
-        let index = a.elements[i * 4]
-        #expect(index.rounded() == index && index >= 0 && index < 3)
+    // Signed Gather accepts [-rows, rows). Both endpoints must be probed,
+    // and a negative index must select the correct row from the end.
+    #expect(a.elements.first == -3 && b.elements.first == 2)
+    let lookup = try TensorGraph(program: program, generateRegions: false)
+    for probe in [a, b] {
+        let result = try await lookup.execute(probe, route: lookup.baseline)
+        for i in 0..<5 {
+            let raw = try #require(Int(exactly: probe.elements[i * 4]))
+            let index = raw < 0 ? table.rows + raw : raw
+            try #require(index >= 0 && index < table.rows)
+            for column in 0..<3 {
+                let expected = table.elements[index * 3 + column] + probe.elements[i * 4 + 1 + column]
+                #expect(result.tensor.elements[i * 3 + column] == expected)
+            }
+        }
     }
     let graph = try coldProduct(32, activation: true)
     if graph.metal != nil {
@@ -126,9 +139,9 @@ private func coldProduct(_ width: Int, activation: Bool, generated: Bool = false
 
 @Test func observedRegressionVetoesTheCheckedRoute() {
     var history = ColdHistory()
-    for ms in [5, 6, 5] { history.observe(route: "a", baseline: "a", ms: ms) }
+    for ms in [5.0, 6, 5] { history.observe(route: "a", baseline: "a", ms: ms) }
     history.admit("b")
-    for ms in [3, 4, 6] { history.observe(route: "b", baseline: "a", ms: ms) }
+    for ms in [3.0, 4, 6] { history.observe(route: "b", baseline: "a", ms: ms) }
     #expect(history.admitted == "b")
     history.observe(route: "b", baseline: "a", ms: 8)
     #expect(history.admitted == nil && history.declined == .regressed)
