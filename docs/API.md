@@ -74,7 +74,7 @@ For explicit control over an editable stream's capacity or estimated
 steps, use `model.session()`.
 
 Core AI streams expose the current `stream.preference` and
-`await stream.stateCost`. With no declared sequence and several mutable
+`await stream.stateCost`. With no resolved sequence and several mutable
 functions, the engine can resolve each call from a unique input signature
 and matching native state. The first state estimate then appears after
 prefill. Use `nativeSession(startingAt:)` with named calls or supply a
@@ -84,7 +84,8 @@ prefill and may grow during decode. Inspect `stream.dynamicStateShapes` and
 `await stream.stateCost` after a completed call. The same shapes are available
 on `SequenceSession`. A positive `stateCost.unresolvedSlots` means the
 reported storage is a lower bound. An explicit `stateShapes` entry pins a slot. Native
-mutable buffers still require a concrete descriptor or declaration.
+mutable buffers require a concrete initial size, resolved from the public
+state descriptors, compatible peer functions, model metadata or an explicit pin.
 Core ML keeps its own model-bound `MLState`.
 
 Read `await stream.programStatus` for a [dynamic Core AI stream](STREAMING.md#changing-the-owner-of-a-core-ai-session).
@@ -299,6 +300,13 @@ Applications with existing Core AI NDArrays should pass `FunctionInput("main", [
 ```
 
 `adaptive-inference inspect` reads public program summaries. `run MODEL CALL.json` returns named outputs. An individual function call accepts stateless entries. For mutable buffers use a [native session](STREAMING.md#opaque-core-ai-assets). The importer excludes the system and Neural Engine preferences before specializing a program with a guarded mutable slice update.
+
+Use `model.programInference` for [feedback, vocabulary and native shape evidence](COREAI-INFERENCE.md).
+The default `inspect` does not specialize the asset. Add `--unit cpu` to
+inspect the loaded interface without running inference. A supported
+version 0.2 language export directory selects its main tensor program.
+`LoadOptions(coreAIComponent: .embedding)` selects the separate embedding
+program. Pin the component digest returned by `inspect` for that role.
 
 An exporter may describe prefill and decode entries, feedback ports, zero initialization and a step limit in [`adaptive.sequence`](STREAMING.md#declared-explicit-feedback). Interactive clients can then use `sequenceSession()`. Pass a [complete request](STREAMING.md#scheduled-whole-requests-on-declared-assets) to qualify and schedule it by shape and continuation count.
 

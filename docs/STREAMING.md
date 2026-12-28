@@ -18,7 +18,7 @@ resolve the public interface. The entries below provide additional control.
 | Dense language model | `generate(Prompt)` | New decoder state for each prompt |
 | [Core ML model with state](#core-ml-models) | `call(.recurrent(prefill:decode:))` or `coreMLSession()` | A separate `MLState` for the full request or interactive stream |
 | Core AI asset with native mutable buffers | `stream()` or `nativeSession(startingAt:)`, then named `call` | Per-session native arrays, with independent qualification for a change of owner |
-| Core AI asset with `adaptive.sequence` | `call(.recurrent(prefill:decode:))` or `sequenceSession()` | One program per closed request, or a separately qualified interactive session |
+| Core AI asset with [inferred](COREAI-INFERENCE.md) or declared `adaptive.sequence` | `call(.recurrent(prefill:decode:))` or `sequenceSession()` | One program per closed request, or a separately qualified interactive session |
 | Core AI functions with an application-supplied feedback ABI | `sequenceSession(contract)` | Application declares the feedback mapping and step limit |
 
 Ordinary `forward` evaluates all supplied rows from an empty history.
@@ -446,7 +446,10 @@ different shape from the floating input and a single operator. Only the
 listed axis constant is permitted. For example, a `[12, 4, 7]` table,
 `[5, 2]` indices and `[5, 7]` result give ranges `0...11` and `0...3`.
 A summary with a hidden table or additional arithmetic cannot prove those
-ranges. Adaptive never tries an out-of-range lookup to discover a boundary.
+ranges. A [model-owned vocabulary](COREAI-INFERENCE.md#hidden-embedding-tables)
+and a compatible token interface can establish a separate `vocabulary`
+range. Output width alone cannot establish one. Adaptive never tries
+an out-of-range lookup to discover a boundary.
 `decision.programTrial?.inferredIntegerInputs` records the basis and
 inclusive safe subset per generated port. These limits apply only to
 synthetic inputs. [Editable index ranges](EDITABLE.md#indexed-inputs)
@@ -784,9 +787,9 @@ try await stream.reset()
 ```
 
 Use the actual entry and input names from the asset. The first entry may be
-omitted for one mutable function or an unambiguous declared native start.
+omitted for one mutable function or an unambiguous resolved native start.
 Within a program, all functions in a session must expose identical resolved
-state descriptors. For multiple native entries without a declaration, `stream()`
+state descriptors. For multiple native entries without a resolved sequence, `stream()`
 can resolve a unique match by input names, shape, dtype and state interface.
 If several entries match, specify them with `nativeSession`. The scheduler
 learns the continuation entry from completed calls.
@@ -800,6 +803,11 @@ No tensor is reinterpreted as a feedback edge. In this case `stream()`,
 metadata. The default 65,536 continuation ceiling bounds the transport.
 It cannot establish a model's valid token positions. A model-provided
 declaration takes precedence, and malformed declarations fail import.
+
+For other interfaces, [automatic feedback inference](COREAI-INFERENCE.md#feedback)
+can connect uniquely identifiable prefill and decode ports. It also covers
+a single stateless entry with a directional prior/update state pair. Inspect
+`model.programInference` for the source and any unresolved evidence.
 
 ### Declared explicit feedback
 
@@ -826,8 +834,10 @@ let following = try await session.decode(tokenInputs)
 try await session.reset()
 ```
 
-- A link maps a decode input to the updated output of both functions.
-  A retained input comes only from the first output and stays unchanged.
+- A link maps a decode input to its updated output. By default the first
+  function uses the same output name. Add `"promptLinks":{"prior":"seed"}`
+  if its output is named `seed` instead of `next`. A retained input comes
+  only from the first output and stays unchanged.
 - Omit `zeroed` if the first function produces its own initial cache or if
   the caller supplies the initial binding. Named zero inputs require a
   compatible descriptor with a resolved shape on the first function. The caller cannot
@@ -835,10 +845,9 @@ try await session.reset()
 - Native state names come from the public descriptors. They have to match
   across both entries. Adaptive validates the declared names at import and
   checks shapes and scalar types before running a session.
-- Use `model.sequenceContract` or `inspect` to see the resolved mapping.
-  Without an explicit feedback declaration, supply `SequenceSession.Contract`
-  for output-to-input links. Adaptive cannot infer cache semantics from
-  names or equal shapes alone.
+- Use `model.sequenceContract` or `inspect --unit cpu` to see the resolved
+  mapping. Supply `SequenceSession.Contract` to disambiguate unresolved
+  edges or choose different semantics for a particular session.
 
 An ordinary stateless calibration cannot qualify a native sequence. See the
 [independent interactive checks](#changing-the-owner-of-a-core-ai-session)
@@ -850,7 +859,9 @@ Public input and output lengths can change from step to step. Native
 mutable buffers require one shape throughout a session. Adaptive intersects
 the fixed axes on the producer and consumer descriptors before allocating
 these buffers. For example, `[1, -1, 64]` and `[1, 128, -1]` resolve to
-`[1, 128, 64]`. Provide a missing native shape in `adaptive.sequence.stateShapes`,
+`[1, 128, 64]`. The [native binder](COREAI-INFERENCE.md#native-initial-shapes)
+can also use compatible sibling functions and model-owned shape evidence.
+Provide a missing native shape in `adaptive.sequence.stateShapes`,
 `SequenceSession.Contract` or `nativeSession(startingAt:stateShapes:)`.
 
 For explicit `links`, omit `stateShapes` to let the first returned tensor

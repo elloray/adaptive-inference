@@ -41,6 +41,7 @@ See [tensor calls and streams](docs/API.md#tensor-calls-and-streams).
 | Input | Public operation | Scheduling boundary |
 | --- | --- | --- |
 | [Core ML specification, package or compiled model](docs/STREAMING.md#core-ml-models) | `call(FunctionInput("main", tensors))`, `coreMLSession()` | Default function with array features, system-owned state and whole-model compute-unit choices |
+| [Core AI export directory](docs/COREAI-INFERENCE.md#model-export-directories) | `Adaptive.load(model: url)`, optional `coreAIComponent: .embedding` | Tensor calls on the selected component, with manifest-bound metadata |
 | Stateless `.aimodel` | `call(FunctionInput)` | Function and shape, optional discovery of equivalent chains, Core AI preferences |
 | Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
 | [Stateful Core AI program](docs/STREAMING.md#opaque-core-ai-assets) | `stream()`, `nativeSession()`, `sequenceSession()`, `call(.recurrent(prefill:decode:))` | Qualify a whole sequence or a compatible change of program between completed interactive steps |
@@ -142,8 +143,10 @@ state residency, phase-specific transfers and synchronization. For eligible
 [Core AI functions and families](docs/STREAMING.md#program-selection-without-samples),
 repeated calls can trigger a bounded comparison on generated inputs. The
 engine can derive [safe integer inputs](docs/STREAMING.md#providing-safe-input-domains)
-from supported public signatures and observed dimensions without replaying
-application data. [Growing feedback](docs/STREAMING.md#bounded-dynamic-state)
+from supported public signatures, model metadata and observed dimensions
+without replaying application data. For packaged Core AI programs,
+[inspect the inferred feedback, vocabulary and native shapes](docs/COREAI-INFERENCE.md)
+with `adaptive-inference inspect Model.aimodel --unit cpu`. [Growing feedback](docs/STREAMING.md#bounded-dynamic-state)
 binds to actual prompt outputs and can move between qualified preferences.
 These checks can delay the triggering call. Disabled
 learning skips these checks and automatic calibration.
