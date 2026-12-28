@@ -1,10 +1,11 @@
 import Foundation
 
 /// Inference-only subset of https://github.com/onnx/onnx/blob/v1.20.0/onnx/onnx.proto3.
-/// Only descriptive fields are skipped. No local functions, external files,
-/// device configuration, custom operators or nested graphs are accepted.
+/// Only descriptive fields are skipped. No local functions, device
+/// configuration, custom operators or nested graphs are accepted.
+/// A byte-only decode has no authority to open model-relative files.
 enum ONNX {
-    static func decode(_ data: Data, budget: Int) throws -> TensorProgram {
+    static func decode(_ data: Data, budget: Int, files: ExternalData? = nil) throws -> TensorProgram {
         try require(budget >= 0 && (1...(128 << 20)).contains(data.count), "invalid ONNX size or budget")
         var model = ONNXProto(data)
         var ir = 0, opset = 0
@@ -30,14 +31,14 @@ enum ONNX {
         guard let graph, (7...13).contains(ir), (13...25).contains(opset) else {
             throw AdaptiveError("expected ONNX graph with IR 7–13 and default opset 13–25")
         }
-        return try readGraph(graph, opset: opset, budget: min(budget, 64 << 20))
+        return try readGraph(graph, opset: opset, budget: min(budget, 64 << 20), files: files)
     }
 
     private static func checkDefaultDomain(_ value: String) throws {
         try require(value.isEmpty, "custom ONNX domains and overloads are unsupported")
     }
 
-    private static func readGraph(_ data: Data, opset: Int, budget: Int) throws -> TensorProgram {
+    private static func readGraph(_ data: Data, opset: Int, budget: Int, files: ExternalData?) throws -> TensorProgram {
         var graph = ONNXProto(data)
         var nodes = [Node](), weights = [String: Weight](), hints = [Port]()
         var inputs = [Port](), outputs = [Port]()
@@ -56,13 +57,13 @@ enum ONNX {
                 nodeCount += 1
                 let node = try Node(graph.bytes())
                 if node.op == "Constant" {
-                    try insert(Weight.constant(node, limit: remaining))
+                    try insert(Weight.constant(node, limit: remaining, files: files))
                 } else {
                     nodes.append(node)
                 }
             case 2: named = try !graph.bytes().isEmpty
             case 5:
-                try insert(Weight(graph.bytes(), limit: remaining))
+                try insert(Weight(graph.bytes(), limit: remaining, files: files))
             case 10, 16: _ = try graph.bytes()
             case 11, 12:
                 try require(inputs.count + outputs.count < 544, "excessive ONNX port count")

@@ -59,11 +59,11 @@ struct ONNXProto {
         return try take(size)
     }
 
-    mutating func string() throws -> String {
+    mutating func string(maxBytes: Int = 128) throws -> String {
         let raw = try bytes()
         // Avoid aliasing byte-distinct ONNX identifiers through Swift's
         // canonical Unicode equivalence.
-        guard raw.count <= 128, let name = String(data: raw, encoding: .utf8),
+        guard raw.count <= maxBytes, let name = String(data: raw, encoding: .utf8),
             !name.utf8.contains(0), name.precomposedStringWithCanonicalMapping.utf8.elementsEqual(raw)
         else { throw AdaptiveError("invalid ONNX identifier") }
         return name

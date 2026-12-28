@@ -29,13 +29,13 @@ extension ONNX {
             indices = nil
         }
 
-        static func constant(_ node: Node, limit: Int) throws -> Weight {
+        static func constant(_ node: Node, limit: Int, files: ExternalData?) throws -> Weight {
             guard node.attributes.count == 1, let attr = node.attributes.first else {
                 throw AdaptiveError("expected one inline Constant attribute")
             }
             switch (attr.key, attr.value) {
             case ("value", .tensor(let tensor)):
-                return try Weight(tensor, limit: limit, output: node.output)
+                return try Weight(tensor, limit: limit, output: node.output, files: files)
             case ("value_float", .scalar(let scalar)):
                 try require(limit > 0, "ONNX weight budget exceeded")
                 return try Weight(node.output, rank: 0, matrix: Matrix(rows: 1, columns: 1, [scalar]))
@@ -48,11 +48,12 @@ extension ONNX {
             }
         }
 
-        init(_ data: Data, limit: Int, output: String? = nil) throws {
+        init(_ data: Data, limit: Int, output: String? = nil, files: ExternalData? = nil) throws {
             var tensor = ONNXProto(data), label = "", type = 0
             var dims = [Int](), values = [Float](), integers = [Int]()
             var storage: Int?, raw: Data?
-            while let field = try tensor.next(repeated: [1, 4, 5, 7, 16]) {
+            var external = ExternalReference()
+            while let field = try tensor.next(repeated: [1, 4, 5, 7, 13, 16]) {
                 if [4, 5, 7, 9].contains(field) {
                     try require(storage == nil || storage == field, "mixed ONNX weight encodings")
                     storage = field
@@ -66,10 +67,9 @@ extension ONNX {
                 case 8: label = try tensor.string()
                 case 9: raw = try tensor.bytes()
                 case 12, 16: _ = try tensor.bytes()
-                case 14:
-                    let location = try tensor.integer()
-                    try require(location == 0, "external ONNX weights are unsupported")
-                default: throw AdaptiveError("expected a dense inline ONNX tensor")
+                case 13: try external.add(tensor.bytes())
+                case 14: try external.setLocation(tensor.integer())
+                default: throw AdaptiveError("expected a dense ONNX tensor")
                 }
             }
             let name = output ?? label
@@ -78,6 +78,10 @@ extension ONNX {
             dtype = type
             let count = try product(dims)
             try require(!name.isEmpty, "unnamed ONNX initializer")
+            if let bytes = try external.resolve(files, inline: storage != nil, type: type, count: count, limit: limit) {
+                raw = bytes
+                storage = 9
+            }
             switch type {
             case 1:
                 try require(count <= limit && (storage == 4 || storage == 9), "invalid Float32 weight or budget")

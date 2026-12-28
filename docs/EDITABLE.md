@@ -41,7 +41,7 @@ the row count. The internal request shape is `[S,sum(input widths)]`.
 | Operator | Supported semantics |
 | --- | --- |
 | [Gather](https://onnx.ai/onnx/operators/onnx__Gather.html) | Rank-two Float32 table, axis 0 or −2, with Int32 or Int64 indices of shape `[S]` or `[1,S]`. Supports the CPU and resident Metal lookup. |
-| Constant, MatMul, Gemm | Inline dense Float32, bounded integer shape/axis constants, matrix on the right. Rank-two Gemm with unit scaling, optional right transpose and channel bias. |
+| Constant, MatMul, Gemm | Dense Float32, bounded integer shape/axis constants, matrix on the right. Rank-two Gemm with unit scaling, optional right transpose and channel bias. |
 | [Cast](https://onnx.ai/onnx/operators/onnx__Cast.html) | Constant Float16, BFloat16 or Float32 to Float32. |
 | [DequantizeLinear](https://onnx.ai/onnx/operators/onnx__DequantizeLinear.html) | Constant Int8 or UInt8 to Float32 with positive Float32 scalar or per-axis scales. The optional zero point must have the source dtype and the scale shape. |
 | Add, Sub, Mul, Div, Pow, Min, Max | Two operands with aligned rows and equal or singleton channels. Constants may be scalars or broadcast only over the declared channel axis. Operand order is preserved. |
@@ -81,10 +81,32 @@ and retained parameters each have a 64 MiB limit measured as expanded
 Float32 values, subject to the caller's smaller budget. There are at most 128 nodes
 and 128 lowered steps before input packing, 256 initializers, 2,048 positions
 per `forward` call and 64 MiB of logical activations. Longer causal
-sequences use bounded chunks. External ONNX weights, sparse tensors,
-custom operations, control flow, arbitrary masks and unsupported
+sequences use bounded chunks. Sparse tensors, custom operations,
+control flow, arbitrary masks and unsupported
 broadcasting fail import. No model-supplied executable code is loaded.
 Treat the model itself as a trusted asset.
+
+### Separate ONNX data files
+
+The file importer supports [external tensor data](https://onnx.ai/onnx/repo-docs/ExternalData.html)
+for initializers and tensor-valued `Constant` nodes. Keep referenced members
+beneath the model directory. Use ordinary relative paths, optional decimal
+byte offsets and lengths, and the optional ONNX file checksum. Omitting
+length consumes the remainder of the file. The byte span must exactly
+match the stored dtype and element count. A shared file is read once per
+import. The 128 MiB aggregate file limit includes any padding. The separate
+64 MiB limits still apply to expanded weights. Byte-only decoding has no
+file access.
+
+The importer rejects mixed inline and external payloads, duplicate fields,
+unknown keys, absolute or hidden path components, parent traversal, symbolic
+links and files with multiple hard links. Publish the model in a directory
+containing only its trusted assets. The ONNX checksum is a compatibility
+check. Pin the SHA-256 identity from `inspect` to authenticate the complete
+model. It covers the graph bytes plus the sorted relative names and full
+digests of every referenced file. Replacing a weight invalidates the plan
+without changing an already loaded instance. An entirely inline model
+retains its original byte digest.
 
 ### Indexed inputs
 

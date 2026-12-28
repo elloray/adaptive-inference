@@ -181,8 +181,10 @@ extension EditableModel {
         }
         var digest = Evidence.digest(data)
         if onnx {
+            let files = ONNX.ExternalData(beside: url)
+            let program = try ONNX.decode(data, budget: min(budget ?? Int.max, 64 << 20), files: files)
+            digest = try files.identity(graph: digest)
             try checked(digest)
-            let program = try ONNX.decode(data, budget: min(budget ?? Int.max, 64 << 20))
             return LoadedProgram(program: program, digest: digest, revision: "onnx-2")
         }
         let spec = try JSONDecoder().decode(Manifest.self, from: data)
