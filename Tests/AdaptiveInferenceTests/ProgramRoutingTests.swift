@@ -150,7 +150,6 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
         options: .init(programStore: store, plans: PlanDirectory(dir), programProbes: rules))
     guard case .graph(let engine) = handle else { Issue.record("expected an asset"); return }
     let reference = try engine.model.stateOwner()
-    let candidate = try await store.open(asset, preference: .cpu).program
     guard case .ndArray(let x) = reference.descriptors["prefill"]?.inputDescriptor(of: "x"),
         case .ndArray(let kv) = reference.descriptors["prefill"]?.stateDescriptor(of: "kv"),
         x.shape.count == 4, kv.shape.count == 4 else {
@@ -163,44 +162,104 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
         NativeSequence.phase, shape: [5] + x.shape + step + step + step, expectedSteps: 3)
     let input = try ProgramProbe(model: engine.model, key: request, sequence: contract).input(pass: 0)
     let pool = engine.model.stateBudget
-    let a = try SequenceSession(program: reference, contract: contract, stateBudget: pool)
-    let b = try SequenceSession(program: reference, contract: contract, stateBudget: pool)
-    let transfer = try ProgramTransfer(
-        reference: reference, candidate: candidate, contract: contract, budget: pool)
+    let control = try SequenceSession(program: reference, contract: contract, stateBudget: pool)
     let raw = try handle.nativeSession(startingAt: "prefill")
     let inferred = try handle.stream()
     let prompt = try SequenceBindings.read(input, ["x"], "prefill/")
-    try await a.prefill(prompt)
-    try await b.prefill(prompt)
-    _ = try await raw.call(FunctionInput("prefill", prompt))
-    _ = try await inferred.prefill(prompt)
+    let first = try await control.prefill(prompt)
+    let rawFirst = try await raw.call(FunctionInput("prefill", prompt))
+    let inferredFirst = try await inferred.prefill(prompt)
+    #expect(try ProgramResponse.matches(rawFirst, first))
+    #expect(try ProgramResponse.matches(inferredFirst, first))
     #expect(await inferred.stateCost?.stateBytes == raw.stateBytes)
     await #expect(throws: AdaptiveError.self) { try await inferred.prefill([:]) }
-    for i in 0..<3 {
-        let token = try SequenceBindings.read(input, ["mask", "slot", "x"], "decode/\(i)/")
-        if i > 0 {
-            let handoff = try await b.handoffForProbe(transfer, resources: .current())
-            #expect(handoff.copied == handoff.logical && handoff.forwarded == 0)
-            #expect(handoff.additional == b.stateBytes)
-            try await a.verifyState(against: b)
-        }
-        let expected = try await a.decode(token)
-        let actual = try await b.decode(token)
-        let third = try await raw.call(FunctionInput("decode", token))
-        let fourth = try await inferred.decode(token)
-        #expect(try ProgramResponse.matches(actual, expected))
-        #expect(try ProgramResponse.matches(third, expected))
-        #expect(try ProgramResponse.matches(fourth, expected))
-        try await a.verifyState(against: b)
+
+    func frame(_ inputs: [String: NDArray], _ outputs: [String: NDArray]) throws -> ProgramStepShape {
+        let shape = try #require(ProgramStepShape.dimensions(inputs))
+        return ProgramStepShape(input: shape, output: try #require(ProgramResponse(outputs)))
+    }
+    var frames = [try frame(prompt, first)]
+    let tokens = try (0..<3).map { try SequenceBindings.read(input, ["mask", "slot", "x"], "decode/\($0)/") }
+    for token in tokens {
+        let expected = try await control.decode(token)
+        let direct = try await raw.call(FunctionInput("decode", token))
+        let streamed = try await inferred.decode(token)
+        #expect(try ProgramResponse.matches(direct, expected))
+        #expect(try ProgramResponse.matches(streamed, expected))
+        frames.append(try frame(token, expected))
     }
     #expect(await raw.calls == 4)
     #expect(await raw.status?.steps == 3)
     #expect(await inferred.programStatus?.steps == 3)
     try await inferred.reset()
     try await raw.reset()
-    try await a.reset()
-    try await b.reset()
+    try await control.reset()
     #expect(pool.reserved == 0)
+
+    // Check an uninterrupted specialization before attributing any error to
+    // state transfer. A numerically invalid program must never enter a plan.
+    let key = ProgramStreamKey(contract: contract, prompt: frames[0].input)
+    let search = ProgramSearch(asset: asset, store: store)
+    let plan = try await search.compareStream(engine.model, key: key, frames: frames, current: { .current() })
+    let probe = try SequenceProbe(input, contract: contract, program: reference, frames: frames)
+    var qualified = 0
+    for unit in [Preference.cpu, .gpu] {
+        let candidate = try await store.open(asset, preference: unit).program
+        let fixed = try SequenceSession(program: candidate, contract: contract, stateBudget: pool)
+        let moved = try SequenceSession(program: reference, contract: contract, stateBudget: pool)
+        let transfer = try ProgramTransfer(
+            reference: reference, candidate: candidate, contract: contract, budget: pool)
+        let start = try await control.prefill(prompt)
+        let steady = try await fixed.prefill(prompt)
+        let initial = try await moved.prefill(prompt)
+        #expect(try ProgramResponse.matches(initial, start))
+        var valid = try ProgramResponse.matches(steady, start)
+        var transferMismatch = false
+        for (i, token) in tokens.enumerated() {
+            if i > 0 {
+                let handoff = try await moved.handoffForProbe(transfer, resources: .current())
+                #expect(handoff.copied == handoff.logical && handoff.forwarded == 0)
+                #expect(handoff.additional == moved.stateBytes)
+                try await control.verifyState(against: moved)
+            }
+            let expected = try await control.decode(token)
+            let direct = try await fixed.decode(token)
+            let actual = try await moved.decode(token)
+            let correct = try ProgramResponse.matches(direct, expected)
+            if !correct { valid = false }
+            if try !ProgramResponse.matches(actual, expected) {
+                try #require(!correct && moved.preference == unit)
+                transferMismatch = true
+            }
+            try await control.verifyState(against: moved)
+        }
+        try await moved.reset()
+        try await fixed.reset()
+        try await control.reset()
+        #expect(pool.reserved == 0)
+        if transferMismatch {
+            // The very same handoff must fail the production comparison.
+            do {
+                _ = try await probe.verify(
+                    reference: reference, startingOn: reference, budget: pool, transfer: transfer,
+                    current: { .current() }, check: {})
+                Issue.record("admitted a numerically invalid handoff")
+            } catch let error as AdaptiveError {
+                #expect(error.description == "preference change altered a public result")
+            }
+        }
+        if valid {
+            qualified += 1
+        } else {
+            #expect(plan.trial.rejected[unit.rawValue] == "a step disagreed with the reference")
+            #expect(plan.trial.mediansMS[unit.rawValue] == nil && plan.fresh?.preference != unit)
+            #expect(plan.bridge?.candidate.preference != unit)
+            #expect(plan.phase?.bridge.reference.preference != unit && plan.phase?.bridge.candidate.preference != unit)
+        }
+        print("Native KV", unit.rawValue, "fixed control passed", valid, "handoff passed", !transferMismatch)
+        #expect(pool.reserved == 0)
+    }
+    #expect(qualified > 0)
 }
 
 @Test(.enabled(if: hasFixtures)) func declaredShapesStillPinOtherwiseDynamicFeedback() async throws {
