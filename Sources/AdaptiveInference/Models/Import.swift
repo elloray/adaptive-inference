@@ -7,6 +7,8 @@ public struct LoadOptions: Sendable {
     public var programStore: ProgramStore?
     /// Synthetic data rules for a Core AI asset or a family's reference asset. Overrides adaptive.probes.
     public var programProbes: ProgramProbes?
+    /// Select a member when the URL is a supported Core AI export directory.
+    public var coreAIComponent: CoreAIComponent?
     public var plan: URL?
     public var plans: PlanDirectory
     public var mode: ExecutionMode
@@ -24,12 +26,14 @@ public struct LoadOptions: Sendable {
         mode: ExecutionMode = .dynamic, preference: Preference? = nil, budget: Int? = nil,
         stateBudget: MemoryBudget? = nil, meter: CumulativeEnergyMeter? = nil,
         learning: LearningPolicy = .bundled, calibrationPower: Calibrator.Meter? = nil,
-        sharedPower: Calibrator.Meter? = nil, programProbes: ProgramProbes? = nil
+        sharedPower: Calibrator.Meter? = nil, programProbes: ProgramProbes? = nil,
+        coreAIComponent: CoreAIComponent? = nil
     ) {
         self.digest = digest
         self.programIndexDigest = programIndexDigest
         self.programStore = programStore
         self.programProbes = programProbes
+        self.coreAIComponent = coreAIComponent
         self.plan = plan
         self.plans = plans
         self.mode = mode
@@ -75,6 +79,7 @@ public struct CoreWorkload: Workload {
     }
     public let summary: ProgramSummary
     public let sequenceContract: SequenceSession.Contract?
+    public let programInference: ProgramInference
     let declared: NativeSequence?
     let exploration: ProgramSearch?
     let probeRules: ProgramProbes
@@ -109,8 +114,6 @@ public struct CoreWorkload: Workload {
         try asset.verify()
         try require(!preferences.isEmpty, "no model preferences")
         summary = asset.summary
-        sequenceContract = topology.sequence
-        declared = try topology.sequence.map { try NativeSequence($0, entries: asset.summary.entries) }
         baseline = topology.baseline.rawValue
         self.stateBudget = try stateBudget ?? MemoryBudget(bytes: Resources.current().available / 2)
         identity = topology.identity
@@ -139,6 +142,11 @@ public struct CoreWorkload: Workload {
             }
         }
         try require(!programs.isEmpty, "no usable program")
+        let reference = programs[topology.baseline.rawValue] ?? (programs.count == 1 ? programs.values.first : nil)
+        let inferred = ProgramInference.resolve(asset: asset, topology: topology, reference: reference)
+        programInference = inferred.report
+        sequenceContract = inferred.contract
+        declared = try inferred.contract.map { try NativeSequence($0, entries: asset.summary.entries) }
         var paths = [String: GraphPipeline]()
         if let entry = topology.entry {
             let ids = certified.map { Set($0.values.joined()) }
@@ -302,16 +310,15 @@ extension Adaptive {
     ) async throws -> ModelHandle {
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
         let files = FileManager.default
-        if CoreMLWorkload.recognizes(root) {
+        if options.coreAIComponent == nil, CoreMLWorkload.recognizes(root) {
             return try await openCoreML(root, goal: goal, options: options)
         }
-        if root.pathExtension == "aimodel" {
-            let artifact = try Artifact.open(root, expectedDigest: options.digest)
+        if let artifact = try Artifact.program(at: root, options: options) {
             let topology = try ProgramTopology(artifact)
             let mode = options.preference.map { ExecutionMode.fixed($0.rawValue) } ?? options.mode
             let store = try options.programStore ?? ProgramStore()
             let setup = try await options.enroll(
-                root, identity: topology.identity, baseline: topology.baseline.rawValue, mode: mode
+                artifact.url, identity: topology.identity, baseline: topology.baseline.rawValue, mode: mode
             ) {
                 try await tune(
                     artifact, samples: $0, store: store, power: options.enrollmentPower, stateBudget: options.stateBudget)

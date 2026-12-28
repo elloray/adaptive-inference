@@ -59,6 +59,7 @@ enum ProgramDimensions {
 struct ProgramPlacement: Sendable {
     let owner: Program
     let fixed: ColdStartEstimate.StateCost
+    let binding: ProgramStateBinding
     let native, zeroed: [String: NDArrayDescriptor]
     let deferred: [String: ProgramCarryPort]
     private(set) var carry: [String: NDArrayDescriptor]
@@ -78,12 +79,18 @@ struct ProgramPlacement: Sendable {
     init(owner: Program, contract c: SequenceSession.Contract) throws {
         guard let first = owner.descriptors[c.prefill], let next = owner.descriptors[c.decode],
             c.limit > 0, Set(first.stateNames) == c.native, Set(next.stateNames) == c.native,
-            Set(c.links.values).union(c.retained.values).count == c.links.count + c.retained.count,
+            Set(c.promptLinks.keys).isSubset(of: c.links.keys),
+            Set(c.links.values).count == c.links.count,
+            c.hiddenPrompt.count == c.links.count + c.retained.count,
             c.zeroed.isSubset(of: c.links.keys), Set(c.links.keys).isDisjoint(with: c.retained.keys),
             c.native.isDisjoint(with: c.links.keys), c.native.isDisjoint(with: c.retained.keys),
             Set(c.stateShapes.keys).isSubset(of: c.native.union(c.links.keys).union(c.retained.keys))
         else { throw AdaptiveError("incompatible session contract") }
 
+        let binding = try owner.interface.map {
+            try ProgramStateBinding(c, in: $0, facts: owner.facts)
+        } ?? ProgramStateBinding()
+        self.binding = binding
         var extent = 0
         func array(_ descriptor: InferenceValue.Descriptor?) throws -> NDArrayDescriptor {
             guard case .ndArray(let d) = descriptor else { throw AdaptiveError("expected state tensor") }
@@ -93,7 +100,8 @@ struct ProgramPlacement: Sendable {
             guard let first = ports.first, ports.allSatisfy({ $0.scalarType == first.scalarType }) else {
                 throw AdaptiveError("incompatible state scalar type")
             }
-            let shape = try ProgramDimensions.unify(ports.map(\.shape), with: c.stateShapes[key])
+            let shape = try ProgramDimensions.unify(
+                ports.map(\.shape), with: c.stateShapes[key] ?? binding.shapes[key])
             let concrete = try ports.map { try ProgramDimensions.resolve($0, shape: shape) }
             guard let maximum = concrete.map(\.minimumByteCount).max(),
                 concrete.allSatisfy({ $0.minimumByteCount > 0 }), maximum <= Int.max - extent else {
@@ -117,7 +125,7 @@ struct ProgramPlacement: Sendable {
         let nativeBytes = extent
         for (input, output) in c.links {
             var ports = try [
-                array(next.inputDescriptor(of: input)), array(first.outputDescriptor(of: output)),
+                array(next.inputDescriptor(of: input)), array(first.outputDescriptor(of: c.promptLinks[input] ?? output)),
                 array(next.outputDescriptor(of: output)),
             ]
             let initial = c.zeroed.contains(input) ? try array(first.inputDescriptor(of: input)) : nil

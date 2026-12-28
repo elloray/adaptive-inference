@@ -6,6 +6,7 @@ import CoreAI
 public struct ProgramIntegerInput: Codable, Sendable, Equatable {
     public enum Basis: String, Codable, Sendable {
         case data, gatherND, gatherAlongAxis, reshape, broadcast, tile, transpose, expandDims
+        case vocabulary
     }
 
     public let basis: Basis
@@ -90,7 +91,7 @@ public struct ProgramIntegerInput: Codable, Sendable, Equatable {
     }
 }
 
-private extension NDArray.ScalarType {
+extension NDArray.ScalarType {
     // All inferred controls are nonnegative. UInt64 needs no more than
     // Int64.max here because extents are representable Swift dimensions.
     var probeIntegerMax: Int64? {

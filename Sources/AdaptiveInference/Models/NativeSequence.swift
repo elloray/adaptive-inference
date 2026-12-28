@@ -76,7 +76,7 @@ struct NativeSequence: Sendable {
         let owned = Set(contract.links.keys).union(contract.retained.keys)
         carry = owned
         let updated = Set(contract.links.values)
-        let hidden = updated.union(contract.retained.values)
+        let hidden = contract.hiddenPrompt
         visiblePrefill = a.outputs.contains { !hidden.contains($0) }
         visibleDecode = b.outputs.contains { !updated.contains($0) }
         prompt = a.inputs.filter { !contract.zeroed.contains($0) }.sorted()

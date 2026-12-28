@@ -77,7 +77,8 @@ public extension TuningInputs {
             return try CalibrationSet(examples: examples, qualification: checks, sequenceDigest: sequence)
         }
 
-        if CoreMLWorkload.recognizes(model) || model.pathExtension == "aimodel" || EditableModel.format(at: model) != nil
+        if CoreMLWorkload.recognizes(model) || model.pathExtension == "aimodel" || Artifact.recognizesBundle(model)
+            || EditableModel.format(at: model) != nil
             || FileManager.default.fileExists(atPath: model.appending(path: GraphFamily.filename).path)
         {
             return try .graph(

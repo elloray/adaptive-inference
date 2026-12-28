@@ -136,7 +136,9 @@ private struct SequenceProbe: Sendable {
 extension ProgramSearch {
     /// Raw native sessions can call other entries with the same state ABI.
     /// Require the alternate to preserve the entire callable interface.
-    private func compatible(_ program: Program, with reference: Program) -> Bool {
+    private func compatible(_ target: ProgramPlacement, with base: ProgramPlacement) -> Bool {
+        let program = target.owner, reference = base.owner
+        guard target.native.keys == base.native.keys else { return false }
         for (name, a) in reference.descriptors {
             guard let b = program.descriptors[name], Set(a.inputNames) == Set(b.inputNames),
                 Set(a.outputNames) == Set(b.outputNames), Set(a.stateNames) == Set(b.stateNames) else { return false }
@@ -146,10 +148,19 @@ extension ProgramSearch {
             }
             for key in a.inputNames where !same(a.inputDescriptor(of: key), b.inputDescriptor(of: key)) { return false }
             for key in a.outputNames where !same(a.outputDescriptor(of: key), b.outputDescriptor(of: key)) { return false }
+            let ownsState = Set(a.stateNames) == Set(base.native.keys)
             for key in a.stateNames {
-                guard case .ndArray(let x) = a.stateDescriptor(of: key),
-                    case .ndArray(let y) = b.stateDescriptor(of: key),
-                    x == y || ProgramTransfer.canCopy(x, y) else { return false }
+                if ownsState, let x = base.native[key], let y = target.native[key] {
+                    guard x == y || ProgramTransfer.canCopy(x, y) else { return false }
+                    // Preserve the same set of callable successors in either direction.
+                    let source: Void? = try? ProgramState.validate(x, against: a.stateDescriptor(of: key))
+                    let destination: Void? = try? ProgramState.validate(y, against: b.stateDescriptor(of: key))
+                    guard (source != nil) == (destination != nil) else { return false }
+                } else {
+                    guard case .ndArray(let x) = a.stateDescriptor(of: key),
+                        case .ndArray(let y) = b.stateDescriptor(of: key),
+                        x == y || ProgramTransfer.canCopy(x, y) else { return false }
+                }
             }
         }
         return true
@@ -193,7 +204,7 @@ extension ProgramSearch {
                 let stream = try SequenceSession(program: pair.program, contract: key.contract)
                 let peak = try stream.base.statePeak(frames)
                 guard peak <= budget.remaining, peak <= current().available / 8,
-                    compatible(pair.program, with: reference) else {
+                    compatible(stream.base, with: base) else {
                     throw AdmissionFailure.unavailable
                 }
                 placements[unit] = stream.base

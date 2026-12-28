@@ -21,7 +21,7 @@ extension SequenceSession.Contract {
     private struct Declaration: Decodable {
         let version, limit: Int
         let prefill, decode: String
-        let links, retained: [String: String]?
+        let links, promptLinks, retained: [String: String]?
         let zeroed: [String]?
         let stateShapes: [String: [Int]]?
     }
@@ -30,7 +30,7 @@ extension SequenceSession.Contract {
         guard json.utf8.count <= 16_384 else { throw AdaptiveError("oversized sequence metadata") }
         let bytes = Data(json.utf8)
         let allowed: Set<String> = [
-            "version", "limit", "prefill", "decode", "links", "retained", "zeroed", "stateShapes",
+            "version", "limit", "prefill", "decode", "links", "promptLinks", "retained", "zeroed", "stateShapes",
         ]
         guard let fields = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
             Set(fields.keys).isSubset(of: allowed)
@@ -44,13 +44,16 @@ extension SequenceSession.Contract {
         let links = source.links ?? [:], retained = source.retained ?? [:]
         let native = Set(a.states), initial = source.zeroed ?? [], zeroed = Set(initial)
         let inputs = Set(links.keys).union(retained.keys)
-        let outputs = Set(links.values).union(retained.values)
+        let promptLinks = source.promptLinks ?? [:]
+        let initialLinks = links.merging(promptLinks) { _, first in first }
+        let outputs = Set(initialLinks.values).union(retained.values)
         let shapes = source.stateShapes ?? [:]
         guard Set(shapes.keys).isSubset(of: inputs.union(native)) else {
             throw AdaptiveError("unknown stateShapes binding")
         }
         for shape in shapes.values { _ = try ProgramDimensions.unify([shape], with: shape) }
         guard !native.isEmpty || !inputs.isEmpty, zeroed.count == initial.count,
+            Set(promptLinks.keys).isSubset(of: links.keys), Set(links.values).count == links.count,
             inputs.count == links.count + retained.count, outputs.count == inputs.count,
             inputs.isDisjoint(with: native), inputs.isSubset(of: b.inputs),
             outputs.isSubset(of: a.outputs), Set(links.values).isSubset(of: b.outputs),
@@ -58,7 +61,7 @@ extension SequenceSession.Contract {
         else { throw AdaptiveError("invalid or shared adaptive.sequence ports") }
         return Self(
             prefill: a.name, decode: b.name, limit: source.limit, links: links,
-            retained: retained, native: native, zeroed: zeroed, stateShapes: shapes)
+            retained: retained, native: native, zeroed: zeroed, stateShapes: shapes, promptLinks: promptLinks)
     }
 }
 

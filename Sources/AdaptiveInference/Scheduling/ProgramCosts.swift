@@ -128,7 +128,7 @@ enum ProgramCosts {
             s.owner == .coreAI(program.preference) else { throw AdmissionFailure.unavailable }
         let updated = Set(c.links.values)
         let first = try visible(
-            program, entry: c.prefill, owned: c.zeroed, hidden: updated.union(c.retained.values))
+            program, entry: c.prefill, owned: c.zeroed, hidden: c.hiddenPrompt)
         let next = try visible(
             program, entry: c.decode, owned: Set(c.links.keys).union(c.retained.keys), hidden: updated)
         var bill = ColdCosts.Bill(route: route, execution: .whole)
@@ -172,7 +172,7 @@ enum ProgramCosts {
         if let observed, collect {
             var extra = try dynamicOutputs(
                 program, entry: c.prefill, prefix: "prefill/", observed: observed,
-                hidden: updated.union(c.retained.values))
+                hidden: c.hiddenPrompt)
             for i in 0..<steps {
                 try add(dynamicOutputs(
                     program, entry: c.decode, prefix: "decode/\(i)/", observed: observed, hidden: updated),

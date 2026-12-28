@@ -42,12 +42,12 @@ public extension Adaptive {
         switch samples {
         case .graph:
             try require(options.preference == nil, "graph calibration compares all available preferences")
-            if CoreMLWorkload.recognizes(root) {
+            if options.coreAIComponent == nil, CoreMLWorkload.recognizes(root) {
                 let info = try await CoreMLImport(at: root, options: options)
                 let model = try await CoreMLWorkload(info, budget: options.stateBudget)
                 return try await tune(model, samples: samples, power: power)
             }
-            if root.pathExtension != "aimodel" {
+            guard let asset = try Artifact.program(at: root, options: options) else {
                 if !FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path),
                     EditableModel.format(at: root) != nil
                 {
@@ -57,7 +57,6 @@ public extension Adaptive {
                 let family = try GraphFamily(at: root, trustedDigest: options.digest)
                 return try await tune(family, samples: samples, store: options.programStore, power: power)
             }
-            let asset = try Artifact.open(root, expectedDigest: options.digest)
             return try await tune(
                 asset, samples: samples, store: options.programStore, power: power, stateBudget: options.stateBudget)
         case .speech:

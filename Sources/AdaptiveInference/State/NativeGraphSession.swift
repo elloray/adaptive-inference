@@ -87,8 +87,17 @@ public actor NativeGraphSession {
             .rank(resources: resources, uses: 1)
     }
 
+    /// Compare the resolved owner ABI, including padding. Two wildcard
+    /// descriptors can agree syntactically but disagree on a concrete shape.
+    nonisolated func acceptsState(of fn: InferenceFunctionDescriptor) -> Bool {
+        guard Set(fn.stateNames) == Set(base.native.keys) else { return false }
+        return base.native.allSatisfy { name, bound in
+            (try? ProgramState.validate(bound, against: fn.stateDescriptor(of: name))) != nil
+        }
+    }
+
     /// The first call creates zero-initialized NDArrays. Subsequent entries
-    /// must have identical state descriptors. Program.run enforces both the
+    /// must accept the same concretely bound state. Program.run enforces both the
     /// identity of the owner and every tensor ABI before dispatch.
     public func call(_ input: FunctionInput) async throws -> [String: NDArray] {
         guard !busy else { throw AdmissionFailure.busy }
@@ -175,10 +184,18 @@ public extension ModelHandle {
         let declared = workload.sequenceContract.flatMap { c in
             !c.native.isEmpty && c.links.isEmpty && c.retained.isEmpty ? c.prefill : nil
         }
+        // A caller may override inferred extents. A conflicting pin in an
+        // explicit adaptive.sequence declaration remains an error.
+        let initial = workload.sequenceContract.map { c in
+            c.pinning(c.stateShapes.filter { name, _ in
+                stateShapes[name] == nil || workload.programInference.shapeSources[name] == .declaration
+                    || workload.programInference.shapeSources[name] == nil
+            })
+        }
         return try NativeGraphSession(
             program: workload.stateOwner(), startingAt: first ?? declared, budget: workload.stateBudget,
             meteredOwner: engine.tracksPower ? engine : nil, routing: engine.programRouting,
-            declaration: workload.sequenceContract, stateShapes: stateShapes)
+            declaration: initial, stateShapes: stateShapes)
     }
 
     /// A prebuilt model may supply its own portable feedback declaration.
@@ -189,7 +206,7 @@ public extension ModelHandle {
 
     func sequenceSession() throws -> SequenceSession {
         guard let contract = sequenceContract else {
-            throw AdaptiveError("expected adaptive.sequence metadata or an explicit sequence contract")
+            throw AdaptiveError("no resolved sequence, supply a sequence contract or select a native entry")
         }
         return try sequenceSession(contract)
     }

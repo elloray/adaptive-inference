@@ -4,7 +4,7 @@ import Foundation
 
 private let help = """
     adaptive-inference profile [--save FILE]
-    adaptive-inference inspect MODEL [--digest SHA256]
+    adaptive-inference inspect MODEL [--digest SHA256] [--unit UNIT] [--component main|embedding]
     adaptive-inference estimate MODEL [--rows N] [--steps N|open] [--uses N] [--digest SHA256] [--save FILE]
     adaptive-inference estimate TEXT_MODEL --rows PROMPT_TOKENS --max N [--uses N] [--digest SHA256] [--save FILE]
     adaptive-inference estimate MODEL.aimodel --call CALL.json [--digest SHA256] [--save FILE]
@@ -31,6 +31,8 @@ private let help = """
     A streamable graph also accepts entry sequence with prompt and optional continuation.
     For .mlmodel, .mlpackage or .mlmodelc use entry main with named array inputs.
     For a resolved .aimodel sequence or Core ML state use adaptive.sequence/N with prefill/ and decode/i/ bindings.
+    For Core AI export directories --component selects main (default) or embedding.
+    Inspect without --unit reads the asset summary only. An explicit unit loads the program to resolve ports.
     Optionally pin a route with --route.
     A model with samples may calibrate once at load. Without samples or a plan the baseline runs.
     Explicit plan errors are fatal. The CLI never collects user inputs.
@@ -136,6 +138,7 @@ private struct Inspection: Encodable {
     var family: String? = nil
     var graphState: GraphStateSchema? = nil
     var sequenceContract: SequenceSession.Contract? = nil
+    var programInference: ProgramInference? = nil
 }
 
 @main
@@ -172,6 +175,10 @@ struct CLI {
         guard let first = args.names.first else { throw AdaptiveError(help) }
         let root = URL(fileURLWithPath: first)
         let digest = args.flags["digest"]
+        let component = try args.flags["component"].map { _ in try args.option("component", CoreAIComponent.main) }
+        if component != nil, !Artifact.recognizesBundle(root) {
+            throw AdaptiveError("--component requires a Core AI export directory")
+        }
         switch args.command {
         case "estimate":
             guard let uses = Int(args.flags["uses"] ?? "1"), uses > 0 else {
@@ -179,11 +186,14 @@ struct CLI {
             }
             let estimate: ColdStartEstimate
             if let file = args.url("call") {
-                try args.validate(1, ["digest", "call", "save"])
-                guard root.pathExtension == "aimodel" else { throw AdaptiveError("expected a Core AI program") }
+                try args.validate(1, ["digest", "call", "save", "component"])
+                guard root.pathExtension == "aimodel" || Artifact.recognizesBundle(root) else {
+                    throw AdaptiveError("expected a Core AI program")
+                }
                 let call = try Evidence.read(FunctionCall.self, at: file)
                 let handle = try await Adaptive.load(
-                    model: root, options: .init(digest: digest, mode: .frozen, learning: .disabled))
+                    model: root, options: .init(
+                        digest: digest, mode: .frozen, learning: .disabled, coreAIComponent: component))
                 estimate = try await handle.estimatePlacement(for: call.materialize())
             } else if let limit = args.flags["max"] {
                 try args.validate(1, ["digest", "rows", "max", "uses", "save"])
@@ -215,16 +225,23 @@ struct CLI {
             }
             try write(estimate, file: args.url("save"))
         case "inspect":
-            try args.validate(1, ["digest"])
+            let program = root.pathExtension == "aimodel" || Artifact.recognizesBundle(root)
+            try args.validate(1, program ? ["digest", "unit", "component"] : ["digest"])
             if CoreMLWorkload.recognizes(root) {
                 try write(try await Adaptive.inspectCoreML(model: root, options: .init(digest: digest)))
-            } else if root.pathExtension == "aimodel" {
-                let model = try Artifact.open(root, expectedDigest: digest)
-                try write(
-                    Inspection(
-                        kind: "program", digest: model.digest, programs: [model.summary], parameterBytes: nil,
-                        candidates: try CoreWorkload.identity(for: model).routes,
-                        sequenceContract: try model.resolvedSequence()))
+            } else if program {
+                let model = try Artifact.open(root, expectedDigest: digest, component: component)
+                var inspection = Inspection(
+                    kind: "program", digest: model.digest, programs: [model.summary], parameterBytes: nil,
+                    candidates: try CoreWorkload.identity(for: model).routes,
+                    sequenceContract: try model.resolvedSequence())
+                if args.flags["unit"] != nil {
+                    let unit = try args.option("unit", Preference.system)
+                    let loaded = try await CoreWorkload(model, preferences: [unit])
+                    inspection.sequenceContract = loaded.sequenceContract
+                    inspection.programInference = loaded.programInference
+                }
+                try write(inspection)
             } else if FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
                 let model = try GraphFamily(at: root, trustedDigest: digest)
                 try write(
@@ -261,13 +278,13 @@ struct CLI {
             }
         case "run":
             try args.validate(
-                2, ["digest", "plan", "goal", "report", "unit", "route", "learning", "power-file"])
+                2, ["digest", "plan", "goal", "report", "unit", "route", "learning", "power-file", "component"])
             let explicit = try args.flags["unit"].map { _ in try args.option("unit", Preference.system) }
             if explicit != nil && args.flags["route"] != nil { throw AdaptiveError("choose a unit or route") }
             let mode = args.flags["route"].map { ExecutionMode.fixed($0) } ?? .dynamic
             let options = LoadOptions(
                 digest: digest, plan: args.url("plan"), plans: plans, mode: mode, preference: explicit,
-                learning: try args.learning(), calibrationPower: try args.power())
+                learning: try args.learning(), calibrationPower: try args.power(), coreAIComponent: component)
             let call = try Evidence.read(Prediction.self, at: URL(fileURLWithPath: args.names[1]))
             let goal = try args.option("goal", Goal.performance)
             let handle = try await Adaptive.load(model: root, goal: goal, options: options)
@@ -281,11 +298,12 @@ struct CLI {
             if !args.quiet { try write(item.output.mapValues { try TensorValues($0) }) }
             try write(item.receipt, file: args.url("report"), diagnostic: true)
         case "calibrate":
-            try args.validate(2, ["digest", "program-index-digest", "decoder", "save", "power-file"])
+            try args.validate(2, ["digest", "program-index-digest", "decoder", "save", "power-file", "component"])
             let sets = try TuningInputs.read(from: URL(fileURLWithPath: args.names[1]), for: root)
             let decoder = try args.flags["decoder"].map { _ in try args.option("decoder", Preference.system) }
             let options = LoadOptions(
-                digest: digest, programIndexDigest: args.flags["program-index-digest"], preference: decoder)
+                digest: digest, programIndexDigest: args.flags["program-index-digest"], preference: decoder,
+                coreAIComponent: component)
             let meter = try args.power()
             let plan = try await Adaptive.calibrate(model: root, samples: sets, options: options, power: meter)
             if let dest = args.url("save") { try plan.save(at: dest) } else { _ = try plans.install(plan) }
@@ -309,9 +327,9 @@ struct CLI {
                 print("Installed matching measurements in the local plan directory")
             }
         case "specialize", "prime":
-            try args.validate(1, ["unit", "digest"])
+            try args.validate(1, ["unit", "digest", "component"])
             let unit = try args.option("unit", Preference.system)
-            let asset = try Artifact.open(root, expectedDigest: digest)
+            let asset = try Artifact.open(root, expectedDigest: digest, component: component)
             try asset.summary.checkRecurrent(on: unit)
             let start = ContinuousClock.now
             if args.command == "specialize" {

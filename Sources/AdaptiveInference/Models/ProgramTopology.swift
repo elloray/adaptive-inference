@@ -30,7 +30,7 @@ struct ProgramTopology: Sendable {
 
     init(_ asset: Artifact) throws {
         let hardware = HardwareProfile.current()
-        sequence = try asset.resolvedSequence()
+        sequence = try asset.declaredSequence()
         let guarded = asset.summary.hasMutableSliceUpdate
         baseline = guarded ? .cpu : .system
         let preferences = Preference.allCases.filter { !guarded || $0 == .cpu || $0 == .gpu }
@@ -51,8 +51,12 @@ struct ProgramTopology: Sendable {
         }
         paths = extra
         routes += extra
+        // Old plans did not key the phase-specific feedback or state binder.
+        let stateful = sequence != nil || asset.summary.entries.contains { !$0.states.isEmpty }
+        let revision = guarded ? "guarded-state-2"
+            : (stateful ? "program-state-2" : (entry == nil ? "program-1" : "composable-2"))
         identity = try PlanIdentity(
-            model: asset.digest, revision: guarded ? "guarded-state-1" : (entry == nil ? "program-1" : "composable-2"),
+            model: asset.digest, revision: revision,
             routes: routes, hardware: hardware)
     }
 

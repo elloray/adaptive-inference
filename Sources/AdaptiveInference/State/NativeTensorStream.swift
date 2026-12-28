@@ -24,18 +24,11 @@ actor NativeTensorStream {
         reference = program
     }
 
-    private func identify(_ inputs: [String: NDArray], after first: String?) throws -> String {
+    private func identify(_ inputs: [String: NDArray], after owner: NativeGraphSession?) throws -> String {
         let matches = reference.descriptors.filter { name, descriptor in
             guard !descriptor.stateNames.isEmpty,
                 (try? reference.validateInputs(name, inputs: inputs)) != nil else { return false }
-            guard let first else { return true }
-            guard let prior = reference.descriptors[first],
-                Set(prior.stateNames) == Set(descriptor.stateNames) else { return false }
-            for state in prior.stateNames {
-                guard case .ndArray(let a) = prior.stateDescriptor(of: state),
-                    case .ndArray(let b) = descriptor.stateDescriptor(of: state), a == b else { return false }
-            }
-            return true
+            return owner?.acceptsState(of: descriptor) ?? true
         }
         guard matches.count == 1, let name = matches.keys.first else {
             throw AdaptiveError("ambiguous or unmatched stateful inputs, use nativeSession(startingAt:) and call(_:)")
@@ -56,7 +49,7 @@ actor NativeTensorStream {
         } else {
             guard let existing = current else { throw AdaptiveError("prompt required") }
             owner = existing
-            entry = try identify(inputs, after: owner.firstEntry)
+            entry = try identify(inputs, after: owner)
         }
         let result = try await owner.call(FunctionInput(entry, inputs))
         if replacing {

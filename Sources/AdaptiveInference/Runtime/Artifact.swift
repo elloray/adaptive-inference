@@ -100,18 +100,40 @@ public struct Artifact: Sendable {
     public var entries: [String] { summary.entries.map(\.name).sorted() }
     public let source: Publication
     let owned: Bool
+    let facts: ProgramFacts
+    let bundle: ProgramBundle?
+    /// The system cache and repair lock belong to the physical program,
+    /// even when the planner also keys the component's manifest.
+    let physicalDigest: String
 
     /// A prebuilt model is referenced at its original path. No copying, no implicit compilation.
-    public static func open(_ url: URL, expectedDigest: String? = nil) throws -> Self {
-        let digest = try fingerprintAsset(url)
+    public static func open(
+        _ root: URL, expectedDigest: String? = nil, component: CoreAIComponent? = nil
+    ) throws -> Self {
+        let package = try ProgramBundle.select(root, component: component)
+        return try verified(root, expectedDigest: expectedDigest, package: package)
+    }
+
+    static func verified(
+        _ root: URL, expectedDigest: String?, package: ProgramBundle.Selection?
+    ) throws -> Self {
+        let bundle = package?.source
+        let url = try bundle.map { try AssetInventory.checkedURL(root, $0.member, kind: .program) } ?? root
+        let content = try fingerprintAsset(url)
+        let digest = try bundle?.fingerprint(content) ?? content
         try require(expectedDigest == nil || digest == expectedDigest, "untrusted model content")
         let summary = try ProgramSummary(asset: url)
         try require(!summary.entries.isEmpty, "no model functions")
-        return Self(url: url, digest: digest, summary: summary, source: .original, owned: false)
+        let facts = ProgramFacts.read(url, package: package)
+        return Self(
+            url: url, digest: digest, summary: summary, source: .original, owned: false,
+            facts: facts, bundle: bundle, physicalDigest: content)
     }
 
     public func verify() throws {
-        let current = try fingerprintAsset(url)
+        try bundle?.verify(url)
+        let content = try fingerprintAsset(url)
+        let current = try bundle?.fingerprint(content) ?? content
         try require(current == digest, "changed model content")
     }
 }
@@ -177,7 +199,8 @@ public actor ArtifactStore {
                 opened.entries == record.entries
             {
                 return Artifact(
-                    url: model, digest: opened.digest, summary: opened.summary, source: .disk, owned: true)
+                    url: model, digest: opened.digest, summary: opened.summary, source: .disk, owned: true,
+                    facts: opened.facts, bundle: nil, physicalDigest: opened.physicalDigest)
             }
         }
         let staging = root.appending(path: ".stage-" + UUID().uuidString, directoryHint: .isDirectory)
@@ -199,6 +222,7 @@ public actor ArtifactStore {
         }
         return Artifact(
             url: model, digest: built.digest, summary: built.summary,
-            source: exists ? .rebuilt : .built, owned: true)
+            source: exists ? .rebuilt : .built, owned: true,
+            facts: built.facts, bundle: nil, physicalDigest: built.physicalDigest)
     }
 }

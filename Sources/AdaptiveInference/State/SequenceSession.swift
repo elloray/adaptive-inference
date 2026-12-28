@@ -11,6 +11,11 @@ public actor SequenceSession {
         public let limit: Int
         /// Explicit recurrent input name -> updated output name.
         public let links: [String: String]
+        /// Overrides for feedback produced under a different name at prefill.
+        /// Keys use the decode input namespace, just like links.
+        public let promptLinks: [String: String]
+        var initialLinks: [String: String] { links.merging(promptLinks) { _, initial in initial } }
+        var hiddenPrompt: Set<String> { Set(initialLinks.values).union(retained.values) }
         /// Decode input name -> immutable prefill output. Carried without a per-step write.
         public let retained: [String: String]
         public let native: Set<String>
@@ -25,12 +30,14 @@ public actor SequenceSession {
         public init(
             prefill: String = "prefill", decode: String = "decode", limit: Int,
             links: [String: String] = [:], retained: [String: String] = [:], native: Set<String> = [],
-            zeroed: Set<String> = [], stateShapes: [String: [Int]] = [:]
+            zeroed: Set<String> = [], stateShapes: [String: [Int]] = [:],
+            promptLinks: [String: String] = [:]
         ) {
             self.prefill = prefill
             self.decode = decode
             self.limit = limit
             self.links = links
+            self.promptLinks = promptLinks.filter { links[$0.key] != $0.value }
             self.retained = retained
             self.native = native
             self.zeroed = zeroed
@@ -134,7 +141,7 @@ public actor SequenceSession {
         let output: [String: NDArray]
         do {
             let result = try await owner.run(contract.prefill, inputs: prompt, state: replacement.native)
-            var (visible, next) = try split(result)
+            var (visible, next) = try split(result, using: contract.initialLinks)
             for (input, name) in contract.retained {
                 guard let value = visible.removeValue(forKey: name) else {
                     throw AdaptiveError("missing retained output")
@@ -190,7 +197,7 @@ public actor SequenceSession {
         let start = ContinuousClock.now
         do {
             let result = try await current.owner.run(contract.decode, inputs: token, state: current.native)
-            let (output, next) = try split(result)
+            let (output, next) = try split(result, using: contract.links)
             let values = current.carry.merging(next) { _, updated in updated }
             try current.install(values, decoding: true, provision: provision)
             try Task.checkCancellation()
@@ -214,11 +221,11 @@ public actor SequenceSession {
     }
 
     private func split(
-        _ values: [String: NDArray]
+        _ values: [String: NDArray], using links: [String: String]
     ) throws -> ([String: NDArray], [String: NDArray]) {
         var output = values
         var next = [String: NDArray]()
-        for (input, name) in contract.links {
+        for (input, name) in links {
             guard let value = output.removeValue(forKey: name) else {
                 throw AdaptiveError("missing recurrent output")
             }

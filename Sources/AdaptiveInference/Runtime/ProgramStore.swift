@@ -210,7 +210,8 @@ public struct ProgramStore: Sendable {
                 guard let hit = try AIModelCache.default.model(for: asset.url, options: options) else {
                     return nil
                 }
-                return try Program(hit, preference: preference, required: required, artifactDigest: asset.digest)
+                return try Program(
+                    hit, preference: preference, required: required, artifactDigest: asset.digest, facts: asset.facts)
             }
             if let cached {
                 return LoadedProgram(
@@ -225,11 +226,13 @@ public struct ProgramStore: Sendable {
                 try asset.verify()
                 let restored = try await AIModel(contentsOf: asset.url, options: preference.options)
                 return try Program(
-                    restored, preference: preference, required: Set(asset.entries), artifactDigest: asset.digest)
+                    restored, preference: preference, required: Set(asset.entries),
+                    artifactDigest: asset.digest, facts: asset.facts)
             }
         }
         let model = try await AIModel.specialize(contentsOf: asset.url, options: options)
-        let instance = try Program(model, preference: preference, required: required, artifactDigest: asset.digest)
+        let instance = try Program(
+            model, preference: preference, required: required, artifactDigest: asset.digest, facts: asset.facts)
         return LoadedProgram(
             program: instance, specialization: .specialized,
             loadMS: milliseconds(.now - started), originalFailure: nil)
@@ -256,7 +259,7 @@ public struct ProgramStore: Sendable {
         } else {
             let locks = scratch.appending(path: "Adaptive-recovery", directoryHint: .isDirectory)
             try FileManager.default.createDirectory(at: locks, withIntermediateDirectories: true)
-            lockURL = locks.appending(path: asset.digest + ".lock")
+            lockURL = locks.appending(path: asset.physicalDigest + ".lock")
         }
         let lock = try await FileLock.acquire(lockURL)
         defer { withExtendedLifetime(lock) {} }
@@ -286,7 +289,7 @@ public struct ProgramStore: Sendable {
                 let probe = try await IsolatedProbe.run(
                     executable: tool,
                     arguments: [
-                        "prime", asset.url.path, "--digest", asset.digest, "--unit", preference.rawValue,
+                        "prime", asset.url.path, "--digest", asset.physicalDigest, "--unit", preference.rawValue,
                     ],
                     timeout: timeout, scratch: scratch)
                 try require(probe.status == .passed, "child \(probe.status) (\(probe.exitCode))")

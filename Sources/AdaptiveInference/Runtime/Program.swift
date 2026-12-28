@@ -97,37 +97,14 @@ public final class ProgramState: Sendable {
     let valid = Mutex(true)
     public var isValid: Bool { valid.withLock { $0 } }
 
-    static func bytes(_ descriptor: InferenceFunctionDescriptor) throws -> Int {
-        var total = 0
-        for key in descriptor.stateNames {
-            guard case .ndArray(let d) = descriptor.stateDescriptor(of: key),
-                !d.hasDynamicShape, d.shape.allSatisfy({ $0 > 0 }), d.minimumByteCount > 0,
-                total <= Int.max - d.minimumByteCount
-            else {
-                throw AdaptiveError("invalid native state extent")
-            }
-            total += d.minimumByteCount
-        }
-        return total
-    }
-
-    init(_ descriptor: InferenceFunctionDescriptor, owner: UUID, budget: MemoryBudget?) throws {
+    /// Interactive frames reserve these buffers together with their carried
+    /// state. Raw makeState callers may supply a separate budget instead.
+    fileprivate init(
+        bound descriptors: [String: NDArrayDescriptor], owner: UUID,
+        allocation: MemoryBudget.Reservation? = nil
+    ) throws {
         self.owner = owner
-        allocation = try budget?.reserve(Self.bytes(descriptor))
-        var cells = [String: Cell]()
-        for key in descriptor.stateNames {
-            guard case .ndArray(let d) = descriptor.stateDescriptor(of: key) else {
-                throw AdaptiveError("unsupported state type")
-            }
-            cells[key] = try Cell(d)
-        }
-        self.cells = cells
-    }
-
-    /// The enclosing ProgramFrame already reserved these resolved buffers.
-    fileprivate init(bound descriptors: [String: NDArrayDescriptor], owner: UUID) throws {
-        self.owner = owner
-        allocation = nil
+        self.allocation = allocation
         cells = try descriptors.mapValues { try Cell($0) }
     }
 
@@ -172,6 +149,8 @@ public actor Program {
     private nonisolated let identity = UUID()
     /// Present only on handles opened by a store from a verified artifact.
     nonisolated let artifactDigest: String?
+    nonisolated let interface: ProgramInterface?
+    nonisolated let facts: ProgramFacts
     private let model: AIModel
     private let functions: [String: InferenceFunction]
     private var running = false
@@ -179,11 +158,15 @@ public actor Program {
 
     public init(asset: URL, preference: Preference = .system, required: Set<String> = []) async throws {
         let loaded = try await AIModel(contentsOf: asset, options: preference.options)
-        try self.init(loaded, preference: preference, required: required)
+        try self.init(loaded, preference: preference, required: required, facts: ProgramFacts.read(asset))
     }
 
-    init(_ loaded: AIModel, preference: Preference, required: Set<String>, artifactDigest: String? = nil) throws {
+    init(
+        _ loaded: AIModel, preference: Preference, required: Set<String>,
+        artifactDigest: String? = nil, facts: ProgramFacts = .init()
+    ) throws {
         self.artifactDigest = artifactDigest
+        self.facts = facts
         var entries = [String: InferenceFunction]()
         var errors = [String: String]()
         for name in loaded.functionNames.sorted() {
@@ -198,7 +181,9 @@ public actor Program {
         }
         model = loaded
         functions = entries
-        descriptors = entries.mapValues(\.descriptor)
+        let descriptions = entries.mapValues(\.descriptor)
+        descriptors = descriptions
+        interface = errors.isEmpty ? ProgramInterface(descriptions) : nil
         entryErrors = errors
         self.preference = preference
     }
@@ -206,15 +191,21 @@ public actor Program {
     /// Minimum visible bytes, including any descriptor padding. Core AI may
     /// allocate additional private buffers, which are outside this contract.
     public nonisolated func stateBytes(for entry: String) throws -> Int {
+        try nativePlacement(for: entry).bytes
+    }
+
+    private nonisolated func nativePlacement(for entry: String) throws -> ProgramPlacement {
         guard let d = descriptors[entry] else { throw ProgramFailure.entry(entry) }
-        return try ProgramState.bytes(d)
+        return try ProgramPlacement(
+            owner: self, contract: .init(prefill: entry, decode: entry, limit: 1, native: Set(d.stateNames)))
     }
 
     nonisolated func owns(_ state: ProgramState) -> Bool { state.owner == identity }
 
     public nonisolated func makeState(for entry: String, budget: MemoryBudget? = nil) throws -> ProgramState {
-        guard let d = descriptors[entry] else { throw ProgramFailure.entry(entry) }
-        return try ProgramState(d, owner: identity, budget: budget)
+        let placement = try nativePlacement(for: entry)
+        let lease = try budget?.reserve(placement.bytes)
+        return try ProgramState(bound: placement.native, owner: identity, allocation: lease)
     }
 
     nonisolated func makeBoundState(

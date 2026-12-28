@@ -159,6 +159,7 @@ public struct SequenceWorkload<Input: Sendable, Value: Sendable>: Workload {
 private struct SequenceSignature: Encodable {
     let id, asset, prefill, decode: String
     let links, retained: [String: String]
+    let promptLinks: [String: String]?
     let native: [String]
     let zeroed: [String]?
     let stateShapes: [String: [Int]]?
@@ -170,6 +171,7 @@ private struct SequenceSignature: Encodable {
         decode = contract.decode
         limit = contract.limit
         links = contract.links
+        promptLinks = contract.promptLinks.isEmpty ? nil : contract.promptLinks
         retained = contract.retained
         native = contract.native.sorted()
         zeroed = contract.zeroed.isEmpty ? nil : contract.zeroed.sorted()

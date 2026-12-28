@@ -130,6 +130,8 @@ struct ProgramProbe: Sendable {
                 && Set(names) == Set(d.inputNames) && Set(visible.keys) == Set(d.outputNames)
             let inferred = try ProgramIntegerInput.infer(
                 operations: operations, inputs: inputs, outputs: visible, complete: complete)
+            let tokens = ProgramIntegerInput.tokens(
+                facts: program.facts, operations: operations, inputs: inputs, outputs: visible, complete: complete)
             for input in names {
                 guard let spec = inputs[input] else { throw AdmissionFailure.unavailable }
                 let pattern: IntegerPattern?
@@ -137,7 +139,7 @@ struct ProgramProbe: Sendable {
                     pattern = try rule.resolve(shape: spec.shape, inputs: shapes, prompt: prompt, step: step)
                 } else if spec.type.isProbeFloat {
                     pattern = nil
-                } else if let proof = inferred[input] {
+                } else if let proof = inferred[input] ?? tokens[input] {
                     pattern = proof.pattern
                     evidence[prefix + input] = proof
                 } else {
@@ -153,7 +155,7 @@ struct ProgramProbe: Sendable {
             let updates = Set(c.links.values)
             try append(
                 c.prefill, "prefill/", first.inputNames.filter { !c.zeroed.contains($0) }.sorted(),
-                hidden: updates.union(c.retained.values))
+                hidden: c.hiddenPrompt)
             let owned = Set(c.links.keys).union(c.retained.keys)
             let names = next.inputNames.filter { !owned.contains($0) }.sorted()
             for step in 0..<key.expectedSteps {
