@@ -71,10 +71,13 @@ A failed partially written session requires a fresh prefill.
 
 Keep earlier reports as historical evidence. Build a plan with the native
 calibrator on representative requests and a separate qualification set.
-The default speech importer now uses `speech-v3` for the additional causal
-prefill schedule and checks the final stop token. Earlier `speech-v2` plans
-qualified another set of routes. `speech-v1` compared only generated IDs.
-Automatic discovery skips earlier identities. Supplying an incompatible plan
+The default speech importer uses `speech-v4` for joint encoder and decoder
+selection. To reuse a compatible `speech-v3` plan, pass the original
+`--decoder UNIT` or `LoadOptions.preference` explicitly for both calibration
+and inference. To enable automatic pairing, omit the pin and requalify.
+Both revisions include causal prefill overlap and the final stop-token check.
+Earlier `speech-v2` plans qualified another set of routes. `speech-v1`
+compared only generated IDs. Automatic discovery skips incompatible identities. Supplying an incompatible plan
 explicitly fails. Rebuild the plan without changing its revision by hand. The command
 `calibrate MODEL INPUTS.json --save PLAN.json` writes a candidate file.
 Point `--plan` to that file during independent validation. Omitting `--save`
