@@ -138,7 +138,8 @@ enum ProgramCosts {
         bill.state = .init(
             owner: s.owner, capacity: nil, stateBytes: s.stateBytes, kvBytes: nil,
             kvReadBytes: nil, kvWriteBytes: nil, nativeBytes: s.nativeBytes,
-            feedbackBytes: s.feedbackBytes, retainedBytes: s.retainedBytes, decodeSteps: steps)
+            feedbackBytes: s.feedbackBytes, retainedBytes: s.retainedBytes, decodeSteps: steps,
+            unresolvedSlots: s.unresolvedSlots)
         for size in [first.inputs, first.outputs] { try add(size, to: &bill.boundary) }
         for size in [next.inputs, next.outputs] { try add(size, times: steps, to: &bill.boundary) }
         if let shape, let a = program.descriptors[c.prefill], let b = program.descriptors[c.decode] {

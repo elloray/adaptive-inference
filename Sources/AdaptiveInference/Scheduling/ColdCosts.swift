@@ -16,6 +16,9 @@ public struct ColdStartEstimate: Codable, Sendable {
         /// Fixed native state, explicit feedback and immutable prompt outputs.
         public let nativeBytes, feedbackBytes, retainedBytes: Int?
         public let decodeSteps: Int?
+        /// A positive count makes stateBytes a lower bound before prefill.
+        /// Nil for fixed storage or an owner with no deferred output slots.
+        public internal(set) var unresolvedSlots: Int?
     }
 
     public struct Candidate: Codable, Sendable {

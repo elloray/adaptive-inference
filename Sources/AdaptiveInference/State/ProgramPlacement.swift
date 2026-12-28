@@ -69,7 +69,8 @@ struct ProgramPlacement: Sendable {
             owner: fixed.owner, capacity: nil, stateBytes: fixed.stateBytes + live.bytes,
             kvBytes: nil, kvReadBytes: nil, kvWriteBytes: nil, nativeBytes: fixed.nativeBytes,
             feedbackBytes: (fixed.feedbackBytes ?? 0) + live.feedback,
-            retainedBytes: (fixed.retainedBytes ?? 0) + live.retained, decodeSteps: nil)
+            retainedBytes: (fixed.retainedBytes ?? 0) + live.retained, decodeSteps: nil,
+            unresolvedSlots: deferred.count - live.shapes.count)
     }
     var preference: Preference { owner.preference }
     var bytes: Int { cost.stateBytes }

@@ -242,7 +242,9 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
     #expect(throws: AdaptiveError.self) {
         try ProgramCarryLayout.growthAxis(from: a, to: [1, 6, 3, 8], prior: nil, retained: false)
     }
-    let frames = (0...3).map { i in ["a": [1, 5 + i, 8], "b": [2, 4, 10 + i * 2], "c": [5, 4]] }
+    let frames: [[String: [Int]]] = (0...3).map { i in
+        ["a": [1, 5 + i, 8], "b": [2, 4, 10 + i * 2], "c": [5, 4]]
+    }
     let series = try #require(ProgramGrowth(frames))
     #expect(series.shapes(after: 20) == ["a": [1, 25, 8], "b": [2, 4, 50], "c": [5, 4]])
     #expect(series.shapes(after: Int.max) == nil)
@@ -260,11 +262,13 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
     let stream = try SequenceSession(program: program, contract: contract, stateBudget: pool)
     let link = try ProgramTransfer(reference: program, candidate: alternate, contract: contract, budget: pool)
     #expect(stream.stateBytes == 0 && stream.dynamicStateShapes.isEmpty)
+    #expect(stream.stateCost.unresolvedSlots == 1)
     let x = try NDArray([Float](repeating: 1, count: 56), [1, 8, 7])
     let y = try NDArray([Float](repeating: 2, count: 84), [1, 12, 7])
     try await stream.prefill(["x": x])
     #expect(stream.dynamicStateShapes == ["x": [1, 8, 7]])
     #expect(stream.stateBytes >= 56 * 4 && pool.reserved == stream.stateBytes)
+    #expect(stream.stateCost.unresolvedSlots == 0)
     do {
         let hold = try pool.reserve(pool.remaining)
         defer { withExtendedLifetime(hold) {} }
@@ -283,6 +287,7 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
     #expect(stream.stateBytes >= 84 * 4 && pool.reserved == stream.stateBytes)
     try await stream.reset()
     #expect(stream.dynamicStateShapes.isEmpty && stream.stateBytes == 0 && pool.reserved == 0)
+    #expect(stream.stateCost.unresolvedSlots == 1)
 }
 
 @Test(.enabled(if: hasFixtures)) func explicitStateTransfersUseTheLiveStrideAndExtent() async throws {
