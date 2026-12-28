@@ -1,0 +1,105 @@
+import CoreAI
+
+extension CoreWorkload {
+    /// An explicitly composed whole function is authoritative. Otherwise
+    /// never pick the first function in an unordered asset, or choose by a
+    /// name such as "main" or "predict" that has no Core AI semantics.
+    func singleCall(_ tensors: [String: NDArray]) throws -> FunctionInput {
+        if let composedEntry { return FunctionInput(composedEntry, tensors) }
+        let matches = summary.entries.filter { Set($0.inputs) == Set(tensors.keys) }
+        guard matches.count == 1, let match = matches.first else {
+            throw AdaptiveError("specify a Core AI function for ambiguous or unmatched inputs")
+        }
+        if match.states.isEmpty { return FunctionInput(match.name, tensors) }
+        guard let contract = sequenceContract, contract.prefill == match.name,
+            contract.links.isEmpty, contract.retained.isEmpty else {
+            throw AdaptiveError("use a stateful stream or a declared recurrent request")
+        }
+        return .recurrent(prefill: tensors, decode: [])
+    }
+}
+
+public extension ModelHandle {
+    /// Run one complete tensor request using only its public input names.
+    /// No state from an earlier request is reused. Explicit FunctionInput
+    /// remains available for multi-function assets and calibration fixtures.
+    func call(_ inputs: [String: NDArray], goal: Goal? = nil) async throws -> Inference<[String: NDArray]> {
+        switch self {
+        case .editable(let engine):
+            let model = engine.model
+            let limit = max(model.summary.maxCollectedRows ?? 0, model.summary.maxRows)
+            let rows = try model.program.checkedRows(inputs, limit: limit)
+            if rows > model.summary.maxRows {
+                return try await engine.run(.sequence(prompt: inputs), goal: goal)
+            }
+            return try await engine.run(FunctionInput(model.summary.entry, inputs), goal: goal)
+        case .coreML(let engine):
+            return try await engine.run(FunctionInput(engine.model.interface.entry, inputs), goal: goal)
+        case .family(let engine):
+            return try await engine.run(FunctionInput(engine.model.entry, inputs), goal: goal)
+        case .graph(let engine):
+            let input = try engine.model.singleCall(inputs)
+            let result = try await engine.run(input, goal: goal)
+            guard result.receipt.request.phase == SequenceBindings.phase else { return result }
+            var output = [String: NDArray]()
+            let prefix = "prefill/"
+            for (name, value) in result.output {
+                try require(name.hasPrefix(prefix), "unexpected single-call sequence output")
+                output[String(name.dropFirst(prefix.count))] = value
+            }
+            return Inference(output: output, receipt: result.receipt)
+        case .speech, .text:
+            throw AdaptiveError("expected a tensor model")
+        }
+    }
+
+    /// The caller needs only the public tensor names. Backend-specific
+    /// entry points expose additional controls for an explicit contract,
+    /// position limit, or known continuation length.
+    func stream() throws -> TensorStream { try TensorStream(self) }
+}
+
+/// The underlying session serializes mutations. Copying this handle refers
+/// to the same history. Call model.stream() again for an independent stream.
+public struct TensorStream: Sendable {
+    private enum Owner: Sendable {
+        case editable(GraphSession, output: String)
+        case program(SequenceSession)
+        case coreML(CoreMLSession)
+    }
+    private let owner: Owner
+
+    fileprivate init(_ model: ModelHandle) throws {
+        switch model {
+        case .editable(let engine):
+            owner = .editable(try engine.session(), output: engine.model.summary.output)
+        case .graph: owner = .program(try model.sequenceSession())
+        case .coreML: owner = .coreML(try model.coreMLSession())
+        default: throw AdaptiveError("model has no automatic tensor stream")
+        }
+    }
+
+    public func prefill(_ inputs: [String: NDArray]) async throws -> [String: NDArray] {
+        switch owner {
+        case .editable(let stream, let name): return [name: try await stream.prefill(inputs)]
+        case .program(let stream): return try await stream.prefill(inputs)
+        case .coreML(let stream): return try await stream.prefill(inputs)
+        }
+    }
+
+    public func decode(_ inputs: [String: NDArray]) async throws -> [String: NDArray] {
+        switch owner {
+        case .editable(let stream, let name): return [name: try await stream.decode(inputs)]
+        case .program(let stream): return try await stream.decode(inputs)
+        case .coreML(let stream): return try await stream.decode(inputs)
+        }
+    }
+
+    public func reset() async throws {
+        switch owner {
+        case .editable(let stream, _): try await stream.reset()
+        case .program(let stream): try await stream.reset()
+        case .coreML(let stream): try await stream.reset()
+        }
+    }
+}

@@ -35,6 +35,9 @@ import Testing
         #expect(throws: AdaptiveError.self) { try handle.coreMLSession() }
         let x = try NDArray([Float(2), -4, 5, -1], [1, 2, 1, 2])
         let item = try await handle.call(FunctionInput("main", ["x": x]))
+        let inferred = try await handle.call(["x": x])
+        #expect(try TensorValues.equivalent(inferred.output, item.output))
+        #expect(throws: AdaptiveError.self) { try handle.stream() }
         let y = try item.output.tensor("y").values(Float.self)
         #expect(y == [2, 0, 5, 0])
         #expect(item.receipt.decision.route == "cpu" && item.receipt.planSource == .fixed)
@@ -150,6 +153,13 @@ private func accumulatorPackage(in dir: URL) throws -> URL {
     #expect(await a.calls == 0)
     #expect(budget.reserved == 2)
     try await b.reset()
+    #expect(budget.reserved == 0)
+    let session = try model.stream()
+    let fresh = try await session.prefill(x(7))
+    let next = try await session.decode(x(-2))
+    #expect(try y(fresh) == [7])
+    #expect(try y(next) == [5])
+    try await session.reset()
     #expect(budget.reserved == 0)
     #expect(try fingerprintAsset(package) == digest)
 }

@@ -27,6 +27,13 @@ Use `model.transcribe(waveform, goal: .performance)` for an occasional
 latency-sensitive request. This reuses the loaded model and in-memory plan.
 The next ordinary request still uses the original objective.
 
+For tensor models, use `let result = try await model.call(inputs)` where
+`inputs` is a dictionary of named NDArrays. The loader resolves a unique
+entry or rejects an ambiguous interface. A streamable model also accepts
+`let stream = try model.stream()` followed by `prefill`, `decode` and
+`reset`, with the same dictionary boundary on every supported backend.
+See [tensor calls and streams](docs/API.md#tensor-calls-and-streams).
+
 ## What runs
 
 | Input | Public operation | Scheduling boundary |

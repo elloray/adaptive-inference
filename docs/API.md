@@ -34,6 +34,45 @@ operation counts, available compute-unit configurations and, when available,
 the system's estimate for the baseline configuration. Inspection can compile
 a package. It does not execute a prediction or install a calibration.
 
+### Tensor calls and streams
+
+```swift
+import AdaptiveInference
+import CoreAI
+import Foundation
+
+func infer(_ url: URL, prompt: [String: NDArray], row: [String: NDArray]) async throws {
+    let model = try await Adaptive.load(model: url, goal: .performance)
+    let fresh = try await model.call(prompt)
+    print(fresh.receipt.decision.route)
+
+    // For a streamable model with compatible prompt and continuation ports.
+    let stream = try model.stream()
+    let first = try await stream.prefill(prompt)
+    let next = try await stream.decode(row)
+    print(first.keys, next.keys)
+    try await stream.reset()
+}
+```
+
+`call(inputs)` starts with fresh state. It uses the editable graph's
+`forward` function, the Core ML default function, the graph family's
+logical entry or a declared Core AI composition. An oversized input to
+a streamable editable graph is sent through the tiled prompt path within
+the collected-request limit. Other Core AI models need a unique match
+by input names. If several functions match, use `call(FunctionInput)`.
+For Core AI entry pairs with explicit feedback, use a stream or a closed
+recurrent request directly. The CLI `run` accepts an omitted `entry` in
+the same cases. Calibration sample files still name the exact entry.
+
+Each `stream()` creates a separate history. Copying an existing handle
+shares that history. Calls use the same named input and output types
+across editable graphs, Core ML and Core AI. A stream pins the state
+owner and accepts only public inputs. For explicit control over an
+editable stream's capacity or estimated steps, use `model.session()`.
+For opaque models with multiple possible owners, see the
+[state contracts](STREAMING.md#opaque-core-ai-assets).
+
 ### Reading a decision
 
 The default path uses only system frameworks. It starts no meter. An app

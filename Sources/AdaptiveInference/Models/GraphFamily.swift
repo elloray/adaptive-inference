@@ -70,6 +70,7 @@ public struct FamilyWorkload: Workload {
     private let targets: [String: GraphPipeline]
     public var identity: PlanIdentity { family.identity }
     public var baseline: String { family.baseline }
+    var entry: String { family.function }
     public let resident: Set<String>
     public var availableRoutes: Set<String> { resident }
     public var graphExecutions: [String: GraphExecution] {

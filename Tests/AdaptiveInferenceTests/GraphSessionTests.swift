@@ -395,3 +395,33 @@ private func resultMatrix(_ x: NDArray) throws -> Matrix {
     let grow = try compiler.openCapacity(after: compiler.chunkRows, storage: .pagedCPU)
     #expect(grow > compiler.chunkRows)
 }
+
+
+@Test func namedTensorCallsAndStreamsShareAnInferredInterface() async throws {
+    let model = ModelHandle.editable(try Adaptive.load(model: sequenceProgram()))
+    let x = try fixture(4, 4, seed: 810)
+    let all = try await model.call(["features": sequenceArray(x)])
+    let reference = try resultMatrix(all.output.tensor("y"))
+    let stream = try model.stream()
+    let open = try await stream.prefill(["features": sequenceArray(x.taking(0..<3))])
+    let next = try await stream.decode(["features": sequenceArray(x.taking(3..<4))])
+    #expect(try resultMatrix(open.tensor("y")).worstRowError(to: reference.taking(0..<3)) < 0.0001)
+    #expect(try resultMatrix(next.tensor("y")).worstRowError(to: reference.taking(3..<4)) < 0.0001)
+    try await stream.reset()
+    await #expect(throws: AdaptiveError.self) { try await stream.decode(["features": sequenceArray(x.taking(3..<4))]) }
+    await #expect(throws: AdaptiveError.self) { try await model.call(["unknown": sequenceArray(x)]) }
+}
+
+@Test func implicitNativeFeedbackRequiresOneUnambiguousMutableFunction() throws {
+    typealias Entry = ProgramSummary.Entry
+    let mutable = Entry(name: "update", inputs: ["x"], states: ["memory"], outputs: ["y"])
+    let other = Entry(name: "second", inputs: ["x"], states: ["memory"], outputs: ["y"])
+    let read = Entry(name: "plain", inputs: ["x"], states: [], outputs: ["y"])
+    let reserved = Entry(name: "adaptive.sequence/2", inputs: ["x"], states: [], outputs: ["y"])
+    let contract = try #require(SequenceSession.Contract.implicitNative([read, mutable]))
+    #expect(contract.prefill == "update" && contract.decode == "update" && contract.native == ["memory"])
+    #expect(contract.links.isEmpty && contract.zeroed.isEmpty && contract.retained.isEmpty)
+    #expect(SequenceSession.Contract.implicitNative([mutable, other]) == nil)
+    #expect(SequenceSession.Contract.implicitNative([read]) == nil)
+    #expect(SequenceSession.Contract.implicitNative([mutable, reserved]) == nil)
+}

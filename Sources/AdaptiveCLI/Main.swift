@@ -23,10 +23,11 @@ private let help = """
     UNIT is system, cpu, gpu or ane. Direct uses system defaults unless explicitly overridden.
     Automatic speech loading prefers a single ANE decoder on compatible hosts.
     Dynamic run, generate and transcribe accept --learning bundled|disabled and --power-file JSONL.
+    For run, omit entry to use an unambiguous default. Calibration calls require an explicit entry.
     For ONNX or editable graphs use run with entry forward and the input names from inspect.
     A streamable graph also accepts entry sequence with prompt and optional continuation.
     For .mlmodel, .mlpackage or .mlmodelc use entry main with named array inputs.
-    For declared .aimodel feedback or Core ML state use adaptive.sequence/N with prefill/ and decode/i/ bindings.
+    For a resolved .aimodel sequence or Core ML state use adaptive.sequence/N with prefill/ and decode/i/ bindings.
     Optionally pin a route with --route.
     A model with samples may calibrate once at load. Without samples or a plan the baseline runs.
     Explicit plan errors are fatal. The CLI never collects user inputs.
@@ -116,6 +117,13 @@ private struct Performance: Encodable {
     var sequenceDigest: String? = nil
 }
 
+/// A CLI prediction may omit the function. Sample files keep their named
+/// entry so cached qualification has one unambiguous execution boundary.
+private struct Prediction: Decodable {
+    let entry: String?
+    let inputs: [String: TensorValues]
+}
+
 private struct Inspection: Encodable {
     let kind, digest: String
     let programs: [ProgramSummary]
@@ -172,7 +180,7 @@ struct CLI {
                     Inspection(
                         kind: "program", digest: model.digest, programs: [model.summary], parameterBytes: nil,
                         candidates: try CoreWorkload.identity(for: model).routes,
-                        sequenceContract: try model.declaredSequence()))
+                        sequenceContract: try model.resolvedSequence()))
             } else if FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
                 let model = try GraphFamily(at: root, trustedDigest: digest)
                 try write(
@@ -216,10 +224,16 @@ struct CLI {
             let options = LoadOptions(
                 digest: digest, plan: args.url("plan"), plans: plans, mode: mode, preference: explicit,
                 learning: try args.learning(), calibrationPower: try args.power())
-            let call = try Evidence.read(FunctionCall.self, at: URL(fileURLWithPath: args.names[1]))
+            let call = try Evidence.read(Prediction.self, at: URL(fileURLWithPath: args.names[1]))
             let goal = try args.option("goal", Goal.performance)
             let handle = try await Adaptive.load(model: root, goal: goal, options: options)
-            let item = try await handle.call(call.materialize())
+            let tensors = try call.inputs.mapValues { try $0.materialize() }
+            let item: Inference<[String: NDArray]>
+            if let entry = call.entry {
+                item = try await handle.call(FunctionInput(entry, tensors))
+            } else {
+                item = try await handle.call(tensors)
+            }
             if !args.quiet { try write(item.output.mapValues { try TensorValues($0) }) }
             try write(item.receipt, file: args.url("report"), diagnostic: true)
         case "calibrate":

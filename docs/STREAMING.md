@@ -7,6 +7,9 @@ not measure this code.
 
 ## Pick an entry point
 
+For ordinary tensor calls, [`model.call(inputs)` and `model.stream()`](API.md#tensor-calls-and-streams)
+resolve the public interface. The entries below provide additional control.
+
 | Model | Operation | State owner |
 | --- | --- | --- |
 | [Editable graph](EDITABLE.md) or supported ONNX file | `call(.sequence(prompt:continuation:))` | One complete request, including every continuation row |
@@ -352,6 +355,14 @@ belong to the same loaded program and expose identical state descriptors.
 Public state descriptors do not reveal internal operator placements,
 masking rules or valid token positions.
 
+When there is exactly one mutable function with a public result, Adaptive
+can repeat it with native state. Each call supplies every non-state input.
+No tensor is reinterpreted as a feedback edge. In this case `stream()`,
+`sequenceSession()` and closed `.recurrent` calls all work without creator
+metadata. The default 65,536 continuation ceiling bounds the transport.
+It cannot establish a model's valid token positions. A model-provided
+declaration takes precedence, and malformed declarations fail import.
+
 ### Declared explicit feedback
 
 An asset author can embed a JSON string under `adaptive.sequence` in creator
@@ -386,7 +397,7 @@ try await session.reset()
 - Native state names come from the public descriptors. They have to match
   across both entries. Adaptive validates the declared names at import and
   checks shapes and scalar types before running a session.
-- Use `model.sequenceContract` or `inspect` to see a declared mapping.
+- Use `model.sequenceContract` or `inspect` to see the resolved mapping.
   If there is none, pass `SequenceSession.Contract` explicitly. Adaptive
   cannot infer cache semantics from names or equal shapes alone.
 
@@ -396,7 +407,7 @@ path cannot qualify a native sequence.
 
 ### Scheduled whole requests on declared assets
 
-For an asset with `adaptive.sequence`, supply a closed sequence to qualify
+For an asset with a resolved contract, supply a closed sequence to qualify
 and schedule the complete request, including prefill and each decode.
 
 ```swift

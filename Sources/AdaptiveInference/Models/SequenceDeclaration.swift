@@ -4,6 +4,20 @@ import Foundation
 /// client-specific loader. This is data only. It never specifies a device,
 /// an executable, a route preference or a state migration rule.
 extension SequenceSession.Contract {
+    /// Repeating the only mutable function needs no conjecture about
+    /// separate entry order, output feedback, masks, positions or KV layout.
+    /// The transport bound is independent of model-specific input validity.
+    static func implicitNative(_ entries: [ProgramSummary.Entry]) -> Self? {
+        let mutable = entries.filter { !$0.states.isEmpty }
+        guard mutable.count == 1, let step = mutable.first,
+            !step.name.isEmpty, !step.outputs.isEmpty,
+            !entries.contains(where: { $0.name.hasPrefix(SequenceBindings.prefix) })
+        else { return nil }
+        return Self(
+            prefill: step.name, decode: step.name,
+            limit: SequenceBindings.maximumSteps, native: Set(step.states))
+    }
+
     private struct Declaration: Decodable {
         let version, limit: Int
         let prefill, decode: String
@@ -41,6 +55,12 @@ extension SequenceSession.Contract {
 }
 
 public extension Artifact {
+    /// Prefer the author's contract. An invalid declaration is fatal even
+    /// when a single stateful function could otherwise be repeated.
+    func resolvedSequence() throws -> SequenceSession.Contract? {
+        try declaredSequence() ?? SequenceSession.Contract.implicitNative(summary.entries)
+    }
+
     /// Reads only the public summary and creator metadata. Shape and dtype
     /// checks are completed against the selected program before the first call.
     func declaredSequence() throws -> SequenceSession.Contract? {

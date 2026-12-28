@@ -30,7 +30,7 @@ struct ProgramTopology: Sendable {
 
     init(_ asset: Artifact) throws {
         let hardware = HardwareProfile.current()
-        sequence = try asset.declaredSequence()
+        sequence = try asset.resolvedSequence()
         let guarded = asset.summary.hasMutableSliceUpdate
         baseline = guarded ? .cpu : .system
         let preferences = Preference.allCases.filter { !guarded || $0 == .cpu || $0 == .gpu }

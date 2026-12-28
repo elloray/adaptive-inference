@@ -40,8 +40,8 @@ public struct LoadOptions: Sendable {
     }
 }
 
-/// A graph can expose one or more named functions. Stateful entries
-/// require an explicit ProgramState on the same Program and are never rerouted.
+/// A graph can expose one or more named functions. Mutation stays
+/// bound to one program instance for the lifetime of a request.
 public struct FunctionInput: Sendable {
     public let entry: String
     public let tensors: [String: NDArray]
@@ -74,7 +74,7 @@ public struct CoreWorkload: Workload {
     public let sequenceContract: SequenceSession.Contract?
     private let declared: NativeSequence?
     private let handles: [String: Program]
-    private let composedEntry: String?
+    let composedEntry: String?
     private let paths: [String: GraphPipeline]
     private let certified: [RequestClass: Set<String>]?
     public let loadFailures: [String: String]
