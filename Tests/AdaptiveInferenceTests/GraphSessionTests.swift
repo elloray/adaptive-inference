@@ -426,3 +426,78 @@ private func resultMatrix(_ x: NDArray) throws -> Matrix {
     #expect(SequenceSession.Contract.implicitNative([read]) == nil)
     #expect(SequenceSession.Contract.implicitNative([mutable, reserved]) == nil)
 }
+
+@Test func forecastsSeparateStateFromTransfersAndSessionFromCollectedWork() async throws {
+    let program = try sequenceProgram()
+    let pool = try MemoryBudget(bytes: 8192)
+    let engine = try Adaptive.load(model: program, goal: .energy, stateBudget: pool)
+    let handle = ModelHandle.editable(engine)
+    let planned = try await handle.estimateSequencePlacement(promptRows: 3, expectedSteps: 14)
+    let state = try #require(planned.reference.state)
+    // Two GQA layers, one KV head of width two each. CPU rounds 17 to
+    // two 16-row pages. Only the running sum occupies additional space.
+    #expect(state.owner == .accelerate && state.capacity == 17 && state.decodeSteps == 14)
+    #expect(state.kvBytes == 1024 && state.stateBytes == 1040)
+    #expect(state.kvReadBytes == 4896 && state.kvWriteBytes == 544)
+    #expect(planned.reference.boundaryBytes == 0 && planned.reference.switches == 0)
+    #expect(pool.reserved == 0)
+    let prompt = try sequenceArray(fixture(3, 4))
+    let continuation = try sequenceArray(fixture(14, 4))
+    let call = FunctionInput.sequence(prompt: prompt, continuation: continuation)
+    let closed = try await handle.estimatePlacement(for: call)
+    #expect(closed.reference.state?.stateBytes == state.stateBytes)
+    #expect(closed.reference.peakBytes > planned.reference.peakBytes)
+    let result = try await handle.call(call)
+    #expect(result.receipt.decision.coldStart?.reference.state?.kvBytes == 1024)
+    #expect(result.receipt.decision.objective == .performance && result.receipt.decision.measuredGoal == nil)
+    try await engine.model.checkColdRoute("host", for: result.receipt.request, resources: .current())
+    #expect(pool.reserved == 0)
+    let session = try handle.session()
+    _ = try await session.prefill(prompt, expectedSteps: 14)
+    let status = try #require(await session.status)
+    #expect(status.decision.coldStart?.expectedUses == 1 && status.reservedBytes == state.stateBytes)
+    try await session.reset()
+    let open = try await handle.estimateSequencePlacement(promptRows: 3, capacity: 17, expectedUses: 100)
+    #expect(open.reference.state?.capacity == 17 && open.reference.state?.decodeSteps == nil)
+    #expect(open.recommendation.route == "host" && open.minimumUsesForCheck == nil)
+    await #expect(throws: AdmissionFailure.self) {
+        try await handle.estimateSequencePlacement(promptRows: 3, expectedSteps: 15, capacity: 17)
+    }
+}
+
+@Test func streamingEstimatesBillOnlyOneRowPerContinuationAndKeepStateLocal() async throws {
+    let geometry = try Attention(heads: 2, kvHeads: 1, width: 2)
+    let model = try EditableModel(program: TensorProgram(
+        input: "x", inputWidth: 4, steps: [
+            .init("k", .projection("w"), inputs: ["x"]),
+            .init("y", .attention(geometry, causal: true, window: 3), inputs: ["x", "k", "k"]),
+        ], weights: ["w": fixture(2, 4)], output: "y"))
+    let compiler = try #require(model.streaming)
+    let hardware = model.identity.hardware
+    let resources = simulated(hardware, free: 256 << 20)
+    let key = RequestClass("sequence", shape: [7, 4], expectedSteps: 4)
+    let table = try await model.coldSnapshot(key, scope: .request, resources: resources, cached: nil)
+    let forecast = try table.rank(resources: resources, uses: 16)
+    #expect(forecast.reference.state?.kvBytes == 48)
+    #expect(forecast.reference.state?.kvReadBytes == 480)
+    #expect(forecast.reference.state?.kvWriteBytes == 176)
+    let id = "sequence/resident-metal"
+    guard compiler.placements[id] != nil, !hardware.lowPower else { return }
+    let ignore = Set(model.identity.routes.map(\.id)).subtracting(["host", id])
+    let plan = try table.costs.rank(resources: resources, resident: [id], expectedUses: 1, excluding: ignore)
+    if plan.whole.route == id { #expect(plan.whole.state?.owner == .metal) }
+    // A hypothetical whole-device route may not win on this tiny graph.
+    // Price it with the same stream compiler and the language-model CPU head.
+    let text = try await compiler.forecast(
+        key, scope: .request, hardware: hardware, resources: resources,
+        baseline: "host", forms: ["host": .whole, id: .mixed], vocabulary: 32)
+    let estimate = try text.rank(resources: resources, uses: 1)
+    let candidate = try #require(estimate.split)
+    #expect(candidate.state?.owner == .metal && candidate.state?.kvBytes == 48)
+    #expect(candidate.boundaryBytes == (7 + 4 + 1 + 4) * 4 * 4)
+    #expect(candidate.switches == 10 && (candidate.switchCost ?? 0) > 0)
+    #expect(candidate.submissions == 5 && candidate.setup > 0)
+    let warm = try text.costs.rank(resources: resources, resident: [id], expectedUses: 1)
+    #expect(warm.split?.setup == 0 && warm.split?.state?.kvBytes == 48)
+    #expect(warm.split?.transfer == candidate.transfer)
+}

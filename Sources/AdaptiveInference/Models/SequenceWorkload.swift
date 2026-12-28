@@ -174,3 +174,28 @@ private struct SequenceSignature: Encodable {
         zeroed = contract.zeroed.isEmpty ? nil : contract.zeroed.sorted()
     }
 }
+
+extension SequenceWorkload: OpaqueColdSource {
+    func coldSnapshot(
+        _ request: RequestClass, scope: ColdScope, resources: Resources, cached: ColdCosts?
+    ) async throws -> ColdSnapshot {
+        guard scope == .request else { throw AdmissionFailure.unavailable }
+        let allowed = await available(for: request)
+        var bills = [ColdCosts.Bill]()
+        for id in allowed.sorted() {
+            guard let (variant, program) = targets[id],
+                let session = try? SequenceSession(program: program, contract: variant.contract),
+                session.stateBytes <= (stateBudget?.remaining ?? Int.max),
+                let cost = try? ProgramCosts.sequence(
+                    program, session: session, route: id, steps: request.expectedSteps, collect: false)
+            else { continue }
+            bills.append(cost)
+        }
+        guard let reference = bills.first(where: { $0.route == baseline }) else {
+            throw AdmissionFailure.unavailable
+        }
+        return ProgramCosts.snapshot(
+            reference, hardware: identity.hardware, resources: resources,
+            alternatives: bills.filter { $0.route != baseline })
+    }
+}

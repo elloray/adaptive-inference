@@ -37,6 +37,7 @@ public actor SequenceSession {
     private let stateBudget: MemoryBudget?
     private let zeroInputs: [String: NDArrayDescriptor]
     public nonisolated let stateBytes: Int
+    public nonisolated let stateCost: ColdStartEstimate.StateCost
     public nonisolated let preference: Preference
     private var reservation: MemoryBudget.Reservation?
     public nonisolated let contract: Contract
@@ -65,7 +66,8 @@ public actor SequenceSession {
         else {
             throw AdaptiveError("incompatible session contract")
         }
-        var extent = try program.stateBytes(for: contract.prefill)
+        let nativeBytes = try program.stateBytes(for: contract.prefill)
+        var extent = nativeBytes
         func account(_ ports: [NDArrayDescriptor]) throws {
             let maximum = ports.map(\.minimumByteCount).max() ?? 0
             try require(
@@ -105,6 +107,7 @@ public actor SequenceSession {
             }
             try account(ports)
         }
+        let feedback = extent - nativeBytes
         for (input, output) in contract.retained {
             guard b.inputNames.contains(input), a.outputNames.contains(output),
                 case .ndArray(let target) = b.inputDescriptor(of: input),
@@ -117,6 +120,10 @@ public actor SequenceSession {
         }
         self.zeroInputs = zeroInputs
         self.stateBytes = extent
+        stateCost = .init(
+            owner: .coreAI(program.preference), capacity: nil, stateBytes: extent, kvBytes: nil,
+            kvReadBytes: nil, kvWriteBytes: nil, nativeBytes: nativeBytes,
+            feedbackBytes: feedback, retainedBytes: extent - nativeBytes - feedback, decodeSteps: nil)
         self.program = program
         self.preference = program.preference
         self.stateBudget = stateBudget
@@ -218,4 +225,18 @@ public actor SequenceSession {
 
     // Only the test target inspects explicit state to check hidden tails.
     var explicitState: [String: NDArray] { carry }
+}
+
+public extension SequenceSession {
+    /// Forecast a fresh interactive sequence with the same contract. This
+    /// does not include any old prompt being retained during replacement.
+    nonisolated func estimatePlacement(
+        expectedSteps: Int, resources: Resources = .current()
+    ) throws -> ColdStartEstimate {
+        if let stateBudget, stateBytes > stateBudget.remaining { throw AdmissionFailure.insufficientMemory }
+        let bill = try ProgramCosts.sequence(
+            program, session: self, route: preference.rawValue, steps: expectedSteps, collect: false)
+        return try ProgramCosts.snapshot(bill, hardware: .current(), resources: resources)
+            .rank(resources: resources, uses: 1)
+    }
 }

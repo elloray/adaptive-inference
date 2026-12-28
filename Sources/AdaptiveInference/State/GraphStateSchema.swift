@@ -45,8 +45,12 @@ public struct GraphStateSchema: Encodable, Sendable, Equatable {
     /// Include both K and V, all groups (not all query heads), unused page
     /// tails and non-KV accumulators. Excludes driver bookkeeping and scratch.
     public func bytes(capacity: Int, storage: Storage) throws -> Int {
+        try footprint(capacity: capacity, storage: storage).total
+    }
+
+    func footprint(capacity: Int, storage: Storage) throws -> (total: Int, kv: Int, largest: Int) {
         try require(capacity > 0 && capacity <= (positionLimit ?? Int.max), "invalid state capacity")
-        var total = 0
+        var total = 0, kv = 0, largest = 0
         for slot in slots {
             let bytes: Int
             switch slot.kind {
@@ -62,8 +66,10 @@ public struct GraphStateSchema: Encodable, Sendable, Equatable {
             }
             try require(bytes <= Int.max - total, "state size overflow")
             total += bytes
+            if slot.kind == .keyValue { kv += bytes }
+            largest = max(largest, bytes)
         }
-        return total
+        return (total, kv, largest)
     }
 
     init?(

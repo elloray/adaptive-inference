@@ -176,6 +176,8 @@ public struct Scheduler: Sendable {
 
     public mutating func exclude(_ route: String) { blocked.insert(route) }
 
+    func permits(_ route: String) -> Bool { !blocked.contains(route) }
+
     // Engine admission may suspend. A declined placement must not enter
     // feedback history or count as a switch. Never replace observations
     // received from another request while an admission was outstanding.

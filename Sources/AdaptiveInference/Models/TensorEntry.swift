@@ -88,6 +88,21 @@ public struct TensorStream: Sendable {
         }
     }
 
+    /// Fixed descriptor minimum for opaque Core AI. Editable streams expose
+    /// the live, potentially growing reservation through graphStatus instead.
+    public var stateCost: ColdStartEstimate.StateCost? {
+        get async {
+            switch owner {
+            case .program(let stream): return stream.stateCost
+            case .editable(let stream):
+                guard let status = await stream.status, let forecast = status.decision.coldStart else { return nil }
+                return status.decision.route == forecast.reference.route
+                    ? forecast.reference.state : forecast.recommendation.state
+            case .coreML: return nil
+            }
+        }
+    }
+
     public var preference: Preference? {
         switch owner {
         case .editable: return nil

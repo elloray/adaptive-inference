@@ -28,6 +28,7 @@ struct SequenceBatch {
 /// Only the owning stream can obtain or publish these unfinished buffers.
 /// No pending command is shared between calls or sent into an opaque region.
 struct SequenceCommands {
+    static let maxEncoders = 32
     let limit: Int
     private var batch: SequenceBatch?
     private var bytes = 0
@@ -45,7 +46,7 @@ struct SequenceCommands {
     mutating func encoded(bytes size: Int, store: inout ActivationStore) throws {
         bytes += size
         count += 1
-        if count >= 32 || bytes >= limit { try finish(&store) }
+        if count >= Self.maxEncoders || bytes >= limit { try finish(&store) }
     }
 
     mutating func finish(_ store: inout ActivationStore) throws {

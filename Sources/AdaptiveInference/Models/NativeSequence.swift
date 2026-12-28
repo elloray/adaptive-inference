@@ -108,25 +108,10 @@ struct NativeSequence: Sendable {
             throw AdmissionFailure.insufficientMemory
         }
 
-        // Include all fixed, externally visible outputs. The driver may
-        // allocate more scratch and choose dynamic output extents.
-        var remaining = resources.available - validation.stateBytes
-        func charge(_ name: String, hidden: Set<String>, uses: Int) throws {
-            guard uses > 0, let entry = program.descriptors[name] else { return }
-            for port in entry.outputNames where !hidden.contains(port) {
-                guard case .ndArray(let d) = entry.outputDescriptor(of: port) else {
-                    throw AdmissionFailure.unavailable
-                }
-                if d.hasDynamicShape { continue }
-                guard d.minimumByteCount > 0, d.minimumByteCount <= remaining / uses else {
-                    throw AdmissionFailure.insufficientMemory
-                }
-                remaining -= uses * d.minimumByteCount
-            }
-        }
-        let updated = Set(contract.links.values)
-        try charge(contract.prefill, hidden: updated.union(contract.retained.values), uses: 1)
-        try charge(contract.decode, hidden: updated, uses: key.expectedSteps)
+        let forecast = try ProgramCosts.sequence(
+            program, session: validation, route: program.preference.rawValue,
+            steps: key.expectedSteps, collect: true)
+        guard forecast.peak <= resources.available else { throw AdmissionFailure.insufficientMemory }
     }
 
     func execute(

@@ -214,3 +214,24 @@ import Testing
     try await automatic.reset()
     #expect(pool.reserved == 0)
 }
+
+@Test(.enabled(if: hasFixtures)) func opaqueColdForecastSeparatesFeedbackFromHostBindings() async throws {
+    let asset = try Artifact.open(fixtures.appending(path: "feedback.aimodel"))
+    let program = try await CoreWorkload(asset, preferences: [.system])
+    let handle = ModelHandle.graph(try Adaptive.load(model: program))
+    let owner = try handle.sequenceSession()
+    let call = try Evidence.read(FunctionCall.self, at: fixtures.appending(path: "feedback-call.json"))
+    let input = try call.materialize()
+    let price = try await handle.estimatePlacement(for: input)
+    let interactive = try owner.estimatePlacement(expectedSteps: 2)
+    #expect(price.reference.state?.feedbackBytes == owner.stateBytes)
+    #expect(price.reference.state?.kvBytes == nil && price.reference.state?.decodeSteps == 2)
+    #expect(price.reference.switches == 0 && price.reference.submissions == 3)
+    #expect(price.reference.boundaryOnly == true && price.reference.peakBytes >= interactive.reference.peakBytes)
+    #expect(price.reference.boundaryBytes == interactive.reference.boundaryBytes)
+    #expect(price.minimumUsesForCheck == nil && price.recommendation.route == program.baseline)
+    #expect(await owner.steps == nil)
+    let result = try await handle.call(input)
+    #expect(result.receipt.decision.coldStart?.reference.state?.owner == .coreAI(.system))
+    #expect(result.receipt.decision.estimatedMS == nil && result.receipt.decision.estimatedMJ == nil)
+}

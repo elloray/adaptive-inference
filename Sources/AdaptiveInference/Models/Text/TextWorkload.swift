@@ -240,7 +240,9 @@ public struct TextWorkload: Workload {
         return issues
     }
 
-    private func generate(_ input: Prompt, _ prepared: Prepared, compareLogits: Bool) async throws -> Generation {
+    private func generate(
+        _ input: Prompt, _ prepared: Prepared, compareLogits: Bool, probeFullHorizon: Bool = false
+    ) async throws -> Generation {
         let start = ContinuousClock.now
         let cached: TextSession?, exported: TextProgramSession?, lease: MemoryBudget.Reservation?
         var stream: StreamState?
@@ -281,15 +283,22 @@ public struct TextWorkload: Workload {
         var output = [Int](), times = [Double]()
         for i in 0..<input.maximum {
             try Task.checkCancellation()
+            let referenceToken: Int?
             if compareLogits {
                 let reference = try model.step(context, at: 0, pages: nil, on: .cpu, fused: false)
                 let error = try logits.relativeError(to: reference)
                 try require(error < 0.005, "text step \(i) relative L2 \(error) exceeded the threshold")
+                referenceToken = reference.elements.indices.max { reference.elements[$0] < reference.elements[$1] }
+            } else {
+                referenceToken = nil
             }
             guard let token = logits.elements.indices.max(by: { logits.elements[$0] < logits.elements[$1] })
             else { throw AdaptiveError("no logits") }
             output.append(token)
-            if model.stopTokens.contains(token) || i + 1 == input.maximum { break }
+            if probeFullHorizon && referenceToken != token {
+                throw AdaptiveError("generated greedy token disagrees with host")
+            }
+            if (!probeFullHorizon && model.stopTokens.contains(token)) || i + 1 == input.maximum { break }
             let tick = ContinuousClock.now
             if compareLogits { context.append(token) }
             if var state = stream {
@@ -308,5 +317,53 @@ public struct TextWorkload: Workload {
         }
         return try Generation(
             tokens: output, text: model.text(output), prefillMS: first, decodeMS: times, residency: stream?.traffic)
+    }
+}
+
+extension TextWorkload: ColdStartSource {
+    func coldSnapshot(
+        _ request: RequestClass, scope: ColdScope, resources: Resources, cached: ColdCosts?
+    ) async throws -> ColdSnapshot {
+        guard scope == .request, let key = streamKey(request) else { throw AdmissionFailure.unavailable }
+        var snapshot = try await streaming.forecast(
+            key, scope: scope, hardware: identity.hardware, resources: resources,
+            baseline: baseline, forms: graphExecutions, vocabulary: model.vocabSize, cached: cached)
+        // Pre-exported decoders expose a fixed feedback tensor. Their
+        // opaque internals cannot be priced like a generated body.
+        for id in implementations.keys.sorted() {
+            guard case .exported(let graph)? = implementations[id],
+                graph.prompt == key.shape[0], graph.capacity - graph.prompt >= key.expectedSteps,
+                graph.stateBytes <= budget.remaining,
+                let bill = try? graph.boundaryEstimate(route: id, steps: key.expectedSteps),
+                let candidate = bill.price(
+                    hardware: identity.hardware, resources: resources, warm: true, residentBlocks: [], uses: 1)
+            else { continue }
+            snapshot.alternatives.append(candidate)
+        }
+        return snapshot
+    }
+
+    /// Synthetic vocabulary indices only. Even a generated stop token is
+    /// fed back during qualification so later positions cannot go unchecked.
+    func checkColdRoute(_ id: String, for request: RequestClass, resources: Resources) async throws {
+        guard let key = streamKey(request), case .stream? = implementations[id],
+            key.expectedSteps <= 128, key.shape[0] + key.expectedSteps <= 65_536
+        else { throw AdmissionFailure.unavailable }
+        let length = key.shape[0] + key.expectedSteps
+        let head = try product([model.vocabSize, 8])
+        let limit = min(128 << 20, resources.available / 3)
+        guard head <= limit else { throw AdmissionFailure.insufficientMemory }
+        try checkEager(rows: length, available: limit - head, fused: false)
+        let candidate = try await prepare(request, route: id, resources: resources)
+        for pass in 0..<2 {
+            try Task.checkCancellation()
+            var generator: UInt64 = pass == 0 ? 45_017 : 389_219
+            let tokens = (0..<key.shape[0]).map { _ in
+                generator = generator &* 6_364_136_223_846_793_005 &+ 1
+                return Int((generator >> 32) % UInt64(model.vocabSize))
+            }
+            let prompt = Prompt(tokens, maximum: key.expectedSteps + 1)
+            _ = try await generate(prompt, candidate, compareLogits: true, probeFullHorizon: true)
+        }
     }
 }

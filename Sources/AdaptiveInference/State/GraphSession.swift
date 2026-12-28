@@ -86,7 +86,7 @@ public actor GraphSession {
             output = try program.array(y)
             try Task.checkCancellation()
         } catch {
-            await engine.executionFailed(error, decision: decision, for: key)
+            await engine.executionFailed(error, decision: decision, for: key, scope: .session(capacity: capacity))
             throw error
         }
         serviceMS = milliseconds(.now - start)
@@ -145,7 +145,8 @@ public actor GraphSession {
             return output
         } catch {
             if !state.valid || state.position != status.position { clear() }
-            await engine.executionFailed(error, decision: status.decision, for: key)
+            await engine.executionFailed(
+                error, decision: status.decision, for: key, scope: .session(capacity: state.capacity))
             throw error
         }
     }

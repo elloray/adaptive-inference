@@ -256,7 +256,7 @@ struct GraphPipeline: Sendable {
         self.loading = loading
     }
 
-    private static func checkPort(
+    static func checkPort(
         _ candidate: InferenceValue.Descriptor?, _ reference: InferenceValue.Descriptor?
     ) throws {
         guard case .ndArray(let x) = candidate, case .ndArray(let y) = reference,
@@ -275,6 +275,13 @@ struct GraphPipeline: Sendable {
         for (next, prior) in map {
             try checkPort(from.outputDescriptor(of: prior), to.inputDescriptor(of: next))
         }
+    }
+
+    /// Family references are single functions. Separate assets may have
+    /// unrelated hidden schedules even when their tensor contracts agree.
+    func singleFunctionBill(_ id: String, shape: [Int]) throws -> ColdCosts.Bill {
+        guard calls.count == 1, let call = calls.first else { throw AdmissionFailure.unavailable }
+        return try ProgramCosts.function(call.program, entry: call.entry, route: id, shape: shape)
     }
 
     func accepts(_ dimensions: [Int]) -> Bool {

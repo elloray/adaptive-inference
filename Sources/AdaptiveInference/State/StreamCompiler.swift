@@ -37,7 +37,8 @@ struct StreamCompiler: Sendable {
     }
     private let metalCache: PreparationPool<Bool, PreparedKernels>
     private let cache: RegionCache
-    private let liveBytesPerRow: Int
+    let rowAnalysis: Dataflow.Analysis
+    private var liveBytesPerRow: Int { rowAnalysis.peakBytes }
 
     init(
         program: TensorProgram, schema: GraphStateSchema, maxRows: Int, budget: MemoryBudget,
@@ -49,9 +50,10 @@ struct StreamCompiler: Sendable {
         self.budget = budget
         self.metal = metal
         try require(maxRows > 0 && maxRows <= Int(Int32.max), "invalid graph session capacity")
-        let perRow = try program.analyze(rows: 1).peakBytes
+        let analysis = try program.analyze(rows: 1)
+        let perRow = analysis.peakBytes
         try require(chunkLimit > 0 && perRow > 0, "invalid streaming working set")
-        liveBytesPerRow = perRow
+        rowAnalysis = analysis
         let recurrent = program.steps.filter { step in
             if case .recurrent = step.kernel { return true }
             return false
@@ -115,7 +117,7 @@ struct StreamCompiler: Sendable {
             && program.steps.allSatisfy { MetalRows.supports($0.kernel) || MetalSequence.handles($0.kernel) }
         // Prompt regions can amortize compilation and layout conversions
         // across rows. Also offer a single-row path without those regions.
-        // Which one wins is decided by measured complete requests only.
+        // Compare complete requests, including the single-row continuation.
         if metal != nil {
             let gpu = program.streamingPath(on: .metal)
             if canUseMetal {
@@ -203,6 +205,25 @@ struct StreamCompiler: Sendable {
         return allowed
     }
 
+    static func specialization(_ id: String, rows: Int) -> String { "region/\(rows)/\(id)" }
+    static func kernels(_ resident: Bool) -> String { resident ? "metal/resident" : "metal/state" }
+
+    // The grouped cache holds one path per shape. A warm prompt is not a
+    // warm single-row decoder, nor does either own a live session's KV.
+    func readyComponents(_ key: RequestClass) async -> Set<String> {
+        var result = Set<String>()
+        let decoding = key.expectedSteps > 0 || key.phase == Self.openPhase
+        for rows in specializations(key.shape[0], decoding: decoding) {
+            for id in await cache.resident(rows: rows) {
+                result.insert(Self.specialization(id, rows: rows))
+            }
+        }
+        for resident in [true, false] {
+            if await metalCache.ready(resident) { result.insert(Self.kernels(resident)) }
+        }
+        return result
+    }
+
     func resident(_ key: RequestClass) async -> Set<String> {
         guard accepts(key) else { return [] }
         let shapes = specializations(key.shape[0], decoding: false)
@@ -224,10 +245,18 @@ struct StreamCompiler: Sendable {
 
     enum Interface: Sendable, Equatable { case session, closed, lastRow }
 
-    func bind(
+    struct Footprint {
+        let placement: Placement
+        let shapes: [Int]
+        let capacity, stateBytes, kvBytes, largestSlot, batchBytes, stepBytes, peak: Int
+    }
+
+    // One admission calculation for forecasting and binding. There is no
+    // specialization, state allocation or budget reservation in this method.
+    func footprint(
         _ key: RequestClass, route: String, capacity: Int, resources: Resources,
-        interface: Interface = .session, outputScratch: Int = 0, allowGrowth: Bool = false
-    ) async throws -> StreamBinding {
+        interface: Interface, outputScratch: Int = 0, allowGrowth: Bool = false
+    ) throws -> Footprint {
         guard accepts(key), capacity >= key.shape[0] + key.expectedSteps, capacity <= maxRows,
             !allowGrowth || (interface == .session && key.phase == Self.openPhase && capacity > key.shape[0]),
             let placement = placements[route], placement.accepts(key)
@@ -274,7 +303,8 @@ struct StreamCompiler: Sendable {
         let admitted = allowGrowth
             ? try openCapacity(after: rows, storage: placement.storage, maxBytes: stateHeadroom)
             : capacity
-        let bytes = try schema.bytes(capacity: admitted, storage: placement.storage)
+        let state = try schema.footprint(capacity: admitted, storage: placement.storage)
+        let bytes = state.total
         guard bytes <= budget.remaining && bytes <= stateHeadroom else {
             throw AdmissionFailure.insufficientMemory
         }
@@ -283,6 +313,21 @@ struct StreamCompiler: Sendable {
         // to batch work, especially for single-token and small-width graphs.
         let batchBytes = placement.storage == .privateMetal ? min(16 << 20, stateHeadroom - bytes) : 0
         let stepBytes = (program.inputWidth + out) * 4 + liveBytesPerRow * views + batchBytes
+        return Footprint(
+            placement: placement, shapes: shapes, capacity: admitted, stateBytes: bytes,
+            kvBytes: state.kv, largestSlot: state.largest, batchBytes: batchBytes, stepBytes: stepBytes,
+            peak: resources.available - stateHeadroom + bytes + batchBytes)
+    }
+
+    func bind(
+        _ key: RequestClass, route: String, capacity: Int, resources: Resources,
+        interface: Interface = .session, outputScratch: Int = 0, allowGrowth: Bool = false
+    ) async throws -> StreamBinding {
+        let plan = try footprint(
+            key, route: route, capacity: capacity, resources: resources,
+            interface: interface, outputScratch: outputScratch, allowGrowth: allowGrowth)
+        let placement = plan.placement, shapes = plan.shapes, admitted = plan.capacity
+        let path = placement.path, rows = key.shape[0]
         do {
             try Task.checkCancellation()
             var setup = 0.0
@@ -308,8 +353,8 @@ struct StreamCompiler: Sendable {
             return StreamBinding(
                 program: program, schema: schema, budget: budget, metal: metal, kernels: kernels,
                 placement: placement, capacity: admitted, growthLimit: allowGrowth ? maxRows : admitted,
-                promptRows: rows, bytes: bytes, setupMS: setup,
-                chunkRows: shapes[0], commandBudget: batchBytes, stepBytes: stepBytes,
+                promptRows: rows, bytes: plan.stateBytes, setupMS: setup,
+                chunkRows: shapes[0], commandBudget: plan.batchBytes, stepBytes: plan.stepBytes,
                 prepared: prepared)
         } catch is CancellationError {
             throw CancellationError()

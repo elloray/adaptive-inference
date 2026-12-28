@@ -175,9 +175,14 @@ or choose a fresh plan directory.
 
 `Receipt.planSource` reports `bundled`, `local`, `cached`, `explicit` or
 `fixed`. Without evidence the reference runs first. `baseline` describes
-initial loading. For repeated editable forward shapes, inspect
+initial loading. For visible graphs, dense generation and Core AI assets, inspect
 `decision.coldStart` and `decision.coldStatus` for the separate
 [analytical policy](EDITABLE.md#placement-without-a-timing-plan).
+For [stateful estimates](STREAMING.md#forecasting-a-fresh-sequence), inspect
+`candidate.state` for the initial reservation and owner. `boundaryOnly` marks
+a descriptor estimate with unknown compute. `unqualified` contains diagnostic
+alternatives outside the ranking. A cold recommendation never establishes
+a measured latency, energy saving or device assignment.
 `collecting` keeps the reference active. `deferred` indicates resource pressure
 or an unavailable store or lock. `invalidSamples`, `calibrationFailed` and
 `installFailed` distinguish setup failures. Failed explicit plans throw.

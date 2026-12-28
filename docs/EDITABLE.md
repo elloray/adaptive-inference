@@ -353,17 +353,19 @@ device timings. They are intentionally visible and may be wrong.
 | Uncertainty | Increase the device term by 35%, or 65% with ANE preference, transfer and submission costs by 50% and setup by 100%. A split must still save more than 10% over the cheapest nominal intact route. Otherwise prefer the host or an intact route clearing the same host margin. |
 
 `reference` is the CPU control. `whole` is the conservative intact choice.
-`splitControl` is the cheapest nominal intact route including the host.
+`splitControl` is the cheapest nominal single-backend route including the host
+and, for sequences, any staged implementation using one backend.
 `splitMargin` is one minus the conservative split score divided by the
 nominal intact control score. `minimumUsesForCheck` counts repetitions
 needed to cover two comparisons plus cold setup against the host at the
 current residency. It is not a forecast of future demand. Supplied opaque
 functions, other attention strategies and host fusion rewrites require a
-measured plan. The forecast currently covers visible `forward` calls only.
+measured plan. For incremental calls, dense text and opaque assets see
+[sequence forecasting](STREAMING.md#forecasting-a-fresh-sequence).
 
 ### What happens on a real request
 
-For a dynamic, plan-free engine the first call uses the host. A bounded
+For a dynamic, plan-free editable graph the first call uses the host. A bounded
 in-memory history counts completed calls per shape. It stores no user
 tensors. At least three host timings and enough estimated reuse to amortize
 the checks are required. No route changes while another check is pending.

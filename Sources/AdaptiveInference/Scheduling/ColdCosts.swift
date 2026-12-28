@@ -4,6 +4,20 @@ import MetalPerformanceShaders
 /// A structural comparison. Scores use relative work units only. No timing
 /// or energy fields can be populated from these values.
 public struct ColdStartEstimate: Codable, Sendable {
+    /// Logical state and fences per independent request. The owner is a
+    /// storage implementation or a Core AI preference, never a dispatch trace.
+    public struct StateCost: Codable, Sendable {
+        public let owner: Backend
+        public let capacity: Int?
+        public let stateBytes: Int
+        /// Unknown for opaque programs. KV reads include the current key.
+        public let kvBytes: Int?
+        public let kvReadBytes, kvWriteBytes: Double?
+        /// Fixed native state, explicit feedback and immutable prompt outputs.
+        public let nativeBytes, feedbackBytes, retainedBytes: Int?
+        public let decodeSteps: Int?
+    }
+
     public struct Candidate: Codable, Sendable {
         public let route: String
         public let execution: GraphExecution
@@ -12,14 +26,23 @@ public struct ColdStartEstimate: Codable, Sendable {
         /// Setup is divided by expected uses. The upper score penalizes
         /// uncertain device throughput, conversions and specialization.
         public let score, upperScore: Double
+        /// True when only descriptor-visible work is available. Internal
+        /// compute, dynamic outputs and private runtime scratch are unknown.
+        public internal(set) var boundaryOnly: Bool?
+        public internal(set) var state: StateCost?
+        /// Executor transitions within one request, including phase changes.
+        /// The relative cost is already included in transfer.
+        public internal(set) var switches: Int?
+        public internal(set) var switchCost: Double?
     }
 
     public let expectedUses: Int
     public let reference, whole: Candidate
-    /// The cheapest nominal intact control may itself be too uncertain
+    /// The cheapest nominal single-backend control may be too uncertain
     /// to replace the host. A split must still beat it.
     public let splitControl: Candidate
     public let split: Candidate?
+    public internal(set) var staged: Candidate?
     /// Relative headroom after uncertainty. Negative means a loss.
     public let splitMargin: Double?
     /// Reuse needed to recover checks and cold setup against the host
@@ -28,6 +51,9 @@ public struct ColdStartEstimate: Codable, Sendable {
     public let recommendation: Candidate
     public let reason: String
     public let considered, excluded: Int
+    /// Diagnostic-only boundary estimates for opaque alternatives.
+    /// These are never included in the eligible set.
+    public internal(set) var unqualified: [Candidate]?
 }
 
 struct ColdLayout {
@@ -42,7 +68,7 @@ struct ColdLayout {
 struct ColdCosts: Sendable {
     typealias Candidate = ColdStartEstimate.Candidate
 
-    private struct Bill: Sendable {
+    struct Bill: Sendable {
         let route: String
         let execution: GraphExecution
         var host = 0.0, device = 0.0, overhead = 0.0
@@ -50,6 +76,13 @@ struct ColdCosts: Sendable {
         var boundary = 0, layout = 0, weights = 0, submissions = 0
         var peak = 0, largest = 0
         var metal = false, ane = false
+        var state: ColdStartEstimate.StateCost?
+        var switches = 0
+        var boundaryOnly = false
+
+        // Fixed fence component, independent of edge volume. A resident
+        // buffer avoids copying, but two executors still have to synchronize.
+        var switchCost: Double { Double(switches) * 65_536 }
 
         func price(
             hardware: HardwareProfile, resources: Resources, warm: Bool, residentBlocks: Set<String>, uses: Int
@@ -69,7 +102,7 @@ struct ColdCosts: Sendable {
             let build = warm ? 0 : preparation.reduce(0.0) { sum, block in
                 residentBlocks.contains(block.id) ? sum : sum + block.cost
             }
-            let transfer = overhead + (Double(boundary) + Double(weights)) * 0.5 + Double(layout)
+            let transfer = overhead + switchCost + (Double(boundary) + Double(weights)) * 0.5 + Double(layout)
             let share = build / Double(uses)
             let total = host + device + transfer + share
             let upper = host + (ane ? 1.65 : 1.35) * device + 1.5 * transfer + 2 * share
@@ -77,7 +110,10 @@ struct ColdCosts: Sendable {
             return Candidate(
                 route: route, execution: execution, compute: host + device, transfer: transfer, setup: build,
                 boundaryBytes: boundary, layoutBytes: layout, packedWeightBytes: weights, peakBytes: peak,
-                submissions: submissions, score: total, upperScore: upper)
+                submissions: submissions, score: total, upperScore: upper,
+                boundaryOnly: boundaryOnly, state: state,
+                switches: state != nil || boundaryOnly ? switches : nil,
+                switchCost: state != nil || boundaryOnly ? switchCost : nil)
         }
     }
 
@@ -85,7 +121,23 @@ struct ColdCosts: Sendable {
     private let baseline: String
     private let bills: [Bill]
 
+    private let hold: String?
+    private let referencePasses: Int
+
+    init(
+        hardware: HardwareProfile, baseline: String, bills: [Bill],
+        hold: String? = nil, referencePasses: Int = 1
+    ) {
+        self.hardware = hardware
+        self.baseline = baseline
+        self.bills = bills
+        self.hold = hold
+        self.referencePasses = referencePasses
+    }
+
     init(_ graph: TensorGraph, request: RequestClass) throws {
+        hold = nil
+        referencePasses = 1
         let program = graph.program
         guard request.phase == "forward", request.expectedSteps == 0,
             request.shape.count == 2, request.shape[1] == program.inputWidth,
@@ -100,6 +152,15 @@ struct ColdCosts: Sendable {
         guard analysis.peakBytes <= 512 << 20 else { throw AdmissionFailure.insufficientMemory }
         bills = try graph.analyticalLayouts(request).compactMap { path in
             try Self.bill(path, program: program, rows: rows, analysis: analysis, profile: profile)
+        }
+    }
+
+    /// The router keys the table by workload, request and interface.
+    /// At a fixed capacity, changing the command batching limit also
+    /// changes peak bytes. Both must match to reuse submission counts.
+    func streamBill(route: String, footprint: StreamCompiler.Footprint) -> Bill? {
+        bills.first {
+            $0.route == route && $0.state?.capacity == footprint.capacity && $0.peak == footprint.peak
         }
     }
 
@@ -127,26 +188,7 @@ struct ColdCosts: Sendable {
             cost.peak += temporary
             cost.largest = temporary / 2
         }
-        // Model the same host/row/channel views as ActivationStore. A
-        // fan-out needs at most one copy per value and destination order.
-        enum View: Hashable { case host, rows, channels }
-        var views: [String: Set<View>] = ["input": [.host]]
-        func access(_ key: String, as view: View) {
-            var present = views[key, default: []]
-            guard !present.contains(view), let bytes = a.bytes[key] else { return }
-            if view == .host {
-                cost.boundary += bytes
-                if !present.contains(.rows) && rows > 1 && bytes / rows > 4 { cost.layout += bytes }
-            } else {
-                if !present.contains(.rows) && !present.contains(.channels) {
-                    cost.boundary += bytes
-                    present.insert(.rows)
-                }
-                if !present.contains(view) && rows > 1 && bytes / rows > 4 { cost.layout += bytes }
-            }
-            present.insert(view)
-            views[key] = present
-        }
+        var views = ColdViews()
         var memo = Set<Expression>()
         for (stage, step) in zip(stages, program.steps) {
             guard stage.name == step.name, let width = a.bytes[step.name], let source = step.inputs.first,
@@ -155,8 +197,8 @@ struct ColdCosts: Sendable {
             let generated = path.generated.owner[step.name]
             if generated == nil {
                 let key = Expression(op: step.kernel, inputs: step.inputs, backend: stage.backend)
-                for name in step.inputs { access(name, as: .host) }
-                views[step.name] = [.host]
+                for name in step.inputs { views.access(name, as: .host, bytes: a.bytes[name] ?? 0, rows: rows) }
+                views.store(step.name, .host)
                 if !memo.insert(key).inserted { continue }
             }
             let input = step.inputs.reduce(0) { $0 + (a.bytes[$1] ?? 0) }
@@ -193,7 +235,9 @@ struct ColdCosts: Sendable {
                 let block = path.generated.blocks[generated]
                 let ane = block.target.backend == .coreMLNeuralEngine
                 if step.name == block.region.steps.first?.name {
-                    access(block.region.input, as: ane ? .channels : .rows)
+                    views.access(
+                        block.region.input, as: ane ? .channels : .rows,
+                        bytes: a.bytes[block.region.input] ?? 0, rows: rows)
                     cost.submissions += 1
                     let setup = (ane ? 64.0 : 16.0) * 1_048_576 + Double(block.weightBytes)
                     cost.preparation.append((block.id, setup))
@@ -203,7 +247,7 @@ struct ColdCosts: Sendable {
                     // Metal buffers when the tensor executor has a device.
                     cost.metal = cost.metal || !ane || profile.metal != nil
                 }
-                if step.name == block.region.output { views[step.name] = [ane ? .channels : .rows] }
+                if step.name == block.region.output { views.store(step.name, ane ? .channels : .rows) }
                 cost.largest = max(cost.largest, width, weight)
                 cost.device += max(traffic / 2, arithmetic / (cpu * (ane ? 5 : 4)))
             } else if stage.backend == .metal {
@@ -227,7 +271,9 @@ struct ColdCosts: Sendable {
                 cost.host += max(traffic, arithmetic / parallel)
             }
         }
-        access(program.output, as: .host)
+        views.access(program.output, as: .host, bytes: a.bytes[program.output] ?? 0, rows: rows)
+        cost.boundary += views.boundary
+        cost.layout += views.layout
         return cost
     }
 
@@ -250,13 +296,23 @@ struct ColdCosts: Sendable {
         let intact = choices.filter { $0.execution == .whole && $0.route != baseline }
         let alternate = intact.min { $0.upperScore < $1.upperScore }
         let whole = alternate.flatMap { $0.upperScore < 0.9 * host.score ? $0 : nil } ?? host
-        let control = intact.reduce(host) { $1.score < $0.score ? $1 : $0 }
+        let intactControl = intact.reduce(host) { $1.score < $0.score ? $1 : $0 }
+        let staged = choices.filter { $0.execution == .staged }.min { $0.upperScore < $1.upperScore }
+        let control = choices.filter { $0.execution == .staged }.reduce(intactControl) {
+            $1.score < $0.score ? $1 : $0
+        }
         let split = choices.filter { $0.execution == .mixed }.min { $0.upperScore < $1.upperScore }
         let recommendation: Candidate
         let reason: String
-        if let split, split.upperScore < 0.9 * control.score {
+        if let hold {
+            recommendation = host
+            reason = hold
+        } else if let split, split.upperScore < 0.9 * control.score {
             recommendation = split
             reason = "split covers transfers, synchronization and uncertainty"
+        } else if let staged, staged.upperScore < 0.9 * intactControl.score {
+            recommendation = staged
+            reason = "single-backend phase schedule covers specialization and synchronization"
         } else {
             recommendation = whole
             reason = split == nil ? "no admissible split" : "intact route within split uncertainty"
@@ -269,7 +325,7 @@ struct ColdCosts: Sendable {
             // setup charged by price(). Use a strict inequality at a tie.
             let fixed = 2 * recommendation.setup
             let steady = recommendation.upperScore - fixed / Double(expectedUses)
-            let checks = 2 * (host.score + recommendation.compute + recommendation.transfer)
+            let checks = 2 * (Double(referencePasses) * host.score + recommendation.compute + recommendation.transfer)
             let threshold = (checks + fixed) / (host.score - steady)
             guard threshold.isFinite && threshold >= 0 && threshold < Double(Int.max / 2) else {
                 throw AdaptiveError("invalid analytical reuse bound")
@@ -278,7 +334,37 @@ struct ColdCosts: Sendable {
         }
         return ColdStartEstimate(
             expectedUses: expectedUses, reference: host, whole: whole, splitControl: control, split: split,
+            staged: staged,
             splitMargin: split.map { 1 - $0.upperScore / control.score }, minimumUsesForCheck: minimumUses,
             recommendation: recommendation, reason: reason, considered: choices.count, excluded: bills.count - choices.count)
+    }
+}
+
+/// Match ActivationStore. A fan-out needs at most one copy per value
+/// and destination order. Metal and Core ML can share a device view.
+struct ColdViews {
+    enum View: Hashable { case host, rows, channels }
+    private var views: [String: Set<View>] = ["input": [.host]]
+    private(set) var boundary = 0, layout = 0
+
+    init() {}
+
+    mutating func store(_ key: String, _ view: View) { views[key] = [view] }
+
+    mutating func access(_ key: String, as view: View, bytes: Int, rows: Int) {
+        var present = views[key, default: []]
+        guard !present.contains(view) else { return }
+        if view == .host {
+            boundary += bytes
+            if !present.contains(.rows) && rows > 1 && bytes / rows > 4 { layout += bytes }
+        } else {
+            if !present.contains(.rows) && !present.contains(.channels) {
+                boundary += bytes
+                present.insert(.rows)
+            }
+            if !present.contains(view) && rows > 1 && bytes / rows > 4 { layout += bytes }
+        }
+        present.insert(view)
+        views[key] = present
     }
 }

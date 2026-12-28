@@ -148,3 +148,15 @@ extension Adaptive {
                 workload, goal: goal, mode: options.mode, options: options, sample: LearningSample.graph))
     }
 }
+
+extension FamilyWorkload: OpaqueColdSource {
+    func coldSnapshot(
+        _ request: RequestClass, scope: ColdScope, resources: Resources, cached: ColdCosts?
+    ) async throws -> ColdSnapshot {
+        guard scope == .request, request.phase == "function/" + family.function,
+            let original = targets[baseline], original.accepts(request.shape)
+        else { throw AdmissionFailure.unavailable }
+        return try ProgramCosts.snapshot(
+            original.singleFunctionBill(baseline, shape: request.shape), hardware: identity.hardware, resources: resources)
+    }
+}

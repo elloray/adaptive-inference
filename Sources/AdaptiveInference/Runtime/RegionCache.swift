@@ -137,6 +137,10 @@ struct RegionCache: Sendable {
         path.blocks.count <= capacity && path.blocks.reduce(0) { $0 + $1.weightBytes } <= limit
     }
 
+    static func canRetainGroup(_ path: GeneratedPath, shapes: Int) -> Bool {
+        shapes > 0 && shapes <= capacity && path.blocks.reduce(0) { $0 + $1.weightBytes } <= limit / shapes
+    }
+
     /// A forward pass may share arbitrary intervals. Streaming reuses whole
     /// sets of blocks for a shape, so an LRU eviction cannot leave a partial
     /// decoder that recompiles earlier layers while evicting later ones.

@@ -160,3 +160,26 @@ private func writeDecoder(_ family: DenseDecoder.Family, to dir: URL) throws {
         }
     }
 }
+
+@Test func generationForecastCoversTheFirstLogitsAndOnlyRemainingDecodeRows() async throws {
+    let dir = try folder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try writeDecoder(.mistral, to: dir)
+    let handle = try await Adaptive.load(model: dir, options: .init(plans: PlanDirectory(dir)))
+    guard case .text(let engine) = handle else { Issue.record("expected text"); return }
+    let one = try await handle.estimateGenerationPlacement(promptTokens: 4, maximum: 1)
+    let five = try await handle.estimateGenerationPlacement(promptTokens: 4, maximum: 5)
+    #expect(one.reference.state?.decodeSteps == 0 && five.reference.state?.decodeSteps == 4)
+    #expect(one.reference.state?.capacity == 4 && five.reference.state?.capacity == 8)
+    #expect(one.reference.state?.kvBytes == 96 && five.reference.state?.kvBytes == 96)
+    #expect(five.reference.compute > one.reference.compute)
+    let prompt = Prompt([0, 1, 2, 3], maximum: 5)
+    let result = try await handle.generate(prompt, goal: .energy)
+    #expect(result.receipt.decision.route == engine.model.baseline)
+    #expect(result.receipt.decision.coldStart?.reference.state?.decodeSteps == 4)
+    #expect(result.receipt.decision.objective == .performance && result.receipt.decision.estimatedMJ == nil)
+    try await engine.model.checkColdRoute(engine.model.baseline, for: result.receipt.request, resources: .current())
+    await #expect(throws: AdmissionFailure.self) {
+        try await handle.estimateGenerationPlacement(promptTokens: 64, maximum: 2)
+    }
+}

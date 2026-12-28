@@ -6,16 +6,46 @@ public enum ColdStartStatus: String, Codable, Sendable {
     case reference, awaitingReuse, checking, admitted, declined, regressed, constrained
 }
 
-protocol ColdStartSource {
-    var visibleGraph: TensorGraph { get }
+enum ColdScope: Hashable, Sendable {
+    case request
+    case session(capacity: Int?)
 }
 
-extension EditableModel: ColdStartSource {
-    var visibleGraph: TensorGraph { graph }
+struct ColdSnapshot: Sendable {
+    let costs: ColdCosts
+    let resident: Set<String>
+    let blocks: Set<String>
+    var alternatives: [ColdStartEstimate.Candidate] = []
+
+    func rank(resources: Resources, uses: Int, excluding: Set<String> = []) throws -> ColdStartEstimate {
+        var result = try costs.rank(
+            resources: resources, resident: resident, expectedUses: uses, excluding: excluding,
+            residentBlocks: blocks)
+        if !alternatives.isEmpty { result.unqualified = alternatives }
+        return result
+    }
+}
+
+protocol ColdStartSource: Sendable {
+    var identity: PlanIdentity { get }
+    var baseline: String { get }
+    func coldSnapshot(
+        _ request: RequestClass, scope: ColdScope, resources: Resources, cached: ColdCosts?
+    ) async throws -> ColdSnapshot
+    func checkColdRoute(_ id: String, for request: RequestClass, resources: Resources) async throws
 }
 
 extension TensorGraph: ColdStartSource {
-    var visibleGraph: TensorGraph { self }
+    func coldSnapshot(
+        _ request: RequestClass, scope: ColdScope, resources: Resources, cached: ColdCosts?
+    ) async throws -> ColdSnapshot {
+        guard scope == .request, request.phase == "forward", let rows = request.shape.first else {
+            throw AdmissionFailure.unavailable
+        }
+        let costs = try cached ?? ColdCosts(self, request: request)
+        let blocks = await residentBlocks(rows: rows)
+        return ColdSnapshot(costs: costs, resident: residentRoutes(readyBlocks: blocks), blocks: blocks)
+    }
 }
 
 public extension ModelHandle {
@@ -77,54 +107,61 @@ struct ColdHistory: Sendable {
     }
 }
 
-/// Activated only for visible, stateless forward calls in an engine without
-/// any plan. A plan with a missing class or rejected route remains authoritative.
+/// No plan at all. Missing classes and rejected routes in a measured
+/// plan remain authoritative. Never pool closed calls with interactive steps.
 actor ColdStartRouter {
-    private let graph: TensorGraph
+    private let source: any ColdStartSource
     private let readResources: @Sendable () -> Resources
+    private struct Key: Hashable {
+        let request: RequestClass
+        let scope: ColdScope
+    }
     private struct Entry {
-        let costs: ColdCosts
+        var cached: ColdCosts?
         var history = ColdHistory()
     }
-    private var entries = [RequestClass: Entry]()
-    private var order = [RequestClass]()
-    private var pending: RequestClass?
+    private var entries = [Key: Entry]()
+    private var order = [Key]()
+    private var pending: Key?
     private var checks = 0
 
-    init(_ graph: TensorGraph, resources: @escaping @Sendable () -> Resources) {
-        self.graph = graph
+    init(_ source: any ColdStartSource, resources: @escaping @Sendable () -> Resources) {
+        self.source = source
         self.readResources = resources
     }
 
     func choose(
-        _ request: RequestClass, goal: Goal, resources: Resources, allowed: Set<String>
+        _ request: RequestClass, goal: Goal, resources: Resources, allowed: Set<String>,
+        scope: ColdScope = .request
     ) async throws -> Decision? {
-        guard request.phase == "forward", let rows = request.shape.first, allowed.contains(graph.baseline)
+        guard allowed.contains(source.baseline) else { return nil }
+        let key = Key(request: request, scope: scope)
+        // Cache structural work only. The source refreshes the admission
+        // footprint and warm components before every decision.
+        guard let snapshot = try? await source.coldSnapshot(
+            request, scope: scope, resources: resources, cached: entries[key]?.cached)
         else { return nil }
-        let ready = await graph.residentBlocks(rows: rows)
-        let resident = graph.residentRoutes(readyBlocks: ready)
-        if entries[request] == nil {
-            guard let costs = try? ColdCosts(graph, request: request) else { return nil }
+        try Task.checkCancellation()
+        if entries[key] == nil {
             if order.count >= 8 {
                 guard let i = order.firstIndex(where: { $0 != pending }) else { return nil }
                 entries.removeValue(forKey: order.remove(at: i))
             }
-            order.append(request)
-            entries[request] = Entry(costs: costs)
+            order.append(key)
+            entries[key] = Entry()
         }
-        guard let entry = entries[request] else { return nil }
-        let history = entry.history
+        entries[key]?.cached = snapshot.costs
+        guard let history = entries[key]?.history else { return nil }
         // Once checked, do not rotate into a new unverified implementation
         // just because a longer reuse horizon amortizes more compilation.
-        let menu = history.admitted.map { allowed.intersection([$0, graph.baseline]) } ?? allowed
-        let excluded = Set(graph.identity.routes.map(\.id)).subtracting(menu)
-        guard let estimate = try? entry.costs.rank(
-            resources: resources, resident: resident, expectedUses: max(1, history.completed), excluding: excluded,
-            residentBlocks: ready)
+        let menu = history.admitted.map { allowed.intersection([$0, source.baseline]) } ?? allowed
+        let excluded = Set(source.identity.routes.map(\.id)).subtracting(menu)
+        guard let estimate = try? snapshot.rank(
+            resources: resources, uses: max(1, history.completed), excluding: excluded)
         else { return nil }
         let proposal = estimate.recommendation
         func decision(_ status: ColdStartStatus, _ reason: String) -> Decision {
-            let actual = status == .admitted ? proposal.route : graph.baseline
+            let actual = status == .admitted ? proposal.route : source.baseline
             let prefix = goal == .performance ? "" : "power uncalibrated, using latency policy. "
             var result = Decision(
                 route: actual, requested: goal, objective: .performance, calibrated: false,
@@ -139,16 +176,16 @@ actor ColdStartRouter {
                 ? "analytical route did not improve recent service times" : "analytical route unavailable")
         }
         if resources.pressure != 1 || resources.thermal >= 2 || resources.lowPower
-            || resources.powerSource != graph.identity.hardware.powerSource
-            || resources.lowPower != graph.identity.hardware.lowPower
+            || resources.powerSource != source.identity.hardware.powerSource
+            || resources.lowPower != source.identity.hardware.lowPower
         {
             return decision(.constrained, "resource limits or power conditions preclude speculation")
         }
-        guard proposal.route != graph.baseline else {
+        guard proposal.route != source.baseline else {
             return decision(.reference, estimate.reason)
         }
         if let known = history.admitted {
-            guard known == proposal.route, resident.contains(known) else {
+            guard known == proposal.route, snapshot.resident.contains(known) else {
                 return decision(.constrained, "checked implementation no longer preferred or resident")
             }
             return decision(.admitted, "reusing numerically checked analytical route")
@@ -161,37 +198,52 @@ actor ColdStartRouter {
             return decision(.constrained, "automatic check budget unavailable")
         }
         // No other route for this class can be promoted during this await.
-        pending = request
+        pending = key
         checks += 1
         defer { pending = nil }
         do {
-            try await graph.checkColdRoute(proposal.route, for: request, resources: resources)
+            try await source.checkColdRoute(proposal.route, for: request, resources: resources)
             try Task.checkCancellation()
-            entries[request]?.history.admit(proposal.route)
             let current = readResources()
             guard current.thermal < 2, current.pressure == 1, !current.lowPower,
-                current.powerSource == resources.powerSource, current.available >= proposal.peakBytes
-            else { return decision(.constrained, "resources changed during numerical checks") }
+                current.powerSource == resources.powerSource, current.available >= proposal.peakBytes,
+                let refreshed = try? await source.coldSnapshot(
+                    request, scope: scope, resources: current, cached: entries[key]?.cached),
+                refreshed.resident.contains(proposal.route)
+            else {
+                try Task.checkCancellation()
+                return decision(.constrained, "resources or residency changed during numerical checks")
+            }
+            try Task.checkCancellation()
+            entries[key]?.history.admit(proposal.route)
             return decision(.admitted, "analytical route passed two generated comparisons")
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
-            entries[request]?.history.decline(.declined)
+            entries[key]?.history.decline(.declined)
             return decision(.declined, "generated comparison or preparation failed")
         }
     }
 
-    func observe(_ decision: Decision, for request: RequestClass, ms: Double) {
-        guard let status = decision.coldStatus else { return }
+    func observe(
+        _ decision: Decision, for request: RequestClass, ms: Double, scope: ColdScope = .request,
+        completedSteps: Int? = nil
+    ) {
+        guard let status = decision.coldStatus, request.phase != StreamCompiler.openPhase else { return }
+        // A stop token can shorten generation. Do not mix incomplete
+        // sequences with the service time or reuse count of a full horizon.
+        if request.phase == "generation", (completedSteps ?? 0) != request.expectedSteps { return }
+        let key = Key(request: request, scope: scope)
         let comparable = status == .admitted || status == .reference || status == .awaitingReuse
-        entries[request]?.history.observe(
-            route: decision.route, baseline: graph.baseline, ms: ms, comparable: comparable)
+        entries[key]?.history.observe(
+            route: decision.route, baseline: source.baseline, ms: ms, comparable: comparable)
     }
 
-    func failed(_ request: RequestClass, route: String) {
-        if entries[request]?.history.admitted == route {
-            entries[request]?.history.decline(.declined)
+    func failed(_ request: RequestClass, route: String, scope: ColdScope = .request) {
+        let key = Key(request: request, scope: scope)
+        if entries[key]?.history.admitted == route {
+            entries[key]?.history.decline(.declined)
         }
     }
 }

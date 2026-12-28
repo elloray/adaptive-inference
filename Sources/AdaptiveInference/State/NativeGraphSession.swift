@@ -10,6 +10,12 @@ public actor NativeGraphSession {
     public nonisolated let stateNames: [String]
     /// Descriptor minimum, and the live reservation after lazy allocation.
     public nonisolated let stateBytes: Int
+    public nonisolated var stateCost: ColdStartEstimate.StateCost {
+        .init(
+            owner: .coreAI(preference), capacity: nil, stateBytes: stateBytes, kvBytes: nil,
+            kvReadBytes: nil, kvWriteBytes: nil, nativeBytes: stateBytes, feedbackBytes: 0,
+            retainedBytes: 0, decodeSteps: nil)
+    }
     public var reservedBytes: Int { state == nil ? 0 : stateBytes }
     public private(set) var calls = 0
     public private(set) var valid = true
@@ -35,6 +41,25 @@ public actor NativeGraphSession {
         preference = program.preference
         stateNames = descriptor.stateNames.sorted()
         stateBytes = try program.stateBytes(for: name)
+    }
+
+    /// Forecast a fresh start at the pinned entry. Do not assume a
+    /// continuation shape or treat every native buffer as an attention cache.
+    public nonisolated func estimatePlacement(
+        for input: FunctionInput, resources: Resources = .current()
+    ) throws -> ColdStartEstimate {
+        guard input.entry == firstEntry, let descriptor = program.descriptors[firstEntry] else {
+            throw AdmissionFailure.unavailable
+        }
+        guard stateBytes <= budget.remaining else { throw AdmissionFailure.insufficientMemory }
+        try program.validateInputs(firstEntry, inputs: input.tensors)
+        let names = descriptor.inputNames.sorted()
+        let key = try input.request(ordered: names)
+        let bill = try ProgramCosts.function(
+            program, entry: firstEntry, route: preference.rawValue,
+            shape: key.shape, names: names, native: stateCost)
+        return try ProgramCosts.snapshot(bill, hardware: .current(), resources: resources)
+            .rank(resources: resources, uses: 1)
     }
 
     /// The first call creates zero-initialized NDArrays. Subsequent entries

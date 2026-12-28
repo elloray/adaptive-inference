@@ -179,7 +179,7 @@ public actor Engine<Model: Workload> {
             planSource == nil || planSource == .baseline,
             let source = model as? any ColdStartSource
         {
-            coldRouter = ColdStartRouter(source.visibleGraph, resources: resources)
+            coldRouter = ColdStartRouter(source, resources: resources)
         } else {
             coldRouter = nil
         }
@@ -244,7 +244,7 @@ public actor Engine<Model: Workload> {
     /// preparation may fail over before dispatch. No user operation runs here.
     private func select<Binding: Sendable>(
         _ request: RequestClass, goal: Goal, live: Resources, candidates: Set<String>,
-        referenceReason: String? = nil,
+        referenceReason: String? = nil, scope: ColdScope = .request,
         prepare: @Sendable (String) async throws -> Binding
     ) async throws -> (Decision, Binding, [String: String]) {
         let decision: Decision
@@ -265,21 +265,26 @@ public actor Engine<Model: Workload> {
                 cooldown[request]?[id] = remaining > 1 ? remaining - 1 : nil
             }
             if cooldown[request]?.isEmpty == true { cooldown.removeValue(forKey: request) }
-            if let coldRouter, request.phase == "forward",
+            if let coldRouter, scheduler.permits(model.baseline),
                 let cold = try await coldRouter.choose(
-                    request, goal: goal, resources: live, allowed: allowed)
+                    request, goal: goal, resources: live, allowed: allowed, scope: scope)
             {
                 do {
+                    guard scheduler.permits(cold.route) else { throw AdmissionFailure.unavailable }
                     let binding = try await prepare(cold.route)
                     try Task.checkCancellation()
+                    guard scheduler.permits(cold.route) else { throw AdmissionFailure.unavailable }
                     return (cold, binding, declined)
                 } catch let failure as AdmissionFailure {
                     // A checked route can still be evicted or lose its
                     // workspace before binding. No user operation ran yet.
                     guard cold.route != model.baseline else { throw failure }
                     declined[cold.route] = String(describing: failure)
-                    await coldRouter.failed(request, route: cold.route)
+                    await coldRouter.failed(request, route: cold.route, scope: scope)
+                    guard scheduler.permits(model.baseline) else { throw AdmissionFailure.unavailable }
                     let binding = try await prepare(model.baseline)
+                    try Task.checkCancellation()
+                    guard scheduler.permits(model.baseline) else { throw AdmissionFailure.unavailable }
                     var fallback = Decision(
                         route: model.baseline, requested: goal, objective: .performance, calibrated: false,
                         reason: "analytical route declined at admission", switched: !cold.switched,
@@ -324,10 +329,15 @@ public actor Engine<Model: Workload> {
 
     /// Never replay a submitted request. Input errors and cancellation do
     /// not disqualify an otherwise usable route.
-    func executionFailed(_ error: any Error, decision: Decision, for request: RequestClass) {
+    func executionFailed(
+        _ error: any Error, decision: Decision, for request: RequestClass, scope: ColdScope = .request
+    ) async {
         if error is ProgramFailure { scheduler.exclude(decision.route) }
         if error is RegionExecutionFailure, decision.estimatedMS != nil {
             cooldown[request, default: [:]][decision.route] = 3
+        }
+        if decision.coldStatus == .admitted && !(error is CancellationError) {
+            await coldRouter?.failed(request, route: decision.route, scope: scope)
         }
     }
 
@@ -377,10 +387,7 @@ public actor Engine<Model: Workload> {
         do {
             (result, residency) = try await bound.reported(input)
         } catch {
-            executionFailed(error, decision: decision, for: request)
-            if decision.coldStatus == .admitted && !(error is CancellationError) {
-                await coldRouter?.failed(request, route: decision.route)
-            }
+            await executionFailed(error, decision: decision, for: request)
             throw error
         }
         let completed = ContinuousClock.now
@@ -405,7 +412,7 @@ public actor Engine<Model: Workload> {
         }
         recordCompletion(decision, for: request)
         if decision.coldStatus != nil {
-            await coldRouter?.observe(decision, for: request, ms: executionMS)
+            await coldRouter?.observe(decision, for: request, ms: executionMS, completedSteps: work?.units)
         }
         completedRequest = true
         if let completedReference, decision.route == model.baseline,
@@ -447,12 +454,16 @@ extension Engine {
 }
 
 extension Engine where Model == EditableModel {
-    func completedSequence(_ key: RequestClass, decision: Decision, elapsedMS: Double) {
+    func completedSequence(_ key: RequestClass, decision: Decision, elapsedMS: Double) async {
         guard case .dynamic = mode else { return }
         if decision.objective == .performance {
             _ = scheduler.observe(decision, for: key, ms: elapsedMS)
         }
         recordCompletion(decision, for: key)
+        if decision.coldStatus != nil {
+            await coldRouter?.observe(
+                decision, for: key, ms: elapsedMS, scope: .session(capacity: key.shape[0] + key.expectedSteps))
+        }
     }
 
     func streamResources() -> Resources { resources() }
@@ -478,7 +489,8 @@ extension Engine where Model == EditableModel {
         let candidates = compiler.available(key, capacity: capacity, interactive: true)
         guard !candidates.isEmpty else { throw AdmissionFailure.insufficientMemory }
         return try await select(
-            key, goal: override ?? goal, live: live, candidates: candidates, referenceReason: fallback
+            key, goal: override ?? goal, live: live, candidates: candidates, referenceReason: fallback,
+            scope: .session(capacity: requested)
         ) { id in
             let binding = try await compiler.bind(
                 key, route: id, capacity: capacity, resources: live, allowGrowth: requested == nil)

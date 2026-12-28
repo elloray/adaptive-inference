@@ -46,6 +46,19 @@ public struct TextProgram: Sendable {
         }
     }
 
+    func boundaryEstimate(route: String, steps: Int) throws -> ColdCosts.Bill {
+        let contract = SequenceSession.Contract(limit: max(1, capacity - prompt), links: ["kv": "next_kv"])
+        let session = try SequenceSession(program: program, contract: contract)
+        guard session.stateBytes == stateBytes else { throw AdmissionFailure.unavailable }
+        var bill = try ProgramCosts.sequence(
+            program, session: session, route: route, steps: steps, collect: false)
+        bill.state = .init(
+            owner: .coreAI(program.preference), capacity: capacity, stateBytes: stateBytes, kvBytes: stateBytes,
+            kvReadBytes: nil, kvWriteBytes: nil, nativeBytes: 0, feedbackBytes: stateBytes,
+            retainedBytes: 0, decodeSteps: steps)
+        return bill
+    }
+
     /// The KV tensor stays in Core AI between calls and is private to this stream.
     public func session() -> TextProgramSession { TextProgramSession(self) }
 

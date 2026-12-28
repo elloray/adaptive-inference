@@ -5,7 +5,9 @@ import Foundation
 private let help = """
     adaptive-inference profile [--save FILE]
     adaptive-inference inspect MODEL [--digest SHA256]
-    adaptive-inference estimate MODEL [--rows N] [--uses N] [--digest SHA256] [--save FILE]
+    adaptive-inference estimate MODEL [--rows N] [--steps N|open] [--uses N] [--digest SHA256] [--save FILE]
+    adaptive-inference estimate TEXT_MODEL --rows PROMPT_TOKENS --max N [--uses N] [--digest SHA256] [--save FILE]
+    adaptive-inference estimate MODEL.aimodel --call CALL.json [--digest SHA256] [--save FILE]
     adaptive-inference run MODEL CALL.json [--goal performance|energy|balanced] [--plan FILE]
         [--unit UNIT | --route ID] [--digest SHA256] [--report FILE] [--private]
         [--learning bundled|disabled] [--power-file JSONL]
@@ -172,16 +174,45 @@ struct CLI {
         let digest = args.flags["digest"]
         switch args.command {
         case "estimate":
-            try args.validate(1, ["digest", "rows", "uses", "save"])
-            guard EditableModel.format(at: root) != nil else {
-                throw AdaptiveError("estimation requires a visible tensor graph")
+            guard let uses = Int(args.flags["uses"] ?? "1"), uses > 0 else {
+                throw AdaptiveError("expected positive --uses")
             }
-            let model = try EditableModel(at: root, trustedDigest: digest)
-            let size = args.flags["rows"] ?? model.summary.rows.map { String($0) }
-            guard let size, let rows = Int(size), rows > 0, rows <= model.summary.maxRows,
-                let uses = Int(args.flags["uses"] ?? "1"), uses > 0
-            else { throw AdaptiveError("expected positive --uses and a supported --rows for a dynamic model") }
-            let estimate = try await model.graph.estimatePlacement(rows: rows, expectedUses: uses)
+            let estimate: ColdStartEstimate
+            if let file = args.url("call") {
+                try args.validate(1, ["digest", "call", "save"])
+                guard root.pathExtension == "aimodel" else { throw AdaptiveError("expected a Core AI program") }
+                let call = try Evidence.read(FunctionCall.self, at: file)
+                let handle = try await Adaptive.load(
+                    model: root, options: .init(digest: digest, mode: .frozen, learning: .disabled))
+                estimate = try await handle.estimatePlacement(for: call.materialize())
+            } else if let limit = args.flags["max"] {
+                try args.validate(1, ["digest", "rows", "max", "uses", "save"])
+                guard let maximum = Int(limit), maximum > 0,
+                    let size = args.flags["rows"], let rows = Int(size), rows > 0
+                else { throw AdaptiveError("expected prompt token count and generation limit") }
+                let decoder = try DenseDecoder(at: root, trustedDigest: digest)
+                let workload = try TextWorkload(decoder, metal: try? MetalExecutor())
+                let handle = ModelHandle.text(try Adaptive.load(model: workload, mode: .frozen))
+                estimate = try await handle.estimateGenerationPlacement(
+                    promptTokens: rows, maximum: maximum, expectedUses: uses)
+            } else {
+                try args.validate(1, ["digest", "rows", "steps", "uses", "save"])
+                guard EditableModel.format(at: root) != nil else { throw AdaptiveError(help) }
+                let model = try EditableModel(at: root, trustedDigest: digest)
+                let size = args.flags["rows"] ?? model.summary.rows.map { String($0) }
+                guard let size, let rows = Int(size), rows > 0 else {
+                    throw AdaptiveError("expected positive --rows for a dynamic model")
+                }
+                let handle = ModelHandle.editable(try Adaptive.load(model: model, mode: .frozen))
+                if let value = args.flags["steps"] {
+                    let steps = Int(value)
+                    guard value == "open" || steps != nil else { throw AdaptiveError(help) }
+                    estimate = try await handle.estimateSequencePlacement(
+                        promptRows: rows, expectedSteps: steps, expectedUses: uses)
+                } else {
+                    estimate = try await handle.estimatePlacement(rows: rows, expectedUses: uses)
+                }
+            }
             try write(estimate, file: args.url("save"))
         case "inspect":
             try args.validate(1, ["digest"])

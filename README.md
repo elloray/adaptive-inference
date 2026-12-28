@@ -22,7 +22,7 @@ The system-only default starts no power sampler. With an energy plan for
 this model, hardware and request class, `measuredGoal` is `.energy`.
 With only latency evidence it is `.performance`. With no plan, the first
 request runs the reference and `measuredGoal` stays `nil`. Repeated visible
-forward graphs may use [an analytical placement](docs/EDITABLE.md#placement-without-a-timing-plan)
+graph calls and bounded generations may use [an analytical placement](docs/EDITABLE.md#placement-without-a-timing-plan)
 after generated numerical checks. See [the decision receipt](docs/API.md#reading-a-decision).
 
 Use `model.transcribe(waveform, goal: .performance)` for an occasional
@@ -134,7 +134,10 @@ A dynamic load with no installed plan looks for [bundled samples](docs/API.md#fi
 Where supplied, the first load waits for local qualification and measurement.
 That step can take minutes. Prepare when idle, or use `learning: .disabled`
 for a deadline-sensitive load. Without samples the first call uses the
-reference. Visible forward graphs can then use the [cold-start policy](docs/EDITABLE.md#placement-without-a-timing-plan).
+reference. Visible graphs can then use the [cold-start policy](docs/EDITABLE.md#placement-without-a-timing-plan).
+[Sequence forecasts](docs/STREAMING.md#forecasting-a-fresh-sequence) include
+state residency, phase-specific transfers and synchronization. Compiled Core AI
+functions expose boundary costs only and retain the reference without qualification.
 One admission may pay for generated numerical checks. Disabled learning
 skips these checks and automatic calibration.
 Recording real requests requires explicit application opt-in. The CLI

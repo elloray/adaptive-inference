@@ -222,7 +222,87 @@ let result = try await engine.run(request)
   trusted power observations to optimize energy. Otherwise it reports the
   latency fallback or an unmeasured baseline.
 
-### Calibrating an unknown continuation length
+## Forecasting a fresh sequence
+
+These commands load model information without predicting or calibrating.
+The Core AI command opens a program and can perform device specialization.
+It reads a named `FunctionCall` fixture locally. The text command reads
+the visible decoder and skips optional pre-exported variants.
+
+```sh
+adaptive-inference estimate prefix --rows 128 --steps 16 --uses 32
+adaptive-inference estimate prefix --rows 128 --steps open
+adaptive-inference estimate TEXT_DIRECTORY --rows 128 --max 17 --uses 32
+adaptive-inference estimate feedback.aimodel --call feedback-call.json
+```
+
+```swift
+let sessionPlan = try await graph.estimateSequencePlacement(
+    promptRows: 128, expectedSteps: 16, expectedUses: 32)
+let textPlan = try await decoder.estimateGenerationPlacement(
+    promptTokens: 128, maximum: 17, expectedUses: 32)
+let closedPlan = try await model.estimatePlacement(for: functionInput)
+let selected = sessionPlan.recommendation
+print(selected.route, selected.state?.stateBytes as Any, selected.switchCost as Any)
+```
+
+Use `ModelHandle` for each model above. During execution, the actual route
+is on `receipt.decision` or `session.status?.decision`. Forecasting never
+reserves KV, submits inference or changes the engine's history. A manual
+forecast ignores timing evidence. Normal dispatch gives installed plans
+precedence and honors explicit modes and learning settings.
+
+- **State.** [StreamCosts](../Sources/AdaptiveInference/Scheduling/StreamCosts.swift)
+  uses the same workspace and state admission calculation as binding. Every
+  request pays for a fresh reservation. Repeated shapes reuse structural
+  work only when capacity and workspace still match. Refresh residency on
+  every decision. Executable reuse affects only setup.
+  `stateBytes` includes padded CPU pages or Metal rings and other state.
+  `kvBytes` isolates K and V. With `n` rows and effective window `w` clipped
+  to `n`, a layer reads `w × (2n − w + 1) / 2` logical KV rows, including
+  the current key. Storage uses KV heads and arithmetic uses query heads.
+  These are logical bytes. No physical bandwidth or device share is inferred.
+- **Transfers.** Price each prompt tile, tail and continuation schedule.
+  Count one host or layout materialization per value and destination view.
+  Charge submissions separately from a prior of 65,536 relative units
+  per executor transition, including host input and output fences.
+  A device view can avoid a copy and still require synchronization.
+  The state owner stays fixed across phases. No candidate can move live
+  state, bind a different program mid-request or reuse another prompt.
+- **Generation.** The first token uses the last prompt row. The cost includes
+  CPU embedding, final normalization, vocabulary projection and up to
+  `maximum - 1` single-row calls. A shortened generation contributes no
+  full-length timing or reuse count. The closed and interactive histories
+  are separate. Open sessions price only prefill and initial capacity.
+  They retain the baseline without matching continuation evidence.
+- **Promotion.** The [forward safety gates](EDITABLE.md#what-happens-on-a-real-request)
+  also apply to known horizons. Two generated sequences use fresh private
+  state and compare each row to untiled host execution. Text checks use
+  in-range synthetic IDs, recompute full-prefix logits at each position,
+  require relative L2 below 0.005 and exact greedy tokens, and continue
+  through synthetic stop tokens. This can delay the request triggering a
+  check. Comparison budgets cap total rows at 65,536, continuation at 4,096
+  steps (128 for text), estimated host work per reference series at 2³²
+  units and reference scratch at the smaller of 128 MiB and a third of
+  available memory. Oversized or failed checks leave the reference active.
+- **Opaque programs.** [ProgramCosts](../Sources/AdaptiveInference/Scheduling/ProgramCosts.swift)
+  uses public descriptors. It separates native state, old and new feedback,
+  read-only retained outputs, external bindings and visible response retention.
+  `boundaryOnly` excludes hidden compute, driver scratch and dynamic output
+  extents. A declared composition can expose additional submissions and
+  preference changes under `unqualified`. No speculative preferences are
+  opened for this calculation. Descriptor equality alone cannot qualify
+  an alternate implementation. A family uses its declared reference.
+  `nativeSession().stateCost` and `sequenceSession().stateCost` describe
+  the pinned owner. `NativeGraphSession.estimatePlacement(for:)` prices
+  a fresh start and `SequenceSession.estimatePlacement(expectedSteps:)`
+  prices a complete sequence. Replacement needs space
+  for both prompts until publication.
+
+The coefficients are uncalibrated. All values are structural estimates.
+Use real paired timings and a trusted power source for latency and energy claims.
+
+## Calibrating an unknown continuation length
 
 For an editable graph, include at least two `sequence` calibration batches
 with the same prompt shape and different **positive** continuation lengths.
