@@ -12,6 +12,8 @@ extension EditableModel {
                 case projection, gather, bias, silu, relu, sigmoid, softmax, identity, add, multiply, attention
                 case subtract, divide, power, minimum, maximum, concatenate, mean, layerNorm, rmsNorm, headRMSNorm
                 case tanh, gelu, geluTanh, erf, negate, absolute, exp, log, sqrt, reciprocal, logSoftmax
+                case reduceSum, reduceMin, reduceMax, reduceProd, reduceSumSquare, reduceL1, reduceL2, reduceLogSumExp
+                case softplus, softsign, mish, sin, cos, floor, ceil, round, sign
                 case leakyRelu, rotary, rotaryTable, cumulativeSum, slice, conv1d, rnn, gru, lstm
             }
             let name: String
@@ -125,10 +127,10 @@ extension EditableModel {
                         guard let width, let theta else { throw AdaptiveError("missing rotary dimensions") }
                         kernel = .rotary(width: width, theta: theta)
                     default:
-                        guard let op = TensorProgram.Unary(rawValue: op.rawValue) else {
-                            throw AdaptiveError("unknown unary operation")
-                        }
-                        kernel = .unary(op)
+                        if let op = TensorProgram.Unary(rawValue: op.rawValue) { kernel = .unary(op) }
+                        else if let op = TensorProgram.Reduction(rawValue: op.rawValue) { kernel = .reduce(op) }
+                        else if let op = TensorProgram.Function(rawValue: op.rawValue) { kernel = .function(op) }
+                        else { throw AdaptiveError("unknown unary operation") }
                     }
                 }
                 return .init(name, kernel, inputs: inputs)

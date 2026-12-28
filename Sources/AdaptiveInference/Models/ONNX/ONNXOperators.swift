@@ -9,6 +9,7 @@ extension ONNX {
         let rank, opset: Int
         let channelsFirst: Set<String>
         let sequenceRows: Int?
+        let image: ImageShape?
         var remaining: Int
         var matrices = [String: Matrix]()
         var index = 0
@@ -51,7 +52,10 @@ extension ONNX {
                 kernel = .identity
             case "RNN", "GRU", "LSTM":
                 return try recurrent(node, channels: width)
+            case "AveragePool", "MaxPool":
+                return try spatial(node, source: source, channels: width)
             case "Conv":
+                if image != nil { return try spatial(node, source: source, channels: width) }
                 return try convolution(node, channels: width)
             case "Gather":
                 // Only an immutable row table indexed by a public integer
@@ -63,6 +67,11 @@ extension ONNX {
                 else { throw AdaptiveError("expected row lookup in a fixed rank-two table") }
                 kernel = .gather(try parameter(args[0]))
                 channels = matrix.columns
+            case "Einsum":
+                let key = try einsum(node, source: source)
+                guard let matrix = matrices[key] else { throw AdaptiveError("missing contraction weights") }
+                kernel = .projection(key)
+                channels = matrix.rows
             case "MatMul", "Gemm":
                 let gemm = node.op == "Gemm"
                 guard (gemm ? rank == 2 : attrs.isEmpty),
@@ -72,20 +81,14 @@ extension ONNX {
                 else { throw AdaptiveError("expected ONNX matrix times a constant matrix") }
                 try require(
                     attrs.keys.allSatisfy { ["alpha", "beta", "transA", "transB"].contains($0) }
-                        && (attrs["alpha"] ?? .scalar(1)) == .scalar(1)
-                        && (attrs["beta"] ?? .scalar(1)) == .scalar(1)
                         && (attrs["transA"] ?? .integer(0)) == .integer(0),
-                    "unsupported ONNX Gemm scaling or left transpose")
+                    "unsupported ONNX Gemm attributes or left transpose")
                 let transB = attrs["transB"] ?? .integer(0)
                 try require(transB == .integer(0) || transB == .integer(1), "invalid ONNX transB")
                 let key = try parameter(args[1], transpose: transB == .integer(0))
                 channels = transB == .integer(0) ? matrix.columns : matrix.rows
                 kernel = .projection(key)
-                if args.count == 3 {
-                    let product = temporary()
-                    let bias = try channel(.add, args[2], width: channels, left: false)
-                    return ([Step(product, kernel, inputs: values), Step(result, bias, inputs: [product])], channels)
-                }
+                if gemm { return (try affine(node, source: source, product: kernel, width: channels), channels) }
             case "RotaryEmbedding":
                 kernel = try rotary(node, source: source, width: width)
             case "Attention":
@@ -97,6 +100,10 @@ extension ONNX {
                 return (try batchNorm(node, source: source, width: width), width)
             case "Clip", "HardSigmoid", "HardSwish":
                 return (try boundedActivation(node, source: source), width)
+            case "PRelu":
+                return (try prelu(node, source: source, width: width), width)
+            case "Sum", "Mean":
+                return try aggregate(node, values: values, widths: widths)
             case "Add", "Sub", "Mul", "Div", "Pow", "Min", "Max":
                 try require(args.count == 2 && attrs.isEmpty, "invalid ONNX binary operation")
                 let op: TensorProgram.Binary
@@ -142,9 +149,10 @@ extension ONNX {
                 let gain = try parameter(args[1])
                 let bias = try args.count == 3 ? parameter(args[2]) : nil
                 kernel = .normalize(layer ? .layerNorm : .rmsNorm, gain: gain, bias: bias, epsilon: eps)
-            case "ReduceMean":
+            case "ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin", "ReduceProd", "ReduceSumSquare",
+                 "ReduceL1", "ReduceL2", "ReduceLogSumExp":
                 let axes: [Int]?
-                if opset >= 18 {
+                if node.op == "ReduceSum" || opset >= 18 {
                     guard args.count == 2, let axis = weights[args[1]], axis.rank == 1, axis.dtype == 7,
                         attrs.keys.allSatisfy({ ["keepdims", "noop_with_empty_axes"].contains($0) }),
                         [Attribute.integer(0), .integer(1)].contains(attrs["noop_with_empty_axes"] ?? .integer(0))
@@ -159,9 +167,16 @@ extension ONNX {
                 try require(
                     args[0] == source && (axes == [ca - rank] || axes == [ca])
                         && (attrs["keepdims"] ?? .integer(1)) == .integer(1),
-                    "expected ONNX channel mean retaining the final axis")
+                    "expected ONNX channel reduction retaining the channel axis")
                 channels = 1
-                kernel = .mean
+                if node.op == "ReduceMean" { kernel = .mean }
+                else {
+                    let name = "reduce" + node.op.dropFirst(6)
+                    guard let op = TensorProgram.Reduction(rawValue: name) else {
+                        throw AdaptiveError("unrecognized channel reduction")
+                    }
+                    kernel = .reduce(op)
+                }
             case "CumSum":
                 guard args.count == 2, args[0] == source, let axis = weights[args[1]]?.indices,
                     axis == [time - rank] || axis == [time],
@@ -235,6 +250,12 @@ extension ONNX {
             case "Sqrt": return .unary(.sqrt)
             case "Reciprocal": return .unary(.reciprocal)
             case "Erf": return .unary(.erf)
+            case "Mish" where opset >= 18: return .function(.mish)
+            case "Softplus", "Softsign", "Sin", "Cos", "Floor", "Ceil", "Round", "Sign":
+                guard let fn = TensorProgram.Function(rawValue: node.op.lowercased()) else {
+                    throw AdaptiveError("unrecognized ONNX activation")
+                }
+                return .function(fn)
             default: throw AdaptiveError("unsupported ONNX operator \(node.op)")
             }
         }

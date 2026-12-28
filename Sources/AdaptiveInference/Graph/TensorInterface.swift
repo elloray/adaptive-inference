@@ -33,6 +33,13 @@ public extension TensorProgram {
         public let initialCell, finalCell: String?
     }
 
+    /// Fixed-size NCHW inputs and output. Spatial kernels require this geometry.
+    init(image: ImageShape, inputs: [Input], steps: [Step], weights: [String: Matrix], output: String) throws {
+        try self.init(
+            ports: inputs, rows: image.pixels, batched: true, channelsFirst: true, outputChannelsFirst: true,
+            steps: steps, weights: weights, output: output, cachePorts: [:], image: image)
+    }
+
     /// The inputs must describe synchronous rows. The packed channel order
     /// follows declaration order and never depends on Dictionary iteration.
     init(
@@ -51,7 +58,7 @@ extension TensorProgram {
     init(
         ports: [Input], rows: Int?, batched: Bool, channelsFirst: Bool, outputChannelsFirst: Bool,
         steps: [Step], weights: [String: Matrix], output: String, cachePorts: [String: CachePorts],
-        recurrentPorts: [String: RecurrentPorts] = [:]
+        recurrentPorts: [String: RecurrentPorts] = [:], image: ImageShape? = nil
     ) throws {
         let names = Set(ports.map(\.name))
         guard let first = ports.first, names.count == ports.count, ports.count <= 32,
@@ -91,7 +98,7 @@ extension TensorProgram {
             input: ports.count == 1 ? first.name : "input", inputWidth: total, rows: rows, batched: batched,
             channelsFirst: channelsFirst, outputChannelsFirst: outputChannelsFirst,
             steps: lowered, weights: weights, output: output, preserveOrder: false,
-            ports: ports, indexBounds: bounds, cachePorts: cachePorts, recurrentPorts: recurrentPorts)
+            ports: ports, indexBounds: bounds, cachePorts: cachePorts, recurrentPorts: recurrentPorts, image: image)
     }
 
     func checkedRows(_ tensors: [String: NDArray], limit: Int) throws -> Int {

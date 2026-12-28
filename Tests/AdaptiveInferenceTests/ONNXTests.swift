@@ -200,7 +200,7 @@ import Testing
         ONNXWire.model([ONNXWire.node("Relu", ["Y"], "Y")]), ONNXWire.model([ONNXWire.node("Identity", ["input"], "Y")]),
         ONNXWire.model([ONNXWire.node("Softmax", ["X"], "Y", ONNXWire.attr("axis", 0))]),
         ONNXWire.model([ONNXWire.node("Sigmoid", ["X"], "Y", ONNXWire.attr("unexpected", 0))]),
-        ONNXWire.model([ONNXWire.node("Gemm", ["X", "W"], "Y", ONNXWire.scale("beta", 2)), w]),
+        ONNXWire.model([ONNXWire.node("Gemm", ["X", "W"], "Y", ONNXWire.attr("beta", 2)), w]),
         ONNXWire.model([ONNXWire.node("Gemm", ["X", "W"], "Y", ONNXWire.attr("transA", 1)), w]),
         ONNXWire.model([p, ONNXWire.weight("W", [2], [1, 2])]),
         ONNXWire.model([p, ONNXWire.weight("W", [2, 2], [1, 2, 3, .infinity])]),

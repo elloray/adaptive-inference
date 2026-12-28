@@ -10,7 +10,7 @@ extension ONNX {
     {
         var pending = nodes.sorted { $0.output < $1.output }
         var result = [Node](), swapped = Dictionary(uniqueKeysWithValues: inputs.map { ($0.name, false) })
-        var initial: Bool?
+        var initial: Bool? = inputs.first?.rank == 4 ? true : nil
         // The channel dimension must be known. A symbolic time axis can
         // disambiguate NCS for standalone pointwise or reduction graphs.
         for port in inputs where port.rank == 3 && port.dimensions[1...].contains(nil) {
@@ -34,8 +34,8 @@ extension ONNX {
                 case "RNN", "GRU", "LSTM": requireChannels = false
                 case "Transpose" where adapter: requireChannels = false
                 case "Conv": requireChannels = true
-                case "BatchNormalization": requireChannels = inputs.first?.rank == 3
-                case "Gather", "MatMul", "Gemm", "LayerNormalization", "RMSNormalization", "Attention", "RotaryEmbedding":
+                case "BatchNormalization": requireChannels = inputs.first?.batched
+                case "Gather", "MatMul", "Gemm", "Einsum", "LayerNormalization", "RMSNormalization", "Attention", "RotaryEmbedding":
                     requireChannels = false
                 case "Transpose":
                     try require(

@@ -89,11 +89,11 @@ struct ONNXProto {
         } else {
             var packed = try ONNXProto(bytes())
             while packed.offset < packed.data.endIndex {
-                try require(shape.count < 3, "unsupported ONNX tensor rank")
+                try require(shape.count < 4, "unsupported ONNX tensor rank")
                 shape.append(Int(truncatingIfNeeded: try packed.varint()))
             }
         }
-        try require(shape.count <= 3 && shape.allSatisfy { (1...65536).contains($0) }, "invalid ONNX weight shape")
+        try require(shape.count <= 4 && shape.allSatisfy { (1...65536).contains($0) }, "invalid ONNX weight shape")
     }
 
     mutating func floats(into values: inout [Float], limit: Int, raw: Bool = false) throws {

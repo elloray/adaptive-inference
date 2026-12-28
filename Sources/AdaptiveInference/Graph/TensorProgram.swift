@@ -24,6 +24,9 @@ public struct TensorProgram: Sendable {
             case binary(Binary)
             case channel(Binary, weight: String, left: Bool)
             case concatenate, mean
+            case reduce(Reduction)
+            case function(Function)
+            case spatial(SpatialWindow)
             case slice(start: Int, count: Int)
             case normalize(Normalization, gain: String, bias: String?, epsilon: Float)
             case rotary(width: Int, theta: Float)
@@ -35,6 +38,7 @@ public struct TensorProgram: Sendable {
             var parameters: [String] {
                 switch self {
                 case .gather(let id), .projection(let id), .bias(let id), .channel(_, let id, _), .convolution(_, let id): [id]
+                case .spatial(let window): window.parameters
                 case .recurrent(let layer): layer.parameters
                 case .rotaryTable(let t): [t.cosine, t.sine]
                 case .normalize(_, let gain, let bias, _): [gain] + (bias.map { [$0] } ?? [])
@@ -62,6 +66,9 @@ public struct TensorProgram: Sendable {
                 case .channel(let op, _, _): "channel/" + op.rawValue
                 case .concatenate: "concatenate"
                 case .mean: "mean"
+                case .function(let function): function.rawValue
+                case .reduce(let reduction): reduction.rawValue
+                case .spatial(let window): window.name
                 case .slice: "slice"
                 case .normalize(let kind, _, _, _): kind.rawValue
                 case .rotary: "rotary"
@@ -93,7 +100,9 @@ public struct TensorProgram: Sendable {
     public let rows: Int?
     /// A fixed leading unit dimension at the file boundary, stripped inside the IR.
     public let batched: Bool
-    /// Optional [1,C,S] external ports. Internal rows always represent time.
+    /// An image has one row per pixel in scan order, distinct from a sequence.
+    public let image: ImageShape?
+    /// Optional channels-first external ports.
     public let channelsFirst, outputChannelsFirst: Bool
     public let steps: [Step]
     public let weights: [String: Matrix]
@@ -121,18 +130,27 @@ public struct TensorProgram: Sendable {
         steps declared: [Step], weights: [String: Matrix],
         output: String, preserveOrder: Bool, inventoryDigest: String? = nil,
         ports: [Input]? = nil, indexBounds: [String: Int] = [:], cachePorts: [String: CachePorts] = [:],
-        recurrentPorts: [String: RecurrentPorts] = [:]
+        recurrentPorts: [String: RecurrentPorts] = [:], image: ImageShape? = nil
     ) throws {
         try require(
             !input.isEmpty && !declared.isEmpty && inputWidth > 0 && (rows ?? 1) > 0
                 && (batched || (!channelsFirst && !outputChannelsFirst))
                 && output != input && output != "input", "invalid tensor program interface")
+        if let image {
+            try require(
+                rows == image.pixels && batched && channelsFirst && outputChannelsFirst && indexBounds.isEmpty,
+                "image programs need fixed NCHW ports")
+        }
+        self.image = image
         var nodes: [Dataflow.Node] = [try .init("input", .input(TensorShape([-1, inputWidth])))]
         var definitions = [String: Step]()
         var tokens = [String: [String]]()
         var digests = [String: String]()
         for declaration in declared {
             let name = declaration.name
+            if case .spatial(let window) = declaration.kernel {
+                try require(window.image == image, "spatial window and input geometry differ")
+            }
             if case .gather = declaration.kernel {
                 try require(!indexBounds.isEmpty, "declare an integer gather input")
             }
@@ -211,7 +229,8 @@ public struct TensorProgram: Sendable {
             String(channelsFirst), String(outputChannelsFirst), output,
         ]
             + ordered.flatMap { tokens[$0.name]! }
-        digest = try Evidence.digest(Evidence.data(signature))
+        let geometry = image.map { ["nchw", String($0.height), String($0.width)] } ?? []
+        digest = try Evidence.digest(Evidence.data(signature + geometry))
     }
 
     public func analyze(rows count: Int) throws -> Dataflow.Analysis {

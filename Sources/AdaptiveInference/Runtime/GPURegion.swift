@@ -19,7 +19,7 @@ actor GPURegion {
         case .add, .multiply, .binary:
             return step.inputs.count == 2
         case .concatenate: return step.inputs.count >= 2
-        case .gather, .rotary, .rotaryTable, .recurrent: return false
+        case .spatial, .reduce, .function, .gather, .rotary, .rotaryTable, .recurrent: return false
         case .attention:
             return step.inputs.count == 3
         }
@@ -185,7 +185,7 @@ actor GPURegion {
                 result = graph.reshape(y, shape: shape(rows, channels), name: nil)
             case .cumulativeSum(let exclusive):
                 result = graph.cumulativeSum(x, axis: 0, exclusive: exclusive, reverse: false, name: nil)
-            case .gather, .rotary, .rotaryTable, .recurrent: throw AdmissionFailure.unavailable
+            case .spatial, .reduce, .function, .gather, .rotary, .rotaryTable, .recurrent: throw AdmissionFailure.unavailable
             }
             tensors[step.name] = result
         }

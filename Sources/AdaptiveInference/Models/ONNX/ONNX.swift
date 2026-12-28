@@ -92,7 +92,7 @@ enum ONNX {
         let dimensions: [Int?]
         let dtype: Int
         var rank: Int { dimensions.count }
-        var batched: Bool { rank == 3 }
+        var batched: Bool { rank == 3 || rank == 4 }
 
         // The row IR packs one validated integer into a singleton channel.
         // Keep the original dtype for ABI construction and inspection.
@@ -106,6 +106,9 @@ enum ONNX {
         }
 
         func sequence(channelsFirst: Bool) throws -> (rows: Int?, width: Int) {
+            if rank == 4 && channelsFirst, let width = dimensions[1] {
+                return (try spatialShape().pixels, width)
+            }
             guard rank == 2 || rank == 3, !batched || dimensions[0] == 1, !channelsFirst || batched,
                 let width = dimensions[channelsFirst ? 1 : rank - 1]
             else { throw AdaptiveError("expected a known channel count and unit batch") }
@@ -273,7 +276,7 @@ enum ONNX {
             if let count = optionalInputs[op], args.count <= count {
                 while args.last == "" { args.removeLast() }
             }
-            let optionalOutputs = ["BatchNormalization": 3, "Attention": 4, "LayerNormalization": 3, "RNN": 2, "GRU": 2, "LSTM": 3]
+            let optionalOutputs = ["BatchNormalization": 3, "Attention": 4, "LayerNormalization": 3, "MaxPool": 2, "RNN": 2, "GRU": 2, "LSTM": 3]
             if let count = optionalOutputs[op], outputs.count <= count {
                 while outputs.last == "" { outputs.removeLast() }
             }

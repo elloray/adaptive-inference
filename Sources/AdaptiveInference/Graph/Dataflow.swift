@@ -38,6 +38,7 @@ public struct Dataflow: Sendable {
         case linear(channels: Int)
         case gather(channels: Int)
         case convolution(TemporalConvolution, channels: Int)
+        case spatial(SpatialWindow)
         case recurrent(RecurrentLayer)
         case activation
         case residual
@@ -96,6 +97,11 @@ public struct Dataflow: Sendable {
                     width > 0, width.isMultiple(of: conv.groups), channels.isMultiple(of: conv.groups)
                 else { throw AdaptiveError("invalid temporal convolution shape") }
                 return try output(channels)
+            case .spatial(let window):
+                guard sources.count == 1, let width = first.dimensions.last else {
+                    throw AdaptiveError("invalid spatial input")
+                }
+                return try output(window.channels(for: width))
             case .activation:
                 try require(sources.count == 1, "activation arity")
                 return first

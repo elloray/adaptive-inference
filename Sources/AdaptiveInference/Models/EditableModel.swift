@@ -25,6 +25,7 @@ public struct EditableModel: Workload {
         public let indexBounds: [String: Int]
         public let rows: Int?
         public let batched: Bool
+        public let image: ImageShape?
         public let channelsFirst, outputChannelsFirst: Bool
         public let inputWidth, maxRows: Int
         public let managedPositions: [String]
@@ -102,7 +103,14 @@ public struct EditableModel: Workload {
                 depth: analysis.depth[node.name]!, readers: analysis.fanOut[node.name]!,
                 lastUse: graph.lastUse[node.name]!, bytesPerRow: analysis.bytes[node.name]!)
         }
-        let maxRows = min(2048, (64 << 20) / perRow, program.positionLimit ?? Int.max)
+        let maxRows: Int
+        if program.image != nil {
+            // Fixed shapes permit a separate peak limit and a bounded total
+            // across many sequential layers, including expanded patches.
+            maxRows = min(65_536, (64 << 20) / analysis.peakBytes, (512 << 20) / perRow)
+        } else {
+            maxRows = min(2048, (64 << 20) / perRow, program.positionLimit ?? Int.max)
+        }
         try require((program.rows ?? 1) <= maxRows, "fixed rows exceed activation budget")
         let schema = program.stateSchema
         let stream = try schema.map { schema in
@@ -126,7 +134,7 @@ public struct EditableModel: Workload {
         let externalBytes = 4 * (program.inputWidth + width + program.inputs.filter { $0.indexType == .int64 }.count)
         summary = Summary(
             input: program.input, inputs: program.inputs, indexBounds: program.indexBounds,
-            rows: program.rows, batched: program.batched,
+            rows: program.rows, batched: program.batched, image: program.image,
             channelsFirst: program.channelsFirst, outputChannelsFirst: program.outputChannelsFirst,
             inputWidth: program.inputWidth, maxRows: program.rows ?? maxRows,
             managedPositions: program.managedPositions, output: program.output, outputWidth: width, state: schema,

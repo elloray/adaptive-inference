@@ -31,7 +31,11 @@ extension TensorProgram.Step.Kernel {
             signature.append("broadcast")
             return .broadcast
         case .concatenate: return .concatenate
-        case .mean: return .reduceChannels
+        case .mean, .reduce: return .reduceChannels
+        case .function: return .activation
+        case .spatial(let window):
+            signature += window.signature
+            return .spatial(window)
         case .slice(let start, let count):
             signature += [String(start), String(count)]
             return .slice(start: start, count: count)
@@ -59,6 +63,10 @@ extension TensorProgram.Step.Kernel {
     }
 
     func validate(width: Int, weights: [String: Matrix]) throws {
+        if case .spatial(let window) = self {
+            try window.validate(weights, input: width)
+            return
+        }
         if case .rotaryTable(let table) = self {
             try table.validate(weights, width: width)
             return
@@ -132,6 +140,9 @@ extension TensorProgram.Step.Kernel {
             return try x.broadcast(vector, operation: op, channel: true, reversed: left)
         case .concatenate: return try Matrix.concatenateChannels(arguments)
         case .mean: return try x.channelMean()
+        case .reduce(let op): return try x.reducingChannels(op)
+        case .function(let op): return try x.transformed(op)
+        case .spatial(let window): return try window.evaluate(x, weights: weights)
         case .slice(let start, let count):
             try require(start >= 0 && start < x.columns && count > 0 && count <= x.columns - start, "invalid slice")
             var result = [Float]()

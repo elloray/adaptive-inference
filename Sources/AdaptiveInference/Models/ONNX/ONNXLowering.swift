@@ -37,11 +37,12 @@ extension ONNX {
         let order = try layout(folded.nodes, weights: weights, inputs: inputs, adapters: views.adapters)
         let channelsFirst = order.channels.contains(input.name)
         let shape = try input.sequence(channelsFirst: channelsFirst)
-        try require((shape.rows ?? 1) <= 2048, "too many ONNX rows")
+        let image = try input.rank == 4 ? input.spatialShape() : nil
+        try require(image != nil || (shape.rows ?? 1) <= 2048, "too many ONNX rows")
         try folded.validate(rows: shape.rows)
         var context = Lowering(
             weights: weights, symbols: symbols, rank: input.rank, opset: opset,
-            channelsFirst: order.channels, sequenceRows: shape.rows, remaining: budget / 4)
+            channelsFirst: order.channels, sequenceRows: shape.rows, image: image, remaining: budget / 4)
         let ports = try inputs.map { port -> TensorProgram.Input in
             let other = try port.sequence(channelsFirst: channelsFirst)
             try require(other.rows == shape.rows, "expected synchronized ONNX sequence lengths")
@@ -98,10 +99,13 @@ extension ONNX {
         let program = try TensorProgram(
             ports: ports, rows: shape.rows, batched: input.batched, channelsFirst: channelsFirst,
             outputChannelsFirst: order.channels.contains(output.name), steps: steps, weights: matrices,
-            output: output.name, cachePorts: folded.caches.mapValues(\.names), recurrentPorts: recurrentPorts)
+            output: output.name, cachePorts: folded.caches.mapValues(\.names), recurrentPorts: recurrentPorts, image: image)
         try verifyCaches(folded.caches, program: program)
         let analysis = try program.analyze(rows: shape.rows ?? 1)
-        try require(analysis.bytes.values.reduce(0, +) <= 64 << 20, "ONNX activation budget exceeded")
+        let activationLimit = image == nil ? 64 << 20 : 512 << 20
+        try require(
+            analysis.peakBytes <= 64 << 20 && analysis.bytes.values.reduce(0, +) <= activationLimit,
+            "ONNX activation budget exceeded")
         var declared = Set<String>()
         for info in [output] + hints {
             try require(declared.insert(info.name).inserted, "duplicate ONNX value declaration")
@@ -117,6 +121,9 @@ extension ONNX {
             if views.shapes[info.name] != nil, let width = widths[name] {
                 try views.validate(info, rows: shape.rows, width: width)
                 continue
+            }
+            if let image {
+                guard try info.spatialShape() == image else { throw AdaptiveError("image geometry mismatch") }
             }
             let declaredShape = try info.sequence(channelsFirst: order.channels.contains(info.name))
             try require(

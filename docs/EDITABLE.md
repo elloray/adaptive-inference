@@ -37,13 +37,18 @@ length. Axis order is constrained by operators, explicit transposes and
 symbolic time dimensions. Ambiguous pointwise graphs default to channels
 last. Inputs share the same order and length. Every lowered step preserves
 the row count. The internal request shape is `[S,sum(input widths)]`.
+There is also a separate [fixed image contract](#fixed-size-images).
 
 | Operator | Supported semantics |
 | --- | --- |
 | [Gather](https://onnx.ai/onnx/operators/onnx__Gather.html) | Rank-two Float32 table, axis 0 or −2, with Int32 or Int64 indices of shape `[S]` or `[1,S]`. Supports the CPU and resident Metal lookup. |
-| Constant, MatMul, Gemm | Dense Float32, bounded integer shape/axis constants, matrix on the right. Rank-two Gemm with unit scaling, optional right transpose and channel bias. |
+| Constant, MatMul, Gemm | Dense Float32, bounded integer shape/axis constants, matrix on the right. Rank-two [Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html) supports finite alpha/beta, optional right transpose and scalar or channel bias. |
 | [Cast](https://onnx.ai/onnx/operators/onnx__Cast.html) | Constant Float16, BFloat16 or Float32 to Float32. |
 | [DequantizeLinear](https://onnx.ai/onnx/operators/onnx__DequantizeLinear.html) | Constant Int8 or UInt8 to Float32 with positive Float32 scalar or per-axis scales. The optional zero point must have the source dtype and the scale shape. |
+| [Einsum](https://onnx.ai/onnx/operators/onnx__Einsum.html) | Explicit channel projection against one constant matrix, e.g. `bsi,oi->bso` or `...i,io->...o`. No contraction or permutation of the leading axes. |
+| Sum, Mean, [PRelu](https://onnx.ai/onnx/operators/onnx__PRelu.html) | Variadic addition or mean of synchronized runtime operands with channel broadcasting. PRelu takes a constant scalar or channel slope. |
+| Softplus, Softsign, [Mish](https://onnx.ai/onnx/operators/onnx__Mish.html), Sin, Cos, Floor, Ceil, Round, Sign | Host elementwise operators. Mish requires opset 18+. |
+| [ReduceSum](https://onnx.ai/onnx/operators/onnx__ReduceSum.html), ReduceMin, ReduceMax, ReduceProd, ReduceSumSquare, ReduceL1, ReduceL2, ReduceLogSumExp | One explicit channel axis with `keepdims=1`. Supply a constant Int64 axes input from opset 13 for Sum and 18 for the others. Earlier schemas use the axes attribute. |
 | Add, Sub, Mul, Div, Pow, Min, Max | Two operands with aligned rows and equal or singleton channels. Constants may be scalars or broadcast only over the declared channel axis. Operand order is preserved. |
 | [BatchNormalization](https://onnx.ai/onnx/operators/onnx__BatchNormalization.html) | Inference only, one output, constant per-channel statistics and scale/bias. Channel axis 1. |
 | Clip, HardSigmoid, [HardSwish](https://onnx.ai/onnx/operators/onnx__HardSwish.html) | Scalar Clip bounds, fixed HardSigmoid coefficients and HardSwish from opset 14 |
@@ -127,6 +132,37 @@ to 2²⁴ rows and the model's parameter budget. A separate position input for
 rotary embedding belongs to the session. Index ports cannot be used as float
 features. Input IDs need no vocabulary, tokenizer, or language-model policy
 inside the graph executor.
+
+## Fixed-size images
+
+All public ports must be Float32 `[1,C,H,W]` with fixed H and W shared
+by every input and the single output. The importer keeps `editable.image`
+and the tensor ABI in NCHW order. Internally a row is one pixel. A
+`[1,C,2,3]` port rejects `[1,C,3,2]` despite the identical row count.
+This path has no sequence state. The same geometry is available through
+`TensorProgram(image:inputs:steps:weights:output:)` in Swift.
+
+- [Conv](https://onnx.ai/onnx/operators/onnx__Conv.html) accepts constant
+  OIHW filters with optional channel bias, groups and dilation. A dense
+  1×1 convolution maps directly to projection. For larger dense kernels
+  the CPU gathers patches before the projection. Grouped and depthwise
+  operators read neighborhoods directly on the CPU.
+- [MaxPool](https://onnx.ai/onnx/operators/onnx__MaxPool.html) returns
+  only values. [AveragePool](https://onnx.ai/onnx/operators/onnx__AveragePool.html)
+  supports both `count_include_pad` modes and dilation from opset 19.
+  Pooling and convolution require unit stride, fixed output extent,
+  explicit or SAME padding, and no ceil rounding. A max or exclusive
+  average window must contain a real pixel.
+- Inference BatchNormalization, elementwise functions, channel reductions,
+  Softmax, Split, Slice and Concat keep the pixel grid. Operations outside
+  the accelerator subset stay on the host. Downsampling, dynamic images,
+  NHWC, global pooling and classification heads changing rank are excluded.
+
+The image path limits input area to 65,536 pixels, window area to 1,024
+taps, peak logical activations to 64 MiB and aggregate activations to
+512 MiB. Patch tensors count against these limits. Driver allocations
+remain device-specific. A 3×3 convolution can therefore exceed the limit
+at resolutions where a 1×1 model still fits.
 
 ## JSON model and request
 

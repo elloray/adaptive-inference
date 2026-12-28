@@ -21,6 +21,12 @@ public extension FunctionInput {
 extension TensorProgram {
     func checkedRows(_ x: NDArray, limit: Int, width: Int? = nil) throws -> Int {
         let shape = x.shape
+        if let image {
+            try require(
+                x.scalarType == .float32 && shape == [1, width ?? inputWidth, image.height, image.width]
+                    && image.pixels <= limit, "invalid NCHW input")
+            return image.pixels
+        }
         guard x.scalarType == .float32, shape.count == (batched ? 3 : 2),
             !batched || shape[0] == 1, shape[channelsFirst ? 1 : shape.count - 1] == (width ?? inputWidth)
         else { throw AdaptiveError("invalid graph input shape or dtype") }
@@ -36,11 +42,19 @@ extension TensorProgram {
     }
 
     func array(_ x: Matrix) throws -> NDArray {
+        if let image {
+            try require(x.rows == image.pixels, "invalid image result size")
+            return try NDArray(x.transpose().elements, [1, x.columns, image.height, image.width])
+        }
         if outputChannelsFirst { return try NDArray(x.transpose().elements, [1, x.columns, x.rows]) }
         return try NDArray(x.elements, (batched ? [1] : []) + [x.rows, x.columns])
     }
 
     func outputMatrix(_ x: NDArray, width: Int) throws -> Matrix {
+        if let image {
+            let count = try checkedRows(x, limit: image.pixels, width: width)
+            return try Matrix(rows: width, columns: count, x.values(Float.self)).transpose()
+        }
         let shape = x.shape
         guard x.scalarType == .float32, shape.count == (batched ? 3 : 2),
             !batched || shape[0] == 1, shape[outputChannelsFirst ? 1 : shape.count - 1] == width

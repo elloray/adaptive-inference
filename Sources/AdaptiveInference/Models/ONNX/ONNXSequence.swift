@@ -33,6 +33,9 @@ extension ONNX {
                 && inputs.allSatisfy { [1, 6, 7].contains($0.dtype) } && outputs.allSatisfy { $0.dtype == 1 }
                 && ports.allSatisfy { weights[$0.name] == nil },
             "duplicate, defaulted or unsupported ONNX interface")
+        if ports.allSatisfy({ $0.rank == 4 }) {
+            return try imageInterface(nodes, inputs: inputs, outputs: outputs)
+        }
         if let position {
             try require(position.dtype == 7 && position.rank == 2 && position.dimensions[0] == 1, "invalid position_ids shape")
         }

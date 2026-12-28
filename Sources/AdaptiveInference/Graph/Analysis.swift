@@ -140,6 +140,12 @@ extension Dataflow {
                 guard let width = concrete[node.inputs[0]]?.dimensions.last, width <= Int.max - layer.hiddenSize
                 else { throw AdaptiveError("missing recurrent input width") }
                 macs[name] = try product(shape.dimensions + [width + layer.hiddenSize, layer.gates])
+            case .spatial(let window):
+                if case .grouped(_, let groups, _) = window.operation,
+                    let width = concrete[node.inputs[0]]?.dimensions.last
+                {
+                    macs[name] = try product(shape.dimensions + [width / groups, window.area])
+                } else { macs[name] = 0 }
             case .convolution(let conv, _):
                 guard let width = concrete[node.inputs[0]]?.dimensions.last else {
                     throw AdaptiveError("missing temporal convolution width")
@@ -187,6 +193,7 @@ extension Dataflow.Operation {
         case .linear: "linear"
         case .gather: "gather"
         case .convolution: "conv1d"
+        case .spatial(let window): window.name
         case .recurrent(let layer): layer.kind.rawValue
         case .activation: "activation"
         case .residual: "residual"

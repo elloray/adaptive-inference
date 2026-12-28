@@ -3,7 +3,7 @@ import Foundation
 extension ONNX.Lowering {
     /// Constants synthesized at import are subject to the same expanded
     /// parameter budget as file-backed values. Reuse shared literals.
-    private mutating func derived(_ id: String, _ values: [Float]) throws -> String {
+    mutating func derived(_ id: String, _ values: [Float]) throws -> String {
         if matrices[id] == nil {
             try require(values.count <= remaining, "ONNX parameter budget exceeded")
             matrices[id] = try Matrix(rows: 1, columns: values.count, values)
@@ -12,7 +12,7 @@ extension ONNX.Lowering {
         return id
     }
 
-    private mutating func literal(_ x: Float) throws -> String {
+    mutating func literal(_ x: Float) throws -> String {
         try derived("L/\(x.bitPattern)", [x])
     }
 
