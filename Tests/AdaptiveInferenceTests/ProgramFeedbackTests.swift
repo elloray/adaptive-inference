@@ -132,3 +132,43 @@ private let columns = ProgramTensor(shape: [1, 4, -1], type: .float32)
     #expect(c.links == ["past_key": "present_key"] && c.retained.isEmpty)
     #expect(c.hiddenPrompt == ["present_key"])
 }
+
+@Test func indexedNamesKeepTheirNamespaceAndRejectHalfBoundHistory() throws {
+    let a = Signature(
+        inputs: ["x": rows], outputs: [
+            "y": rows, "block3.initial.0.key": columns, "block4.initial.0.key": columns,
+        ])
+    let b = Signature(
+        inputs: ["x": row, "block3.past_key_values.0.key": columns, "block4.past_key_values.0.key": columns],
+        outputs: ["y": row, "block4.present.0.key": columns, "block3.present.0.key": columns])
+    let contract = try ProgramFeedback.infer(.init(functions: ["prefill": a, "decode": b])).contract
+    #expect(contract.links["block4.past_key_values.0.key"] == "block4.present.0.key")
+    #expect(contract.initialLinks["block3.past_key_values.0.key"] == "block3.initial.0.key")
+    let incomplete = Signature(
+        inputs: ["x": row, "block3.past_key_values.0.key": columns, "value_cache": rows], outputs: b.outputs)
+    #expect(throws: ProgramInference.Issue.self) {
+        try ProgramFeedback.infer(.init(functions: ["prefill": a, "decode": incomplete]))
+    }
+}
+
+@Test func anonymousSlotsMayHaveFixedSeedsAndAUniqueGlobalAssignment() throws {
+    let r8 = ProgramTensor(shape: [1, -1, 8], type: .float32)
+    let broad = ProgramTensor(shape: [1, -1, -1], type: .float32)
+    let first = Signature(
+        inputs: ["x": rows], outputs: [
+            "y": rows, "initial_state": columns, "left": .init(shape: [1, 9, 4], type: .float32),
+            "right": .init(shape: [1, 9, 8], type: .float32),
+        ])
+    func proposal(_ spec: ProgramTensor) throws -> ProgramFeedback {
+        let next = Signature(
+            inputs: ["x": row, "past_state": columns, "a": broad, "b": spec],
+            outputs: ["y": row, "present_state": columns, "right": r8, "left": rows])
+        return try ProgramFeedback.infer(.init(functions: ["prefill": first, "decode": next]))
+    }
+    let solved = try proposal(rows)
+    #expect(solved.contract.links == ["a": "right", "b": "left", "past_state": "present_state"])
+    #expect(solved.contract.initialLinks["past_state"] == "initial_state")
+    #expect(solved.sources["a"] == .uniqueSignature)
+    #expect(throws: ProgramInference.Issue.self) { try proposal(broad) }
+    #expect(throws: ProgramInference.Issue.self) { try proposal(columns) }
+}

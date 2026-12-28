@@ -701,6 +701,27 @@ These counters exclude private framework work, weight upload and internal
 memory traffic. They cannot establish zero-copy execution, physical bandwidth,
 ANE occupancy or the number of kernels dispatched by Apple frameworks.
 
+### GPU and Neural Engine handoffs
+
+For editable FP32 graphs the GPU region uses rows and the Core ML region
+requests CPU and Neural Engine execution with channels first. With one
+row or one channel the two views can alias the producer's shared
+`MTLBuffer`. Otherwise the first layout change writes a second buffer on
+the GPU. Further consumers can reuse that view. `sharedHandoffs` includes
+both cases. Either framework can also return a different output backing.
+The [activation store](../Sources/AdaptiveInference/Runtime/TensorResidency.swift)
+tracks explicit transposes and fallback copies separately. Avoiding a
+host round trip still requires completion and synchronization.
+
+For packaged Core AI graphs the [pipeline](../Sources/AdaptiveInference/Models/GraphPipeline.swift)
+forwards `NDArray` values between calls. This does not expose internal
+storage identity. The separate [binding example](../Sources/AdaptiveInference/Runtime/Bindings.swift)
+uses [views over shared Metal buffers](https://developer.apple.com/documentation/coreai/ndarray/mutablerawview/init%28metalbuffer%3Abyteoffset%3Ascalartype%3Ashape%3Astrides%3Ainterleavelayout%3A%29)
+with exclusive access during inference. Its array interface still stages
+data on entry and exit. [Changing a live state owner](../Sources/AdaptiveInference/State/ProgramTransfer.swift)
+allocates target-specific storage and copies both native and carried
+values. The source remains available until the new owner succeeds.
+
 ## Core ML models
 
 Give `Adaptive.load` a local `.mlmodel` with inline weights, an `.mlpackage`

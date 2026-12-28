@@ -44,6 +44,7 @@ They cannot recover private operators or prove mathematical equivalence.
 | `source` | Explicit declaration, repeated native entry, paired native entries, inferred feedback or unavailable |
 | `links` | Evidence for each managed input. `sequenceContract` holds the actual producer names |
 | `stateShapes` and `shapeSources` | Concrete native buffer geometry on the reference program, before allocation |
+| `stateInputAxes` | Public input names and zero-based prefill axes needed to finish binding at request time. `needsPromptShape` signals this case |
 | `nativeStarts` and `unresolvedStarts` | Individual native starts when no ordered sequence could be established |
 | `vocabularySize` and `tokenInputs` | Model-owned size and the public inputs consistent with it. An empty map authorizes no probes |
 | `issues` | Missing, conflicting or ambiguous evidence. A failed automatic proposal leaves raw calls available |
@@ -64,17 +65,22 @@ They cannot recover private operators or prove mathematical equivalence.
    the type, rank and fixed dimensions. Shared names and direction markers
    preserve layer indices and key/value identity. For example, the input
    `past_key_values.3.key` can take `initial.3.key` and then `present.3.key`.
+   Markers can also follow a namespace, as in `block2.past_key_values.3.key`.
+   A named state with an absent producer prevents partial auto-wiring.
    A same-name, prompt-only context or memory output can be retained
    unchanged. Token, position, mask and index controls stay public even
    if they share an output's name. A missing update for a directional
    cache cannot become a retained tensor.
 4. Anonymous dynamic feedback needs an additional structural constraint.
    The same public signal must change shape between the phases. The
-   remaining floating slots and recurring outputs must form a complete,
-   unique match on type, rank, static extents and wildcard positions.
-   Two indistinguishable histories require an explicit map. No port order
-   is used. Even a unique structural match is an inference about the
-   exporter's intent. Use an explicit contract when those conventions
+   resolver first removes known prompt and update outputs independently.
+   The remaining floating slots must have one complete assignment by type,
+   rank and compatible dimensions. An initially fixed extent can feed a
+   dynamic history. A wildcard producer cannot satisfy a fixed consumer
+   axis based on shape alone. Each forced match removes one candidate from
+   the other slots. Two indistinguishable histories require an explicit map.
+   No port order is used. Even a unique structural match is an inference
+   about the exporter's intent. Use an explicit contract when those conventions
    have a different meaning.
 5. The first call supplies any public initial values. Only explicit `zeroed`
    inputs receive synthetic zero tensors. The inferred step limit of 65,536
@@ -103,7 +109,10 @@ returned tensors and can increase along one observed axis.
 ## Hidden embedding tables
 
 The loader accepts a positive `vocab_size` or the row count of a declared
-`token_embedding_shape` or `word_embedding_shape`. It reads typed creator
+`token_embedding_shape` or `word_embedding_shape`. A `token_embedding` or
+`word_embeddings` object can describe the same matrix through `weight_shape`
+or the pair `num_embeddings` and `embedding_dim`. A generic embedding or
+position table supplies no token bound. The loader reads typed creator
 metadata and bounded JSON objects under `config`, `model_config`,
 `text_config` and `language`. Conflicting sizes disable the deduction.
 
@@ -113,7 +122,11 @@ An otherwise anonymous `indices` input needs a complete, single
 `gather_nd` with one constant, a declared token matrix, coordinate depth one
 and matching output width. The generator intersects `0...(vocabularySize-1)`
 with the bound integer type. Concrete observed extents are checked again
-when preparing synthetic comparisons.
+when preparing synthetic comparisons. The full specialized interface must
+first match the model summary. Each concrete public frame then has to support
+the same input and range. Hiding a feedback port cannot create a token role
+or eliminate a conflicting vocabulary. A dynamic output that offers no
+usable evidence at load time still needs a rule or a supplied sample.
 
 Output width alone, operation counts alone and the largest observed token
 cannot establish the vocabulary. A token domain never authorizes other
@@ -143,8 +156,46 @@ For a matched K/V cache pair, only the capacity axis of a compatible
 Head count and width must agree with the configuration or the recognized
 packed export. The source is `cache_capacity`, a compatible context limit
 or the matching buffer's fixed capacity. A sliding window blocks use of
-the context limit alone. Prompt length, `max_position_embeddings` and a
-guessed batch size cannot size a buffer.
+the context limit alone. Fixed counterparts and explicit shape labels
+propagate through connected cache pairs before the context fallback is
+considered. Contradictions stop automatic allocation. Prompt length alone,
+`max_position_embeddings` and a guessed batch size cannot size a buffer.
+
+### Binding from public inputs
+
+An exporter can use matching axis labels in `input_shapes` and
+`state_shapes`. These creator fields are optional Adaptive conventions.
+For example, the following model shares its batch axis with two states.
+
+```json
+{
+  "input_shapes": {"input_ids": ["B", "time"]},
+  "state_shapes": {"k_cache": ["B", 4, -1, 8], "v_cache": ["B", 4, -1, 8]},
+  "num_key_value_heads": 4,
+  "head_dim": 8,
+  "cache_capacity": 64
+}
+```
+
+A fixed input descriptor can supply `B` immediately. With a dynamic batch,
+`model.programInference?.stateInputAxes` identifies axis zero of `input_ids`.
+Use `model.stream()` or a closed `.recurrent` request. A prompt shaped
+`[2, 13]` binds each state to `[2, 4, 64, 8]`. No tensor values are read
+to choose this geometry. The label `time` has no link to either state.
+Every remaining unknown state axis needs its own public witness. Ambiguous
+raw starts still need a unique input signature or a named session.
+
+The reference contract pins the dimensions for admission, cost estimates,
+execution and migration. A live decode must preserve shared dimensions.
+An incompatible step is rejected before the state update. A replacement
+prompt may bind a different batch. The previous session stays live until
+replacement succeeds, so the memory budget must cover both during the swap.
+A deferred stream has no concrete state cost before the first prompt.
+The lower-level `sequenceSession()` constructor needs concrete dimensions.
+
+Plans created before these interface and probe changes use different
+revisions. Regenerate explicit calibration plans for affected Core AI
+programs and families. Serialized model assets remain unchanged.
 
 Core AI resolves the concrete layouts before allocation. The binder
 checks strides through descriptor equality and charges the padded extent.

@@ -119,3 +119,40 @@ private func bundleMetadata(_ size: Int) -> Data {
     #expect(next.digest != packaged.digest && next.physicalDigest == packaged.physicalDigest)
     try standalone.verify()
 }
+
+@Test func describedTokenMatricesNeedSpecificRolesAndConsistentGeometry() {
+    let table = ProgramFacts(["config": .string("""
+        {"text_config":{"token_embedding":{"num_embeddings":97,"embedding_dim":8,"weight_shape":[97,8]}}}
+        """)])
+    #expect(table.vocabulary == 97 && table.embeddingWidth == 8)
+    #expect(tokenDomains(table)["input_ids"]?.ranges.first?.upper == 96)
+    let generic = ProgramFacts(["config": .string(#"{"embedding":{"num_embeddings":97,"embedding_dim":8}}"#)])
+    #expect(tokenDomains(generic).isEmpty)
+    let conflict = ProgramFacts([
+        "word_embeddings": .dictionary(["weight_shape": .array([.integer(99), .integer(8)])]),
+        "vocab_size": .integer(97),
+    ])
+    #expect(conflict.vocabularyConflict && tokenDomains(conflict).isEmpty)
+}
+
+@Test func hidingCarriedPortsCannotCreateNewTokenEvidence() throws {
+    let facts = ProgramFacts(["vocab_size": .integer(97)])
+    let ops = ["gather_nd": 2, "batch_matmul": 4]
+    let ids = ProgramTensor(shape: [1, 1], type: .int32)
+    let logits = ProgramTensor(shape: [1, 1, 97], type: .float16)
+    let wrong = ProgramTensor(shape: [1, 1, 96], type: .float16)
+    func confirm(
+        _ inputs: ProgramInterface.Ports, _ outputs: ProgramInterface.Ports,
+        observed: ProgramTensor
+    ) -> [String: ProgramIntegerInput] {
+        let model = ProgramInterface(functions: ["decode": .init(inputs: inputs, outputs: outputs)])
+        let proof = model.tokenDomains(facts: facts, operations: ops)["decode"] ?? [:]
+        return ProgramIntegerInput.confirmedTokens(
+            declared: proof, facts: facts, operations: ops, inputs: ["input_ids": ids],
+            outputs: ["logits": observed], complete: false)
+    }
+    #expect(confirm(["input_ids": ids], ["logits": logits], observed: logits)["input_ids"] != nil)
+    #expect(confirm(["input_ids": ids], ["logits": logits], observed: wrong).isEmpty)
+    #expect(confirm(["input_ids": ids, "tokens": ids], ["logits": logits], observed: logits).isEmpty)
+    #expect(confirm(["input_ids": ids], ["logits": logits, "lm_logits": wrong], observed: logits).isEmpty)
+}
