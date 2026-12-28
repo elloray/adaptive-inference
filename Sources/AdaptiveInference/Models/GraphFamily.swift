@@ -187,7 +187,8 @@ extension FamilyWorkload: ProgramSource {
             let asset = family.assets[spec.asset] else { throw AdmissionFailure.unavailable }
         return try ProgramProbe(
             program: call.program, key: key, observed: observed, sequence: nil,
-            function: call.entry, names: family.inputs, probes: probeRules, operations: asset.summary.operations)
+            function: call.entry, names: family.inputs, probes: probeRules, operations: asset.summary.operations,
+            singleEntry: asset.summary.entries.count == 1)
     }
 
     private struct Specialization: Hashable {

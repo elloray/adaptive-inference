@@ -13,6 +13,9 @@ public struct ProgramTrial: Codable, Sendable {
     public let rounds: Int
     public internal(set) var hasIntegerInputs: Bool?
     public internal(set) var dynamicOutputBytes: Int?
+    /// Safe generated ranges by qualified port, excluding any user
+    /// override or sample values. Nothing is learned from tensor contents.
+    public internal(set) var inferredIntegerInputs: [String: ProgramIntegerInput]?
 
     static func beats(_ candidate: [Double], _ control: [Double]) -> Bool {
         guard candidate.count >= 4, candidate.count == control.count,
@@ -247,6 +250,7 @@ actor ProgramSearch {
         return ProgramTrial(
             reference: baseline, selected: selected, mediansMS: medians, rejected: issues,
             preparationAndChecksMS: elapsed, minimumUses: uses, rounds: rounds,
-            hasIntegerInputs: probe.hasIntegerInputs, dynamicOutputBytes: probe.dynamicOutputBytes)
+            hasIntegerInputs: probe.hasIntegerInputs, dynamicOutputBytes: probe.dynamicOutputBytes,
+            inferredIntegerInputs: probe.inferredIntegerInputs.isEmpty ? nil : probe.inferredIntegerInputs)
     }
 }

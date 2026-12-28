@@ -43,6 +43,7 @@ struct ProgramProbe: Sendable {
     private let ports: [Port]
     let response: ProgramResponse
     let hasIntegerInputs: Bool
+    let inferredIntegerInputs: [String: ProgramIntegerInput]
     let dynamicOutputBytes: Int
     let workingBytes: Int
 
@@ -55,18 +56,19 @@ struct ProgramProbe: Sendable {
         try self.init(
             program: model.stateOwner(), key: key, observed: observed, sequence: sequence ?? model.sequenceContract,
             function: entry, names: entry == model.composedEntry ? inputs.sorted() : inputs,
-            probes: model.probeRules, operations: model.summary.operations)
+            probes: model.probeRules, operations: model.summary.operations,
+            singleEntry: model.summary.entries.count == 1)
     }
 
     init(
         program: Program, key: RequestClass, observed: ProgramResponse?, sequence: SequenceSession.Contract?,
-        function: String, names: [String], probes: ProgramProbes, operations: [String: Int]
+        function: String, names: [String], probes: ProgramProbes, operations: [String: Int], singleEntry: Bool
     ) throws {
         let dimensions = key.shape
         guard dimensions.count <= 4096, (0...32).contains(key.expectedSteps) else {
             throw AdmissionFailure.unavailable
         }
-        let binary = ProgramProbes.permitsBinaryData(operations)
+        var evidence = [String: ProgramIntegerInput]()
         var offset = 0, remaining = ProgramResponse.maximumElements
         var ports = [Port](), outputs = [String: ProgramTensor]()
         var prompt = [String: [Int]]()
@@ -98,20 +100,7 @@ struct ProgramProbe: Sendable {
             }
             let shapes = inputs.mapValues(\.shape)
             if step == nil { prompt = shapes }
-            for input in names {
-                guard let spec = inputs[input] else { throw AdmissionFailure.unavailable }
-                let pattern: IntegerPattern?
-                if let rule = probes.rule(entry: name, input: input, step: step) {
-                    pattern = try rule.resolve(shape: spec.shape, inputs: shapes, prompt: prompt, step: step)
-                } else if spec.type == .float32 || spec.type == .float16 {
-                    pattern = nil
-                } else if binary {
-                    pattern = .range(0, 1)
-                } else {
-                    throw ProbeFailure.unknownIntegerDomain
-                }
-                ports.append(Port(key: prefix + input, spec: spec, pattern: pattern))
-            }
+            var visible = [String: ProgramTensor]()
             for output in d.outputNames where !hidden.contains(output) {
                 guard case .ndArray(let port) = d.outputDescriptor(of: output) else {
                     throw AdmissionFailure.unavailable
@@ -129,6 +118,26 @@ struct ProgramProbe: Sendable {
                 try charge(spec)
                 if port.hasDynamicShape { dynamicBytes += try spec.bytes }
                 outputs[key] = spec
+                visible[output] = spec
+            }
+            let complete = singleEntry && hidden.isEmpty && d.stateNames.isEmpty
+                && Set(names) == Set(d.inputNames) && Set(visible.keys) == Set(d.outputNames)
+            let inferred = try ProgramIntegerInput.infer(
+                operations: operations, inputs: inputs, outputs: visible, complete: complete)
+            for input in names {
+                guard let spec = inputs[input] else { throw AdmissionFailure.unavailable }
+                let pattern: IntegerPattern?
+                if let rule = probes.rule(entry: name, input: input, step: step) {
+                    pattern = try rule.resolve(shape: spec.shape, inputs: shapes, prompt: prompt, step: step)
+                } else if spec.type == .float32 || spec.type == .float16 {
+                    pattern = nil
+                } else if let proof = inferred[input] {
+                    pattern = proof.pattern
+                    evidence[prefix + input] = proof
+                } else {
+                    throw ProbeFailure.unknownIntegerDomain
+                }
+                ports.append(Port(key: prefix + input, spec: spec, pattern: pattern))
             }
         }
         if key.phase == NativeSequence.phase, let c = sequence {
@@ -155,6 +164,7 @@ struct ProgramProbe: Sendable {
         guard !outputs.isEmpty, outputs.count <= 512, offset == dimensions.count,
             observed == nil || observed?.ports == outputs else { throw ProbeFailure.unknownOutput }
         self.ports = ports
+        inferredIntegerInputs = evidence
         self.response = ProgramResponse(ports: outputs)
         hasIntegerInputs = ports.contains { $0.spec.type != .float32 && $0.spec.type != .float16 }
         dynamicOutputBytes = dynamicBytes

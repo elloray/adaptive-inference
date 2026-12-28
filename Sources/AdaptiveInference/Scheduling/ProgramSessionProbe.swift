@@ -315,7 +315,8 @@ extension ProgramSearch {
         let trial = ProgramTrial(
             reference: baseline.rawValue, selected: fresh?.preference.rawValue, mediansMS: totals, rejected: issues,
             preparationAndChecksMS: elapsed, minimumUses: minimum, rounds: rounds,
-            hasIntegerInputs: probe.hasIntegerInputs, dynamicOutputBytes: probe.dynamicOutputBytes)
+            hasIntegerInputs: probe.hasIntegerInputs, dynamicOutputBytes: probe.dynamicOutputBytes,
+            inferredIntegerInputs: probe.inferredIntegerInputs.isEmpty ? nil : probe.inferredIntegerInputs)
         return ProgramStreamPlan(
             trial: trial, frames: frames, fresh: fresh, bridge: link, rates: prices,
             growth: ProgramGrowth(frames.map(\.state)))

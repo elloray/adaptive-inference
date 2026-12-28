@@ -216,3 +216,66 @@ import Testing
     #expect(ledger.read(key(32))?.probeFrames == nil)
     #expect(ledger.read(key(64)) == nil)
 }
+
+@Test func directLookupsInferSeparateLanesAndRespectIntegerWidth() throws {
+    func proof(_ table: [Int], _ dtype: NDArray.ScalarType, depth: Int) throws -> ProgramIntegerInput {
+        let inputs = [
+            "bias": ProgramTensor(shape: [4, depth], type: dtype),
+            "tokens": ProgramTensor(shape: table, type: .float16),
+        ]
+        let result = ProgramTensor(shape: [4] + Array(table.dropFirst(depth)), type: .float16)
+        let evidence = try ProgramIntegerInput.infer(
+            operations: ["gather_nd": 1], inputs: inputs, outputs: ["y": result], complete: true)
+        return try #require(evidence["bias"])
+    }
+    let a = try proof([5, 37, 8], .int32, depth: 2)
+    #expect(a.basis == .gatherND)
+    #expect(a.ranges.map(\.upper) == [4, 36])
+    var seed: UInt64 = 31
+    let ids = try a.pattern.tensor(Int32.self, shape: [4, 2], seed: &seed).values(Int32.self)
+    #expect(ids.enumerated().allSatisfy { i, value in value >= 0 && value < (i.isMultiple(of: 2) ? 5 : 37) })
+    let b = try proof([2, 1, 8], .uint16, depth: 2)
+    #expect(b.ranges.map(\.upper) == [1, 0])
+    let c = try proof([1000, 3], .int8, depth: 1)
+    #expect(c.ranges.map(\.upper) == [127])
+    let d = try proof([1000, 3], .uint8, depth: 1)
+    #expect(d.ranges.map(\.upper) == [255])
+}
+
+@Test func controlProofUsesShapeEquationsOnlyForAnUnambiguousABI() throws {
+    func inferred(
+        _ operations: [String: Int], _ data: [Int], _ control: [Int], _ result: [Int],
+        complete: Bool = true, type: NDArray.ScalarType = .int32
+    ) throws -> ProgramIntegerInput? {
+        try ProgramIntegerInput.infer(
+            operations: operations,
+            inputs: ["x": .init(shape: data, type: .float32), "y": .init(shape: control, type: type)],
+            outputs: ["out": .init(shape: result, type: .float32)], complete: complete)["y"]
+    }
+    let reshape = try inferred(["reshape": 1], [4, 6], [3], [2, 4, 3])
+    #expect(reshape?.ranges.map(\.lower) == [2, 4, 3])
+    let broadcast = try inferred(["broadcast_to": 1], [1, 7], [3], [2, 9, 7], type: .uint32)
+    #expect(broadcast?.ranges.map(\.upper) == [2, 9, 7])
+    let axes = try inferred(["transpose": 1], [9, 3, 5], [3], [3, 5, 9])
+    #expect(axes?.ranges.map(\.lower) == [1, 2, 0])
+    let tile = try inferred(["tile": 1], [2, 3], [2], [8, 6], type: .uint16)
+    #expect(tile?.ranges.map(\.lower) == [4, 2])
+    let insert = try inferred(["expand_dims": 1], [3, 5], [2], [1, 3, 1, 5])
+    #expect(insert?.ranges.map(\.upper) == [0, 2])
+    let along = try inferred(["gather_along_axis": 1, "const": 1], [9, 6], [4, 6], [4, 6])
+    #expect(along?.ranges.map(\.upper) == [5])
+    #expect(try inferred(["transpose": 1], [3, 3, 5], [3], [3, 5, 3]) == nil)
+    #expect(try inferred(["reshape": 1], [4, 6], [2], [3, 7]) == nil)
+    #expect(try inferred(["reshape": 1], [4, 64], [1], [256], type: .uint8) == nil)
+    #expect(try inferred(["tile": 1], [2, 3], [2], [8, 5]) == nil)
+    #expect(try inferred(["broadcast_to": 1], [2, 5], [2], [7, 5]) == nil)
+    #expect(try inferred(["gather_nd": 1], [8, 4], [3, 1], [3, 4], complete: false) == nil)
+    for ops in [
+        ["gather_nd": 1, "const": 1], ["gather_nd": 1, "add": 1], ["gather_nd": 2],
+        ["scatter_nd": 1], ["slice_update": 1], ["unknown": 1],
+    ] {
+        #expect(try inferred(ops, [8, 4], [3, 1], [3, 4]) == nil)
+    }
+    let pointwise = try inferred(["broadcasting_add": 1, "equal": 1], [8], [8], [8], complete: false)
+    #expect(pointwise?.basis == .data)
+}

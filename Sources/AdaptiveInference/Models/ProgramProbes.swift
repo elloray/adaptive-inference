@@ -71,12 +71,17 @@ public struct ProgramProbes: Sendable {
         return data
     }
 
-    /// Without a declared domain, only value-independent pointwise
-    /// arithmetic admits generated 0/1 data. In particular there is no
-    /// fallback for gathers, scatters, slices, shape programs or division.
+    /// No operation in this set can use a public integer as an index,
+    /// axis, extent, denominator, shift amount or other control.
     static func permitsBinaryData(_ operations: [String: Int]) -> Bool {
-        let safe: Set<String> = ["const", "identity", "add", "sub", "mul", "maximum", "minimum", "relu", "cast"]
-        return !operations.isEmpty && Set(operations.keys).isSubset(of: safe)
+        let safe: Set<String> = [
+            "const", "identity", "get_shape", "add", "sub", "mul", "maximum", "minimum", "relu", "cast",
+            "equal", "not_equal", "less", "greater", "where", "batch_matmul", "matmul",
+            "broadcasting_add", "broadcasting_sub", "broadcasting_mul", "broadcasting_maximum",
+            "broadcasting_minimum", "broadcasting_equal", "broadcasting_not_equal", "broadcasting_less",
+            "broadcasting_greater", "broadcasting_where", "broadcasting_batch_matmul",
+        ]
+        return !operations.isEmpty && operations.values.allSatisfy { $0 > 0 } && Set(operations.keys).isSubset(of: safe)
     }
 }
 
@@ -217,6 +222,7 @@ extension ProgramProbes.Rule: Decodable {
 }
 
 enum IntegerPattern: Sendable {
+    case components([IntegerDomain])
     case range(Int64, Int64)
     case coordinate(Int64, Int, Int)
     case vector([Int64])
@@ -229,6 +235,10 @@ enum IntegerPattern: Sendable {
     ) throws -> NDArray {
         let count = try product(shape)
         switch self {
+        case .components(let ranges):
+            guard !ranges.isEmpty, ranges.count == 1 || ranges.count == shape.last,
+                ranges.allSatisfy({ $0.lower <= $0.upper && T(exactly: $0.lower) != nil && T(exactly: $0.upper) != nil })
+            else { throw AdaptiveError("inferred controls exceed shape or dtype") }
         case .range(let lower, let upper):
             guard lower <= upper, T(exactly: lower) != nil, T(exactly: upper) != nil else {
                 throw AdaptiveError("probe interval exceeds tensor type")
@@ -238,18 +248,24 @@ enum IntegerPattern: Sendable {
         case .coordinate(_, let n, let stride), .hot(let n, let stride, _), .mask(let n, let stride, _, _, _):
             guard n > 0, stride > 0 else { throw AdaptiveError("invalid probe axis extent") }
         }
+        func draw(_ lower: Int64, _ upper: Int64, _ state: inout UInt64) -> Int64 {
+            let width = UInt64(bitPattern: upper &- lower) &+ 1
+            state = state &* 6_364_136_223_846_793_005 &+ 1
+            let random = state ^ (state >> 33)
+            let offset = width == 0 ? random : random % width
+            return lower &+ Int64(bitPattern: offset)
+        }
         var values = [T]()
         values.reserveCapacity(count)
         for index in 0..<count {
             if index.isMultiple(of: 4096) { try Task.checkCancellation() }
             let value: Int64
             switch self {
+            case .components(let ranges):
+                let component = ranges[index % ranges.count]
+                value = draw(component.lower, component.upper, &seed)
             case .range(let lower, let upper):
-                let width = UInt64(bitPattern: upper &- lower) &+ 1
-                seed = seed &* 6_364_136_223_846_793_005 &+ 1
-                let random = seed ^ (seed >> 33)
-                let offset = width == 0 ? random : random % width
-                value = lower &+ Int64(bitPattern: offset)
+                value = draw(lower, upper, &seed)
             case .coordinate(let start, let n, let stride):
                 value = start + Int64(index / stride % n)
             case .vector(let array): value = array[index]
