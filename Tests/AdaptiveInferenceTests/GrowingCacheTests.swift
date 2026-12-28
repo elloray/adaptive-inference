@@ -19,6 +19,12 @@ func growingAttentionKeepsEveryTokenAcrossTwoPreferenceChanges() async throws {
     #expect(contract.stateShapes.isEmpty && contract.links.count == 2)
     let automatic = try handle.stream()
     let reference = try engine.model.stateOwner()
+    // Compare the author's mapping with the one recovered from the actual
+    // loaded descriptors alone, independently of adaptive.sequence.
+    let surface = try #require(reference.interface)
+    let recovered = try ProgramFeedback.infer(surface)
+    #expect(recovered.contract.links == contract.links)
+    #expect(recovered.contract.prefill == contract.prefill && recovered.contract.decode == contract.decode)
     let cpu = try await store.open(asset, preference: .cpu).program
     let pool = engine.model.stateBudget
     let switched = try SequenceSession(program: reference, contract: contract, stateBudget: pool)
@@ -83,4 +89,46 @@ func growingAttentionKeepsEveryTokenAcrossTwoPreferenceChanges() async throws {
     try await automatic.reset()
     try await switched.reset()
     #expect(pool.reserved == 0)
+}
+
+/// Remove the declaration from a private copy. Exercise Adaptive.load,
+/// stream and closed requests rather than invoking the matcher directly.
+@Test(.enabled(if: configuration["ADAPTIVE_GROWING_MODEL"] != nil))
+func anonymousFeedbackRunsFromAnUnannotatedCopy() async throws {
+    let path = try #require(configuration["ADAPTIVE_GROWING_MODEL"])
+    let root = try folder()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appending(path: "implicit.aimodel")
+    let original = try Artifact.open(URL(fileURLWithPath: path))
+    try FileManager.default.copyItem(at: original.url, to: url)
+    _ = try Artifact.open(url, expectedDigest: original.digest)
+    var copy = try AIModelAsset(contentsOf: url)
+    try copy.updateMetadata { metadata in
+        _ = metadata.creatorDefinedMetadata.removeValue(forKey: "adaptive.sequence")
+    }
+    let artifact = try Artifact.open(url)
+    try original.verify()
+    #expect(try artifact.declaredSequence() == nil)
+    let model = try await Adaptive.load(
+        model: url, options: .init(plans: PlanDirectory(root), preference: .cpu, learning: .disabled))
+    #expect(model.programInference?.source == .feedback)
+    #expect(model.programInference?.links["b"] == .uniqueSignature)
+    #expect(model.sequenceContract?.links == ["a": "columns", "b": "rows"])
+    let first = try NDArray(Array(repeating: Float(1), count: 8), [1, 2, 4])
+    let token = try NDArray(Array(repeating: Float.zero, count: 4), [1, 1, 4])
+    let prompt = ["x": first], step = ["x": token]
+    let stream = try model.stream()
+    let initial = try await stream.prefill(prompt)
+    let answer = try await stream.decode(step)
+    let last = try await stream.decode(step)
+    // With zero queries the attention weights are uniform. Two prompt
+    // values equal 2 and every new value is zero.
+    let y = try NDArray(Array(repeating: Float(3), count: 8), [1, 2, 4])
+    let y1 = try NDArray(Array(repeating: Float(4) / 3, count: 4), [1, 1, 4])
+    let y2 = try NDArray(Array(repeating: Float(1), count: 4), [1, 1, 4])
+    #expect(try ProgramResponse.matches(initial, ["y": y]))
+    #expect(try ProgramResponse.matches(answer, ["y": y1]))
+    #expect(try ProgramResponse.matches(last, ["y": y2]))
+    let result = try await model.call(.recurrent(prefill: prompt, decode: [step, step]))
+    #expect(try ProgramResponse.matches(result.output, ["prefill/y": y, "decode/0/y": y1, "decode/1/y": y2]))
 }
