@@ -222,6 +222,38 @@ let result = try await engine.run(request)
   trusted power observations to optimize energy. Otherwise it reports the
   latency fallback or an unmeasured baseline.
 
+### Calibrating an unknown continuation length
+
+For an editable graph, include at least two `sequence` calibration batches
+with the same prompt shape and different **positive** continuation lengths.
+Each batch still needs separate timed and qualification inputs. The ordinary
+calibration first evaluates each exact length independently. If a candidate
+and the host both pass at every length, Adaptive measures a separate
+`open-sequence` class for this prompt shape. This optional pass can add
+calibration time at model preparation. It never runs inside `decode`.
+
+The pass uses the original examples in order, binds one public continuation
+row at a time, and waits for each output without client think time. It
+measures complete service time across this mix of requests. The compiler
+receives only the prompt shape and uses the same growing state policy as
+the open session. Each public row is checked against the untiled reference.
+Recomputing from retained application inputs is excluded. To bound object
+counts, the optional pass skips mixes exceeding 65,536 continuation input
+and output tensor objects. A model with no eligible mix keeps its exact
+classes. A prefill-only plan cannot authorize an open decode.
+
+Inspect `session.status?.decision.continuationMix` or
+`await stream.graphStatus?.decision.continuationMix` for the participating
+lengths and the number of examples in each split. The cost describes this
+measured population. It cannot predict the final length of an individual
+request. The stored plan contains counts and class identifiers, without
+token values. A missing mix or a route that failed a source class cannot
+authorize an open-stream choice. A hard capacity that prevents one of
+the measured continuations falls back to the host for that session only.
+Bounded sessions with `expectedSteps` keep
+using their exact class. Opaque native sessions expose `stream.preference`
+and stay pinned to a single loaded model.
+
 ## Device residence
 
 The CPU route uses Accelerate and paged state. Depending on the operations

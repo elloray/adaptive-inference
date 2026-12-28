@@ -37,6 +37,7 @@ public actor SequenceSession {
     private let stateBudget: MemoryBudget?
     private let zeroInputs: [String: NDArrayDescriptor]
     public nonisolated let stateBytes: Int
+    public nonisolated let preference: Preference
     private var reservation: MemoryBudget.Reservation?
     public nonisolated let contract: Contract
     private var native: ProgramState?
@@ -117,6 +118,7 @@ public actor SequenceSession {
         self.zeroInputs = zeroInputs
         self.stateBytes = extent
         self.program = program
+        self.preference = program.preference
         self.stateBudget = stateBudget
         self.contract = contract
     }

@@ -65,7 +65,10 @@ For Core AI entry pairs with explicit feedback, use a stream or a closed
 recurrent request directly. The CLI `run` accepts an omitted `entry` in
 the same cases. Calibration sample files still name the exact entry.
 
-Each `stream()` creates a separate history. Copying an existing handle
+Each `stream()` creates a separate history. For editable graphs, the
+[interactive plan](STREAMING.md#calibrating-an-unknown-continuation-length)
+is visible in `await stream.graphStatus?.decision`. Opaque streams expose
+their pinned `stream.preference`. Copying an existing handle
 shares that history. Calls use the same named input and output types
 across editable graphs, Core ML and Core AI. A stream pins the state
 owner and accepts only public inputs. For explicit control over an

@@ -138,7 +138,7 @@ public struct EditableModel: Workload {
         parameterBytes = program.weights.values.reduce(0) { $0 + $1.elements.count * 4 }
         self.graph = model
         identity = try PlanIdentity(
-            model: digest, revision: format + "/" + model.identity.revision,
+            model: digest, revision: format + "/" + model.identity.revision + (stream == nil ? "" : "/interactive-1"),
             routes: routes, hardware: model.identity.hardware)
     }
 

@@ -79,6 +79,23 @@ public struct TensorStream: Sendable {
         }
     }
 
+    /// Editable graph sessions report measured decisions and logical
+    /// residency. Opaque native sessions expose a pinned preference instead.
+    public var graphStatus: GraphSession.Status? {
+        get async {
+            guard case .editable(let stream, _) = owner else { return nil }
+            return await stream.status
+        }
+    }
+
+    public var preference: Preference? {
+        switch owner {
+        case .editable: return nil
+        case .program(let stream): return stream.preference
+        case .coreML(let stream): return stream.preference
+        }
+    }
+
     public func prefill(_ inputs: [String: NDArray]) async throws -> [String: NDArray] {
         switch owner {
         case .editable(let stream, let name): return [name: try await stream.prefill(inputs)]

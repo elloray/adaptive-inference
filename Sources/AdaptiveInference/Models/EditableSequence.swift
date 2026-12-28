@@ -53,7 +53,7 @@ extension TensorProgram {
 }
 
 extension EditableModel {
-    private func ports(_ input: FunctionInput) throws -> ([String: NDArray], [String: NDArray]?) {
+    func ports(_ input: FunctionInput) throws -> ([String: NDArray], [String: NDArray]?) {
         let count = program.inputs.count
         guard input.entry == StreamCompiler.phase, input.tensors.count == count || input.tensors.count == 2 * count
         else { throw AdaptiveError("expected prompt and optional continuation inputs") }

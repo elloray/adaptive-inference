@@ -234,6 +234,7 @@ public actor Engine<Model: Workload> {
     /// preparation may fail over before dispatch. No user operation runs here.
     private func select<Binding: Sendable>(
         _ request: RequestClass, goal: Goal, live: Resources, candidates: Set<String>,
+        referenceReason: String? = nil,
         prepare: @Sendable (String) async throws -> Binding
     ) async throws -> (Decision, Binding, [String: String]) {
         let decision: Decision
@@ -264,7 +265,7 @@ public actor Engine<Model: Workload> {
             while true {
                 let proposal = try scheduler.propose(
                     request, goal: goal, resources: live, resident: resident, allowed: allowed,
-                    expectedUses: expectedUses)
+                    expectedUses: expectedUses, referenceReason: referenceReason)
                 let candidate = proposal.decision
                 do {
                     let binding = try await prepare(candidate.route)
@@ -426,12 +427,19 @@ extension Engine where Model == EditableModel {
         guard requested != nil || key.phase == StreamCompiler.openPhase else {
             throw AdmissionFailure.unavailable
         }
+        let fallback = key.phase == StreamCompiler.openPhase
+            ? scheduler.continuationFallback(
+                for: key, sourcePhase: StreamCompiler.phase,
+                maximumSteps: (requested ?? compiler.maxRows) - key.shape[0])
+            : nil
         // Filter on the minimum useful horizon. Each concrete placement
         // computes its own initial reservation after charging the workspace.
         let capacity = requested ?? (key.shape[0] + 1)
         let candidates = compiler.available(key, capacity: capacity, interactive: true)
         guard !candidates.isEmpty else { throw AdmissionFailure.insufficientMemory }
-        return try await select(key, goal: override ?? goal, live: live, candidates: candidates) { id in
+        return try await select(
+            key, goal: override ?? goal, live: live, candidates: candidates, referenceReason: fallback
+        ) { id in
             let binding = try await compiler.bind(
                 key, route: id, capacity: capacity, resources: live, allowGrowth: requested == nil)
             return try binding.makeState()

@@ -164,16 +164,30 @@ public struct Calibration: Codable, Sendable {
         }
     }
 
+    /// One separately measured interactive mix. The source classes
+    /// identify the horizons, without recording any tensors or prompts.
+    public struct ContinuationMix: Codable, Equatable, Sendable {
+        public struct Bin: Codable, Equatable, Sendable {
+            public let source: RequestClass
+            public let examples: Int
+            public let qualification: Int
+        }
+        public let request: RequestClass
+        public let bins: [Bin]
+    }
+
     public let identity: PlanIdentity
     public let observations: [RequestMeasurement]
     public let failures: [String: String]
     public let rejections: [Rejection]?
+    public let continuationMixes: [ContinuationMix]?
     public let rounds: Int
     public let baseline: String
 
     public init(
         identity: PlanIdentity, observations: [RequestMeasurement], rounds: Int, baseline: String,
-        failures: [String: String] = [:], rejections: [Rejection] = []
+        failures: [String: String] = [:], rejections: [Rejection] = [],
+        continuationMixes: [ContinuationMix] = []
     ) throws {
         self.identity = identity
         self.observations = observations
@@ -181,6 +195,7 @@ public struct Calibration: Codable, Sendable {
         self.baseline = baseline
         self.failures = failures
         self.rejections = rejections.isEmpty ? nil : rejections
+        self.continuationMixes = continuationMixes.isEmpty ? nil : continuationMixes
         try validate()
     }
 
@@ -225,6 +240,22 @@ public struct Calibration: Codable, Sendable {
                         && group.allSatisfy { $0.meanUnits == units[0] }, "inconsistent reference work")
             } else {
                 try require(group.allSatisfy { $0.meanUnits == nil }, "missing reference work")
+            }
+        }
+        if let mixes = continuationMixes {
+            let eligible = matched
+            var seen = Set<RequestClass>()
+            for mix in mixes {
+                guard seen.insert(mix.request).inserted, mix.request.expectedSteps == 0,
+                    let targets = eligible[mix.request], targets[baseline] != nil,
+                    mix.bins.count >= 2, Set(mix.bins.map { $0.source.expectedSteps }).count == mix.bins.count
+                else { throw AdaptiveError("invalid interactive calibration mix") }
+                for bin in mix.bins {
+                    guard bin.source.shape == mix.request.shape, bin.source.expectedSteps > 0,
+                        bin.examples > 0, bin.qualification > 0, let source = eligible[bin.source],
+                        targets.keys.allSatisfy({ source[$0] != nil })
+                    else { throw AdaptiveError("missing qualified continuation coverage") }
+                }
             }
         }
     }
@@ -288,6 +319,8 @@ public struct Decision: Codable, Sendable {
     /// Paired comparisons from calibration, separate from the final
     /// online choice. Absent for unmeasured, pinned and non-graph calls.
     public internal(set) var graph: GraphDecision? = nil
+    /// Estimated cost covers this sample distribution, not a known future length.
+    public internal(set) var continuationMix: Calibration.ContinuationMix? = nil
 
     /// The cost actually used to rank routes. Nil for an unmeasured reference
     /// or an explicit route. Also works on receipts from earlier versions.

@@ -138,7 +138,7 @@ extension LoadOptions {
             table = try Calibration(
                 identity: identity, observations: measured.observations, rounds: measured.rounds,
                 baseline: baseline, failures: measured.failures.mapValues { _ in "candidate unavailable" },
-                rejections: rejections)
+                rejections: rejections, continuationMixes: measured.continuationMixes ?? [])
         } catch is CancellationError { throw CancellationError() } catch {
             try Task.checkCancellation()
             return Enrollment(.calibrationFailed)

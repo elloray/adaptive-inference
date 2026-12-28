@@ -67,6 +67,7 @@ public struct Scheduler: Sendable {
     public let baseline: String
     public let adaptive: Bool
     private var measurements: [RequestClass: [String: Candidate]] = [:]
+    private var continuationMixes = [RequestClass: Calibration.ContinuationMix]()
     private var blocked = Set<String>()
     private var history: [Key: History] = [:]
     private let graphExecutions: [String: GraphExecution]
@@ -148,6 +149,7 @@ public struct Scheduler: Sendable {
             try plan.validate()
             try require(plan.identity == identity && plan.baseline == baseline, "stale calibration")
             blocked = Set(plan.failures.keys)
+            for mix in plan.continuationMixes ?? [] { continuationMixes[mix.request] = mix }
             measurements = plan.matched.mapValues { $0.mapValues(Candidate.init) }
             if adaptive && measurements.count > 1 {
                 let phases = Dictionary(grouping: measurements.keys, by: \.phase)
@@ -155,6 +157,21 @@ public struct Scheduler: Sendable {
                 placements = Dictionary(uniqueKeysWithValues: identity.routes.map { ($0.id, Placement($0)) })
             }
         }
+    }
+
+    /// One capped session may exclude longer samples without invalidating
+    /// the measured distribution for other sessions sharing this scheduler.
+    func continuationFallback(
+        for request: RequestClass, sourcePhase: String, maximumSteps: Int
+    ) -> String? {
+        guard measurements[request] != nil else { return nil }
+        guard let mix = continuationMixes[request], mix.bins.allSatisfy({ $0.source.phase == sourcePhase }) else {
+            return "no qualified continuation mix"
+        }
+        guard mix.bins.allSatisfy({ $0.source.expectedSteps <= maximumSteps }) else {
+            return "continuation mix exceeds session capacity"
+        }
+        return nil
     }
 
     public mutating func exclude(_ route: String) { blocked.insert(route) }
@@ -191,7 +208,7 @@ public struct Scheduler: Sendable {
     mutating func propose(
         _ request: RequestClass, goal: Goal,
         resources: Resources = .current(), resident: Set<String> = [],
-        allowed: Set<String>? = nil, expectedUses: Int = 1
+        allowed: Set<String>? = nil, expectedUses: Int = 1, referenceReason: String? = nil
     ) throws -> Proposal {
         try require(expectedUses > 0, "invalid reuse estimate")
         let hw = identity.hardware
@@ -204,13 +221,14 @@ public struct Scheduler: Sendable {
                         && resources.thermal < 2))
         }
         let powerChanged = hw.powerSource != resources.powerSource || hw.lowPower != resources.lowPower
-        guard let groups = measurements[request], !powerChanged else {
+        guard let groups = measurements[request], !powerChanged, referenceReason == nil else {
             guard feasible.contains(where: { $0.id == baseline }) else {
                 throw AdaptiveError("no safe fallback")
             }
             // Unseen shapes may be unbounded. Only retain feedback for known classes.
-            let update = measurements[request] == nil ? nil : History(route: baseline, objective: nil)
-            let reason = powerChanged ? "power conditions changed" : fallbackReason
+            let update = measurements[request] == nil || referenceReason != nil
+                ? nil : History(route: baseline, objective: nil)
+            let reason = powerChanged ? "power conditions changed" : (referenceReason ?? fallbackReason)
             let decision = Decision(
                 route: baseline, requested: goal, objective: .performance, calibrated: false,
                 reason: goal == .performance ? reason : "power uncalibrated, reference only. " + reason,
@@ -382,6 +400,7 @@ public struct Scheduler: Sendable {
         if let screen, let execution = graphExecutions[pick.name] {
             decision.graph = screen.receipt(for: execution)
         }
+        decision.continuationMix = continuationMixes[request]
         return Proposal(decision: decision, key: key, prior: prior, update: update)
     }
 

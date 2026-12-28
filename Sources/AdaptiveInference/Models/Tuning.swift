@@ -81,7 +81,8 @@ public extension Adaptive {
         _ model: EditableModel, samples: TuningInputs, power: Calibrator.Meter?
     ) async throws -> Calibration {
         guard case .graph(let sets) = samples else { throw AdaptiveError("expected graph samples") }
-        return try await Calibrator.fit(model, sets: sets, power: power, equivalent: model.equivalent)
+        let closed = try await Calibrator.fit(model, sets: sets, power: power, equivalent: model.equivalent)
+        return try await OpenStreamCalibration.enrich(closed, model: model, sets: sets, power: power)
     }
 
     internal static func tune(
