@@ -141,8 +141,11 @@ reference. Visible graphs can then use the [cold-start policy](docs/EDITABLE.md#
 state residency, phase-specific transfers and synchronization. For eligible
 [Core AI functions and families](docs/STREAMING.md#program-selection-without-samples),
 repeated calls can trigger a bounded comparison on generated inputs. The
-engine can use observed output dimensions and [declared integer domains](docs/STREAMING.md#providing-safe-input-domains)
-without replaying application data. These checks can delay the triggering call. Disabled
+engine can derive [safe integer inputs](docs/STREAMING.md#providing-safe-input-domains)
+from supported public signatures and observed dimensions without replaying
+application data. [Growing feedback](docs/STREAMING.md#bounded-dynamic-state)
+binds to actual prompt outputs and can move between qualified preferences.
+These checks can delay the triggering call. Disabled
 learning skips these checks and automatic calibration.
 Recording real requests requires explicit application opt-in. The CLI
 never records requests for learning. An application can also supply its

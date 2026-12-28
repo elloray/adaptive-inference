@@ -79,8 +79,12 @@ functions, the engine can resolve each call from a unique input signature
 and matching native state. The first state estimate then appears after
 prefill. Use `nativeSession(startingAt:)` with named calls or supply a
 [sequence contract](STREAMING.md#opaque-core-ai-assets) for ambiguous inputs.
-[Dynamic state slots](STREAMING.md#bounded-dynamic-state) need a concrete shape
-provided by another descriptor or a `stateShapes` declaration.
+[Output-backed dynamic slots](STREAMING.md#bounded-dynamic-state) bind from
+prefill and may grow during decode. Inspect `stream.dynamicStateShapes` and
+`await stream.stateCost` after a completed call. The same shapes are available
+on `SequenceSession`. A positive `stateCost.unresolvedSlots` means the
+reported storage is a lower bound. An explicit `stateShapes` entry pins a slot. Native
+mutable buffers still require a concrete descriptor or declaration.
 Core ML keeps its own model-bound `MLState`.
 
 Read `await stream.programStatus` for a [dynamic Core AI stream](STREAMING.md#changing-the-owner-of-a-core-ai-session).
@@ -202,12 +206,18 @@ alternatives outside the ranking. A cold recommendation never establishes
 a measured latency, energy saving or device assignment.
 For a [Core AI comparison](STREAMING.md#program-selection-without-samples),
 `decision.programTrial` records synthetic timings, exclusions, integer input
-use, observed dynamic output bytes and the minimum reuse count. Check
+use, observed dynamic output bytes and the minimum reuse count.
+`inferredIntegerInputs` maps generated ports to a basis and safe inclusive
+ranges. Explicit rules are omitted. For an editable graph, `indexRanges`
+instead describes the accepted external integers before input packing. Check
 `decision.route` to see whether the candidate actually ran.
 A generation receipt identifies the starting route. Follow `decision.transfers`
 in order for completed moves. `Generation.continuation` and the graph session's
 `status?.continuation` describe the latest priced transfer, including a declined
-one. Only `movedMS` on a completed move records a transfer duration.
+one. `logicalBytes` describes the current copy and `projectedBytes` the
+state used to forecast later work. Editable handoffs report `sourceCapacity`
+and the committed `targetCapacity`. Only `movedMS` on a completed move
+records a transfer duration.
 `collecting` keeps the reference active. `deferred` indicates resource pressure
 or an unavailable store or lock. `invalidSamples`, `calibrationFailed` and
 `installFailed` distinguish setup failures. Failed explicit plans throw.

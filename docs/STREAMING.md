@@ -327,8 +327,12 @@ application sample collection keep their existing behavior.
   User pauses and shared text output work do not count. A first comparison
   requires at least six predicted remaining steps and 2 ms of predicted
   work. Up to four attempts per engine can run synchronously. Two generated
-  prefixes exercise ten steps each, moving to private Metal after three
-  and back to the CPU after eight. Check each row against full host
+  prefixes exercise ten steps each. The private CPU session starts with
+  room for three decode rows. At that boundary move directly to Metal
+  with room through row eight and then back to the CPU through row ten.
+  A saturated window can admit a larger logical capacity for the same
+  bytes. The live application allocation need not have ten spare rows.
+  Check each row against full host
   execution with relative L2 below 0.005. For text, check full-prefix logits
   and require exact greedy IDs. Small budgets, incompatible schemas, failed
   checks and resource pressure can prevent exploration.
@@ -349,6 +353,15 @@ application sample collection keep their existing behavior.
   cursor. Reserve both owners and staging together, then publish only after
   the fence. A failed transfer leaves the source usable. Failed writes are
   never replayed. A cursor alone needs no transfer.
+- **Growing at a handoff.** At a full boundary reconsider the owner before
+  growing locally. Keep at least the existing capacity and admit enough
+  space for the priced interval, capped by the session limit. The forecast
+  relies on at most one extra prompt tile beyond the current position when
+  more space is needed. Copy only occupied rows. Locate V by the destination
+  Metal capacity on upload and by the source Metal capacity on download.
+  A combined move increments `growths` if capacity increases. The copy
+  contributes to `migratedBytes` only. An unaffordable move falls back to
+  ordinary growth and can be reconsidered after backoff.
 - **Feedback.** A session may move out once and return once. A return or
   two successive outbound runs saving at most 3% after transfer suspend
   further outbound moves for that class. These comparisons use observed
@@ -358,8 +371,9 @@ application sample collection keep their existing behavior.
 `GraphSession.Status` reports the current route, `migrations`,
 `migratedBytes` and `migrationMS`. `Generation.transfers` lists completed
 moves in order. Each entry gives the target, completed decode steps,
-predicted remainder, logical bytes, estimated cost including
-`amortizedCheckMS`, estimated savings and actual `movedMS`. The latest
+predicted remainder, `logicalBytes` copied, `projectedBytes` used for
+the future read estimate, `sourceCapacity` and `targetCapacity`, estimated
+cost including `amortizedCheckMS`, estimated savings and actual `movedMS`. The latest
 priced proposal is available as `continuation` even if it did not move.
 `Generation.routingMS` includes checks and transfers inside the decode loop.
 End-to-end latency includes that work.
@@ -410,13 +424,39 @@ timings do not establish an application speedup or measure power.
 
 ### Providing safe input domains
 
-Floating inputs default to generated Float16 or Float32 data. An integer
-port can use 0/1 data automatically only if the entire operation inventory
-is limited to supported pointwise arithmetic, constants and casts. For
-other graphs supply a data-only `adaptive.probes` JSON string in the
-asset's creator metadata, or pass `LoadOptions(programProbes:)` to replace
-the metadata. Use the actual function and port names on the reference
-asset. The example values below apply only to a model with this contract.
+Floating probes support Float16, BFloat16 and Float32. An explicit integer
+control on a floating port must be exactly representable in that format.
+[Integer inference](../Sources/AdaptiveInference/Scheduling/ProgramIntegerInputs.swift)
+uses the public model summary and concrete request shapes. It needs no
+caller values. With a matching shape, a dynamic public output observed
+on the reference can complete the signature.
+
+| Evidence | Automatically generated controls |
+| --- | --- |
+| All operations treat integers only as data, including the supported comparisons and broadcast arithmetic | Values 0 and 1 |
+| A direct `gather_nd` with a public floating table | One nonnegative interval per trailing index coordinate, limited by the matching table dimension and integer dtype |
+| `gather_along_axis` with a single constant axis | The common nonnegative interval safe on every possible table axis |
+| `reshape` or `broadcast_to` | The verified output shape after checking the element count or broadcast rules |
+| `tile` | Positive integral ratios of output dimensions to input dimensions |
+| `transpose` or `expand_dims` | The unique permutation or inserted singleton positions when unambiguous |
+
+The structural rules below the first row require a complete, stateless
+single-function interface, two public inputs, one floating output of
+different shape from the floating input and a single operator. Only the
+listed axis constant is permitted. For example, a `[12, 4, 7]` table,
+`[5, 2]` indices and `[5, 7]` result give ranges `0...11` and `0...3`.
+A summary with a hidden table or additional arithmetic cannot prove those
+ranges. Adaptive never tries an out-of-range lookup to discover a boundary.
+`decision.programTrial?.inferredIntegerInputs` records the basis and
+inclusive safe subset per generated port. These limits apply only to
+synthetic inputs. [Editable index ranges](EDITABLE.md#indexed-inputs)
+are enforced at the model boundary.
+
+For other roles, provide a data-only `adaptive.probes` JSON string in
+the asset's creator metadata, or pass `LoadOptions(programProbes:)` to
+replace the metadata. Explicit rules take precedence for the named ports.
+Use the actual function and port names on the reference asset. The
+example values below apply only to a model with this contract.
 
 ```swift
 let probes = ProgramProbes(
@@ -464,8 +504,8 @@ comparison data. They never alter application inputs or choose a route.
 | `oneHot` | `axis`, `prompt`, `promptAxis` | One at the prompt extent plus step, zero elsewhere |
 | `prefixMask` | Same as `oneHot` plus `masked`, `appendCurrent` | Zero for old positions and optionally the last column for a separately appended current value, `masked` elsewhere |
 
-The importer cannot infer vocabulary sizes, permissible gather indices or
-the semantics of a mask. Use domains valid for the model. The generator
+A port name cannot establish a hidden vocabulary size, a valid position
+or the semantics of a mask. Use domains valid for the model. The generator
 checks shapes, references, arithmetic overflow and exact representability
 in the bound type, including integer-valued floating masks. Malformed
 metadata disables exploration. Unsupported classes use the reference.
@@ -478,8 +518,20 @@ contract or `model.nativeSession(startingAt:)`. The engine retains up to
 Reset, successful replacement, the sequence limit or release of a Core AI
 session closes a sample. Counts, times, function identities, shapes and
 types are enough to rebuild a synthetic prefix. The history never contains
-application tensors or private state. The first eight decode signatures
-can vary by step. A later unseen shape prevents further moves.
+application tensors or private state contents. The first eight decode
+signatures include the actual extents of output-backed state. Generated
+runs have to reproduce every stored extent on both preferences.
+An incompatible public result, changed rank or unexpected growth stops
+further moves.
+
+After three consistent increments, [growth forecasting](../Sources/AdaptiveInference/Scheduling/ProgramGrowth.swift)
+can extend a stable or linearly growing slot beyond the sampled steps.
+After four comparable decode calls a changing public input dimension may
+also follow the exact pre-step or post-step extent of a growing slot.
+Rank prefixes and all other dimensions must still match. This comparison
+never supplies a mask or position value. If later observations contradict
+the projection, keep the current owner. Record the last matching step
+to cap future forecasts for that class, without retaining a longer trace.
 
 After three comparable completions with continuation, at most four
 [stream comparisons](../Sources/AdaptiveInference/Scheduling/ProgramSessionProbe.swift)
@@ -499,9 +551,14 @@ from steady steps. A [transfer](../Sources/AdaptiveInference/State/ProgramTransf
 requires the same verified asset digest, matching state semantics and
 bounded, non-interleaved arrays with identical logical shapes and scalar
 types. The destination receives new native arrays, explicit feedback and
-retained bindings. Padding may differ. Reserve both owners, copy by logical
-strides and publish the new owner only after its next step completes.
-A failed copy leaves the old state intact. A failed submitted write is
+retained bindings. Copy BFloat16 storage without conversion. Widen it only
+for finite-value and relative-error checks. Sub-byte packed state is
+unsupported. Padding may differ. Price the outbound and return
+copies at their respective live lengths. Rebind the target to those
+extents and reserve both owners plus a grant for the first resumed dynamic
+update before copying. Reconcile the grant with the observed padded output.
+Copy by logical strides and publish the new owner only after its next step
+completes. A failed copy leaves the old state intact. A failed submitted write is
 never replayed. No driver-private cache or Core ML `MLState` is exported.
 
 During decode use the same remaining-length, recent-time, 15% headroom
@@ -539,7 +596,23 @@ small, existing `gated.aimodel` from the sequence experiment, with native
 `kv` and public `x`, `slot` and `mask` inputs. This test expects a fixed
 prompt and the gated decoder's appended-current convention. These names
 belong only to the fixture. The library has no dependency on its authoring
-tools. This source revision has not been built or benchmarked.
+tools.
+
+The optional [growing attention case](../Tests/AdaptiveInferenceTests/GrowingCacheTests.swift)
+uses a small asset with two different cache axes. It compares twelve
+successive outputs to an independent scalar calculation, exercises a CPU
+and system preference round trip, and changes the prompt length. To
+prepare only this fixture, use a fresh destination in an experiment
+environment with NumPy and Apple's Core AI authoring package.
+
+```sh
+python experiments/fixtures.py --growing-cache-only build/growing
+ADAPTIVE_GROWING_MODEL="$PWD/build/growing/growing.aimodel" \
+  swift test --filter growingAttentionKeepsEveryTokenAcrossTwoPreferenceChanges
+```
+
+These are source-level cases. This revision has not been built, run or
+benchmarked. A preference change does not establish physical device placement.
 
 ## Calibrating an unknown continuation length
 
@@ -773,14 +846,35 @@ for compatible programs and the limits on a change of owner.
 
 ### Bounded dynamic state
 
-Public input and output lengths can change from step to step. Each hidden
-slot must resolve to one concrete shape for the entire session. Adaptive
-intersects the fixed axes on the producer and consumer descriptors before
-allocating any state. For example, `[1, -1, 64]` and `[1, 128, -1]` resolve
-to `[1, 128, 64]`. If a dimension is still unknown, the model can include
-an optional `stateShapes` field in `adaptive.sequence`. Applications can
-provide the same field on `SequenceSession.Contract` or pass native shapes
-to `nativeSession(startingAt:stateShapes:)`.
+Public input and output lengths can change from step to step. Native
+mutable buffers require one shape throughout a session. Adaptive intersects
+the fixed axes on the producer and consumer descriptors before allocating
+these buffers. For example, `[1, -1, 64]` and `[1, 128, -1]` resolve to
+`[1, 128, 64]`. Provide a missing native shape in `adaptive.sequence.stateShapes`,
+`SequenceSession.Contract` or `nativeSession(startingAt:stateShapes:)`.
+
+For explicit `links`, omit `stateShapes` to let the first returned tensor
+bind unresolved dimensions. Each slot can keep its shape or grow on one
+axis. The first increase fixes that axis. Later growth on any other axis,
+shrinking, a changed rank or a changed scalar type fails the call.
+`retained` tensors bind once per prompt. A zero seed needs a resolvable
+input descriptor before the first call. Its size may differ from the
+output-backed cache. Replacing a prompt resolves the slots independently.
+
+```swift
+let stream = try model.stream()
+let result = try await stream.prefill(promptInputs)
+print(stream.dynamicStateShapes)
+let next = try await stream.decode(tokenInputs)
+print(stream.dynamicStateShapes, await stream.stateCost as Any)
+```
+
+Before prefill, state costs include only fixed storage. A positive
+`stateCost.unresolvedSlots` counts outstanding output-backed bindings.
+Treat the state and peak estimates for a fresh sequence as lower bounds
+while any slot is unresolved. The count drops to zero after binding and
+returns to its initial value on reset. An explicit shape such as the
+following pins the named feedback slot for the entire session.
 
 ```json
 {
@@ -799,9 +893,14 @@ matching static axes. A bound describes a particular model contract.
 Never infer capacity from an arbitrary input length. The SDK resolves
 supported non-interleaved dynamic descriptors, with at most 64 axes and
 a signed 32-bit byte limit per dynamically resolved tensor. Padded
-reservations count against the session budget. A changed feedback shape
-rejects the replacement prompt or invalidates a submitted decode.
-Unbounded or growing hidden slots require a different state protocol.
+reservations count against the session budget. Dynamic storage includes
+the larger of the two resolved descriptors and the returned view's addressed
+span. Old and next feedback coexist. A denial before submission leaves
+the previous step usable. A failed replacement leaves the old prompt
+intact. A failure after a submitted decode, including unexpectedly large
+growth, invalidates the session. Reset and prefill again. The framework
+cannot resize an opaque native mutable buffer in place or migrate hidden
+runtime allocations.
 
 ### Scheduled whole requests on declared assets
 

@@ -41,9 +41,9 @@ There is also a separate [fixed image contract](#fixed-size-images).
 
 | Operator | Supported semantics |
 | --- | --- |
-| [Gather](https://onnx.ai/onnx/operators/onnx__Gather.html) | Rank-two Float32 table, axis 0 or −2, with Int32 or Int64 indices of shape `[S]` or `[1,S]`. Supports the CPU and resident Metal lookup. |
+| [Gather](https://onnx.ai/onnx/operators/onnx__Gather.html) | Rank-two Float32 table, axis 0 or −2, with Int32 or Int64 indices of shape `[S]` or `[1,S]`. Input bounds follow the [index path](#indexed-inputs). Supports the CPU and resident Metal lookup. |
 | Constant, MatMul, Gemm | Dense Float32, bounded integer shape/axis constants, matrix on the right. Rank-two [Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html) supports finite alpha/beta, optional right transpose and scalar or channel bias. |
-| [Cast](https://onnx.ai/onnx/operators/onnx__Cast.html) | Constant Float16, BFloat16 or Float32 to Float32. |
+| [Cast](https://onnx.ai/onnx/operators/onnx__Cast.html) | Constant Float16, BFloat16 or Float32 to Float32. Signed index paths also accept Int32 and Int64 casts on the subset where they preserve the exact value. |
 | [DequantizeLinear](https://onnx.ai/onnx/operators/onnx__DequantizeLinear.html) | Constant Int8 or UInt8 to Float32 with positive Float32 scalar or per-axis scales. The optional zero point must have the source dtype and the scale shape. |
 | [Einsum](https://onnx.ai/onnx/operators/onnx__Einsum.html) | Explicit channel projection against one constant matrix, e.g. `bsi,oi->bso` or `...i,io->...o`. No contraction or permutation of the leading axes. |
 | Sum, Mean, [PRelu](https://onnx.ai/onnx/operators/onnx__PRelu.html) | Variadic addition or mean of synchronized runtime operands with channel broadcasting. PRelu takes a constant scalar or channel slope. |
@@ -123,15 +123,42 @@ its tables have at least three rows.
 {"entry":"forward","inputs":{"ids":{"dtype":"int64","shape":[1,3],"values":[0,2,1]}}}
 ```
 
-`inspect` lists the port's `indexType` and the exclusive upper bound in
-`editable.indexBounds`. For a table with N rows, indices in `[-N,N)` are
-valid. Negative indices count from the end of each table. Shared ID inputs
-must be valid for every reader. The Swift adapter checks the original integer
-values before packing them into one exact Float32 channel. Tables are limited
-to 2²⁴ rows and the model's parameter budget. A separate position input for
-rotary embedding belongs to the session. Index ports cannot be used as float
-features. Input IDs need no vocabulary, tokenizer, or language-model policy
-inside the graph executor.
+Read `editable.indexRanges` in `inspect` or `program.indexRanges` in Swift
+for the **inclusive** bounds on each caller input. `indexBounds` still gives
+the smallest packed table size. For an N-row table the packed interval is
+`[-N,N)`. Negative indices count from the end of each table.
+
+The importer follows each [Gather](https://onnx.ai/onnx/operators/onnx__Gather.html)
+index through Identity, signed [Cast](https://onnx.ai/onnx/operators/onnx__Cast.html),
+addition, [subtraction](https://onnx.ai/onnx/operators/onnx__Sub.html)
+and [multiplication](https://onnx.ai/onnx/operators/onnx__Mul.html)
+by a same-type scalar constant. Each step must preserve the exact integer
+value in its result type. For example, an Int64 ID cast to Int32 has to fit
+Int32 even when later arithmetic would cancel the high bits. Every lookup
+also constrains the original value.
+
+| Expression | Table rows | Accepted external ID |
+| --- | ---: | --- |
+| `code - 5` | 3 | `2...7` |
+| `code - 5` | 3 and 2 | `3...6` |
+| `2 * code + 1` | 3 | `-2...0` |
+| `1 - 2 * code` | 3 | `0...2` |
+
+The adapter checks the original integer before conversion to Float32.
+It computes the bounds with signed integer ceiling and floor division.
+Generated comparisons include both endpoints. The graph identity includes
+the constraints and the transforms.
+
+Readers may use different shifts. For example, looking up `code - 2` and
+`code` in a three-row table accepts `-1...2`. The public input remains one
+integer per row. The row IR packs a separate column for each distinct
+scale and offset and shares columns for identical expressions. Input slices
+feeding a lookup stay out of ANE regions that could round an ID. Zero scales,
+coefficients outside Int64, escaping aliases and empty intersections fail
+import. Inputs that would wrap or truncate are rejected before execution.
+Tables are limited to 2²⁴ rows and the model's parameter budget. A separate position input for rotary embedding
+belongs to the session. Index ports cannot be used as float features.
+No tokenizer or vocabulary declaration is needed.
 
 ## Fixed-size images
 
