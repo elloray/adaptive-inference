@@ -9,8 +9,8 @@ public enum GraphExecution: String, Codable, Sendable {
 
     static func functions(_ routes: [Route]) -> [String: Self] {
         Dictionary(uniqueKeysWithValues: routes.map { route -> (String, Self) in
-            if route.stages.count == 1 { return (route.id, .whole) }
-            let units = Set(route.stages.map(\.backend))
+            if route.stages.count == 1 && route.decodeStages == nil { return (route.id, .whole) }
+            let units = Set((route.stages + (route.decodeStages ?? [])).map(\.backend))
             return (route.id, units.count == 1 ? .staged : .mixed)
         })
     }

@@ -63,13 +63,16 @@ public struct FunctionInput: Sendable {
 
 public struct CoreWorkload: Workload {
     public let identity: PlanIdentity
-    public let baseline = Preference.system.rawValue
+    public let baseline: String
+    let stateBudget: MemoryBudget
     public let resident: Set<String>
     public var availableRoutes: Set<String> { resident }
     public var graphExecutions: [String: GraphExecution] {
         GraphExecution.functions(identity.routes)
     }
     public let summary: ProgramSummary
+    public let sequenceContract: SequenceSession.Contract?
+    private let declared: NativeSequence?
     private let handles: [String: Program]
     private let composedEntry: String?
     private let paths: [String: GraphPipeline]
@@ -95,12 +98,15 @@ public struct CoreWorkload: Workload {
     init(
         _ asset: Artifact, topology: ProgramTopology,
         preferences: Set<Preference>, optional: Set<Preference>, store: ProgramStore?,
-        certified: [RequestClass: Set<String>]?
+        certified: [RequestClass: Set<String>]?, stateBudget: MemoryBudget? = nil
     ) async throws {
         try asset.verify()
         try require(!preferences.isEmpty, "no model preferences")
         summary = asset.summary
-        try summary.checkStateless()
+        sequenceContract = topology.sequence
+        declared = try topology.sequence.map { try NativeSequence($0, entries: asset.summary.entries) }
+        baseline = topology.baseline.rawValue
+        self.stateBudget = try stateBudget ?? MemoryBudget(bytes: Resources.current().available / 2)
         identity = topology.identity
         self.certified = certified
         composedEntry = topology.entry
@@ -110,6 +116,7 @@ public struct CoreWorkload: Workload {
         let pool = try store ?? ProgramStore()
         for unit in preferences.sorted(by: { $0.rawValue < $1.rawValue }) {
             do {
+                try asset.summary.checkRecurrent(on: unit)
                 let pair = try await pool.open(asset, preference: unit)
                 programs[unit.rawValue] = pair.program
                 details[unit.rawValue] = pair.loading
@@ -138,7 +145,18 @@ public struct CoreWorkload: Workload {
         resident = Set(programs.keys).union(paths.keys)
     }
 
+    /// Stateless calibration cannot establish a safe handoff of mutable state.
+    /// Pin the default or explicitly loaded program for the entire session.
+    func stateOwner() throws -> Program {
+        if let program = handles[baseline] { return program }
+        guard handles.count == 1, let program = handles.values.first else {
+            throw AdaptiveError("ambiguous state owner, select a single Core AI preference")
+        }
+        return program
+    }
+
     public func classify(_ input: FunctionInput) throws -> RequestClass {
+        if let declared, input.entry.hasPrefix(NativeSequence.prefix) { return try declared.classify(input) }
         guard let entry = summary.entries.first(where: { $0.name == input.entry }), entry.states.isEmpty,
             Set(entry.inputs) == Set(input.tensors.keys)
         else {
@@ -158,14 +176,52 @@ public struct CoreWorkload: Workload {
     }
 
     public func available(for request: RequestClass) async -> Set<String> {
+        if let declared, request.phase == NativeSequence.phase {
+            return Set(handles.compactMap { id, program in
+                declared.accepts(request, program: program) ? id : nil
+            })
+        }
+        guard request.phase.hasPrefix("function/") else { return [] }
         let entry = String(request.phase.dropFirst("function/".count))
+        guard summary.entries.contains(where: { $0.name == entry && $0.states.isEmpty }) else { return [] }
         return resident.filter { id in
             if let path = paths[id] { return accepts(path, id: id, request: request) }
-            return handles[id]?.descriptors[entry] != nil
+            return handles[id]?.descriptors[entry]?.stateNames.isEmpty == true
+        }
+    }
+
+    public func admit(_ request: RequestClass, route: String, resources: Resources) async throws {
+        if request.phase == NativeSequence.phase {
+            guard let declared, let program = handles[route] else { throw AdmissionFailure.unavailable }
+            try declared.admit(request, program: program, budget: stateBudget, resources: resources)
+        }
+    }
+
+    public func bind(_ request: RequestClass, route: String, resources: Resources) async throws
+        -> BoundRoute<FunctionInput, [String: NDArray]>
+    {
+        try await admit(request, route: route, resources: resources)
+        if request.phase == NativeSequence.phase {
+            guard let declared, let program = handles[route] else { throw AdmissionFailure.unavailable }
+            return BoundRoute { input in
+                try await declared.execute(input, on: program, budget: self.stateBudget, expected: request)
+            }
+        }
+        return BoundRoute { input in
+            guard !input.entry.hasPrefix(NativeSequence.prefix) || self.declared == nil else {
+                throw AdaptiveError("expected a single-function request")
+            }
+            return try await self.execute(input, route: route)
         }
     }
 
     public func execute(_ input: FunctionInput, route: String) async throws -> [String: NDArray] {
+        if let declared, input.entry.hasPrefix(NativeSequence.prefix) {
+            guard let program = handles[route] else { throw AdmissionFailure.unavailable }
+            let request = try declared.classify(input)
+            try declared.admit(request, program: program, budget: stateBudget, resources: .current())
+            return try await declared.execute(input, on: program, budget: stateBudget, expected: request)
+        }
         if let path = paths[route] {
             guard try accepts(path, id: route, request: classify(input)) else {
                 throw AdmissionFailure.unavailable
@@ -230,10 +286,10 @@ extension Adaptive {
             let mode = options.preference.map { ExecutionMode.fixed($0.rawValue) } ?? options.mode
             let store = try options.programStore ?? ProgramStore()
             let setup = try await options.enroll(
-                root, identity: topology.identity, baseline: Preference.system.rawValue, mode: mode
+                root, identity: topology.identity, baseline: topology.baseline.rawValue, mode: mode
             ) {
                 try await tune(
-                    artifact, samples: $0, store: store, power: options.enrollmentPower)
+                    artifact, samples: $0, store: store, power: options.enrollmentPower, stateBudget: options.stateBudget)
             }
             var certified = setup.plan?.matched.mapValues { Set($0.keys) } ?? [:]
             var units: Set<Preference>
@@ -244,10 +300,10 @@ extension Adaptive {
                 } else {
                     try require(setup.plan?.qualified.contains(id) == true, "unqualified composed route")
                     certified = certified.mapValues { $0.intersection([id]) }
-                    units = [.system]
+                    units = [topology.baseline]
                 }
             } else {
-                units = Set(setup.plan?.qualified.compactMap(Preference.init(rawValue:)) ?? [.system])
+                units = Set(setup.plan?.qualified.compactMap(Preference.init(rawValue:)) ?? [topology.baseline])
             }
             let ids = Set(certified.values.joined())
             for path in topology.paths where ids.contains(path.id) {
@@ -255,10 +311,10 @@ extension Adaptive {
                     if case .coreAI(let unit) = stage.backend { units.insert(unit) }
                 }
             }
-            let optional = units.contains(.system) ? units.subtracting([.system]) : []
+            let optional = units.contains(topology.baseline) ? units.subtracting([topology.baseline]) : []
             let model = try await CoreWorkload(
                 artifact, topology: topology, preferences: units, optional: optional,
-                store: store, certified: certified)
+                store: store, certified: certified, stateBudget: options.stateBudget)
             return try .graph(
                 setup.start(model, goal: goal, mode: mode, options: options, sample: LearningSample.graph))
         }
@@ -289,7 +345,7 @@ extension Adaptive {
                     model, goal: goal, mode: options.mode, options: options, sample: LearningSample.text))
         }
         throw AdaptiveError(
-            "unknown model package. Expected a registered workload, a supported configuration, .onnx or .aimodel")
+            "unknown model package. Expected a registered workload, a supported configuration, .onnx, .safetensors or .aimodel")
     }
 
     public static func loadSpeech(_ package: QwenASR, goal: Goal, options: LoadOptions = .init()) async throws

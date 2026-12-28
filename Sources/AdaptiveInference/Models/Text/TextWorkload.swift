@@ -14,59 +14,85 @@ public struct Generation: Sendable {
     public let text: String
     public let prefillMS: Double
     public let decodeMS: [Double]
+    public let residency: TensorResidency?
 }
 
 public struct TextWorkload: Workload {
     private enum Execution: Sendable {
-        case dense(ProjectionDevice, paged: Bool, fused: Bool)
+        case stream(String)
+        case fused(ProjectionDevice)
+        case full
         case exported(TextProgram)
     }
-    public let model: Qwen2
+    public let model: DenseDecoder
     public let graph: Dataflow
     public let baseline = "cpu/paged"
     public let identity: PlanIdentity
     public let resident: Set<String>
+    public let graphExecutions: [String: GraphExecution]
     private let implementations: [String: Execution]
+    private let streaming: StreamCompiler
     private let budget: MemoryBudget
     private let pageSize = 16
+    private let eagerBytesPerRow: Int
 
     public init(
-        _ model: Qwen2, metal: MetalExecutor? = nil, programs: [TextProgram] = [],
+        _ model: DenseDecoder, metal: MetalExecutor? = nil, programs: [TextProgram] = [],
         budget: MemoryBudget? = nil
     ) throws {
         self.model = model
         graph = try model.dataflow()
-        self.budget = try budget ?? MemoryBudget(bytes: Resources.current().available / 2)
+        eagerBytesPerRow = try model.body.analyze(rows: 1).peakBytes
+        let pool = try budget ?? MemoryBudget(bytes: Resources.current().available / 2)
+        self.budget = pool
+        let hw = HardwareProfile.current()
+        guard let schema = model.body.stateSchema, schema.cacheCount == model.layers else {
+            throw AdaptiveError("inconsistent decoder state schema")
+        }
+        let compiler = try StreamCompiler(
+            program: model.body, schema: schema, maxRows: model.context, budget: pool, metal: metal,
+            allowANE: hw.neuralEngines > 0)
+        streaming = compiler
         var routes = [Route]()
         var execution = [String: Execution]()
+        var forms = [String: GraphExecution]()
         func register(_ id: String, _ implementation: Execution, _ device: Backend, _ variant: String) throws {
             try require(execution[id] == nil, "duplicate language program")
-            routes.append(
-                Route(
-                    id,
-                    stages: [
-                        .init("prefill", on: device, variant: variant),
-                        .init("decode", on: device, variant: variant),
-                    ]))
+            routes.append(Route(id, stages: [
+                .init("prefill", on: device, variant: variant), .init("decode", on: device, variant: variant),
+            ]))
             execution[id] = implementation
+            forms[id] = .whole
         }
-        try register(baseline, .dense(.cpu, paged: true, fused: false), .accelerate, "paged")
-        try register("cpu/full", .dense(.cpu, paged: false, fused: false), .accelerate, "recompute")
-        try register("cpu/fused", .dense(.cpu, paged: true, fused: true), .accelerate, "fused")
+        try register(baseline, .stream("host"), .accelerate, "paged")
+        try register("cpu/full", .full, .accelerate, "recompute")
+        try register("cpu/fused", .fused(.cpu), .accelerate, "fused")
         if let metal {
             _ = try graph.projectionCuts(using: .metal)
-            try register("mps/paged", .dense(.gpu(metal), paged: true, fused: true), .metal, "projection")
+            try register("mps/paged", .fused(.gpu(metal)), .metal, "projection")
+            forms["mps/paged"] = .mixed
         }
         for item in programs {
             let name =
                 "coreai/\(item.program.preference.rawValue)/\(item.prompt)/\(item.capacity)/\(item.half ? "f16" : "f32")"
             try register(name, .exported(item), .coreAI(item.program.preference), item.identity)
         }
-        implementations = execution
         resident = Set(execution.keys)
-        // Old MPS calibrations may include pressure from retained command buffers.
-        let revision = metal == nil ? "dense-text-v1" : "dense-text-v2"
-        identity = try PlanIdentity(model: model.identity, revision: revision, routes: routes)
+        func withHead(_ stages: [Route.Stage]) -> [Route.Stage] {
+            [Route.Stage("embedding", on: .accelerate)] + Array(stages.dropFirst())
+                + [Route.Stage("last_norm", on: .accelerate), Route.Stage("logits", on: .accelerate)]
+        }
+        for route in compiler.routes where route.id != StreamCompiler.recompute {
+            routes.append(Route(
+                route.id, stages: withHead(route.stages), additionalBytes: route.additionalBytes,
+                decodeStages: route.decodeStages.map(withHead)))
+            execution[route.id] = .stream(route.id)
+            // Token embedding and the last-row vocabulary head are on CPU.
+            forms[route.id] = .mixed
+        }
+        implementations = execution
+        graphExecutions = forms
+        identity = try PlanIdentity(model: model.identity, revision: "dense-text-v3", routes: routes, hardware: hw)
     }
 
     public func classify(_ input: Prompt) throws -> RequestClass {
@@ -78,31 +104,105 @@ public struct TextWorkload: Workload {
         return RequestClass("generation", shape: [input.tokens.count], expectedSteps: input.maximum - 1)
     }
 
+    private func streamKey(_ request: RequestClass) -> RequestClass? {
+        guard request.phase == "generation", request.shape.count == 1 else { return nil }
+        let key = RequestClass(
+            StreamCompiler.phase, shape: [request.shape[0], model.width], expectedSteps: request.expectedSteps)
+        return streaming.accepts(key) ? key : nil
+    }
+
     public func available(for request: RequestClass) async -> Set<String> {
-        resident.filter { id in
-            guard case .exported(let graph) = implementations[id] else { return true }
-            return request.shape == [graph.prompt] && request.expectedSteps <= graph.capacity - graph.prompt
+        guard let key = streamKey(request) else { return [] }
+        return Set(implementations.keys.filter { id in
+            switch implementations[id] {
+            case .stream(let path): return streaming.placements[path]?.accepts(key) == true
+            case .exported(let graph):
+                return request.shape == [graph.prompt] && request.expectedSteps <= graph.capacity - graph.prompt
+            default: return true
+            }
+        })
+    }
+
+    public func residentRoutes(for request: RequestClass) async -> Set<String> {
+        guard let key = streamKey(request) else { return [] }
+        let warm = await streaming.resident(key)
+        return resident.union(warm.intersection(implementations.keys))
+    }
+
+    private struct Prepared: Sendable {
+        let backend: Execution
+        let binding: StreamBinding?
+    }
+
+    /// The eager controls do not tile their row activations. Bound their
+    /// working set independently of KV so a cheap streaming plan cannot
+    /// accidentally authorize an oversized full-prefix reference.
+    private func checkEager(rows: Int, available: Int, fused: Bool) throws {
+        guard rows > 0, eagerBytesPerRow <= available / rows / 2 else {
+            throw AdmissionFailure.insufficientMemory
+        }
+        // Include the temporary transposes for a [rows, width] projection.
+        let remaining = available - 2 * eagerBytesPerRow * rows
+        if fused {
+            let outputs = model.attention.queryWidth + 2 * model.attention.kvWidth
+            guard outputs <= remaining / 4 / (model.width + rows) else {
+                throw AdmissionFailure.insufficientMemory
+            }
+        } else {
+            let tile = min(128, rows)
+            let keys = model.windows.reduce(0) { max($0, min(rows, $1 ?? rows)) }
+            guard keys <= min(remaining / 4, Attention.Strategy().maxScoreElements) / tile else {
+                throw AdmissionFailure.insufficientMemory
+            }
         }
     }
 
-    public func admit(_ request: RequestClass, route: String, resources: Resources) async throws {
-        guard let implementation = implementations[route], let count = request.shape.first,
-            count > 0, request.expectedSteps >= 0, count <= model.context,
-            request.expectedSteps <= model.context - count
-        else { throw AdmissionFailure.unavailable }
+    private func prepare(_ request: RequestClass, route: String, resources: Resources) async throws -> Prepared {
+        guard let implementation = implementations[route], let key = streamKey(request) else {
+            throw AdmissionFailure.unavailable
+        }
+        let capacity = key.shape[0] + key.expectedSteps
+        let headBytes = try product([model.vocabSize, MemoryLayout<Float>.stride])
+        guard headBytes <= resources.available else { throw AdmissionFailure.insufficientMemory }
+        let available = resources.available - headBytes
         let bytes: Int
         switch implementation {
-        case .dense(_, true, _):
-            let pages = (count + request.expectedSteps - 1) / pageSize + 1
-            bytes = try product([pages, pageSize, model.layers, model.attention.kvWidth, 8])
-        case .dense(_, false, _):
+        case .stream(let id):
+            let binding = try await streaming.bind(
+                key, route: id, capacity: capacity, resources: resources, interface: .lastRow,
+                outputScratch: headBytes)
+            return Prepared(backend: implementation, binding: binding)
+        case .fused:
+            let pages = model.windows.reduce(0) { n, window in
+                n + (min(window ?? capacity, capacity) - 1) / pageSize + 1
+            }
+            bytes = try product([pages, pageSize, model.attention.kvWidth, 8])
+            guard bytes <= available else { throw AdmissionFailure.insufficientMemory }
+            try checkEager(rows: key.shape[0], available: available - bytes, fused: true)
+        case .full:
+            try checkEager(rows: capacity, available: available, fused: false)
             bytes = 0
         case .exported(let graph):
+            guard graph.prompt == key.shape[0], graph.capacity >= capacity else { throw AdmissionFailure.unavailable }
             bytes = graph.stateBytes
         }
-        // Check the upper bound before starting. Actual page reservations
-        // remain atomic and on demand. A concurrent loss never causes replay.
-        if bytes > budget.remaining { throw AdmissionFailure.insufficientMemory }
+        if bytes > budget.remaining || bytes > available { throw AdmissionFailure.insufficientMemory }
+        return Prepared(backend: implementation, binding: nil)
+    }
+
+    public func admit(_ request: RequestClass, route: String, resources: Resources) async throws {
+        _ = try await prepare(request, route: route, resources: resources)
+    }
+
+    public func bind(_ request: RequestClass, route: String, resources: Resources) async throws
+        -> BoundRoute<Prompt, Generation>
+    {
+        let prepared = try await prepare(request, route: route, resources: resources)
+        return BoundRoute(reportingSetupMS: prepared.binding?.setupMS ?? 0) { input in
+            guard try self.classify(input) == request else { throw AdaptiveError("wrong generation class") }
+            let result = try await self.generate(input, prepared, compareLogits: false)
+            return (result, result.residency)
+        }
     }
 
     public func variableWork(_ output: Generation) -> VariableWork? {
@@ -110,60 +210,103 @@ public struct TextWorkload: Workload {
     }
 
     public func execute(_ input: Prompt, route: String) async throws -> Generation {
-        _ = try classify(input)
-        guard let backend = implementations[route] else { throw AdaptiveError("unknown text route") }
-        let start = ContinuousClock.now
-        let lease: MemoryBudget.Reservation?
-        if case .exported(let graph) = backend {
-            lease = try budget.reserve(graph.stateBytes)
-        } else {
-            lease = nil
+        let bound = try await bind(classify(input), route: route, resources: .current())
+        return try await bound.run(input)
+    }
+
+    /// Check logits against an independent full-prefix evaluation before the
+    /// usual exact-token gate. Never replay a user's normal generation here.
+    func screen(_ inputs: [Prompt]) async throws -> [String: String] {
+        guard let first = inputs.first else { throw AdaptiveError("missing text calibration examples") }
+        let key = try classify(first)
+        for input in inputs {
+            guard try classify(input) == key else { throw AdaptiveError("mixed text calibration shapes") }
         }
-        defer { withExtendedLifetime(lease) {} }
-        var context = input.tokens
-        var output = [Int]()
-        var times = [Double]()
+        // Logit qualification always uses the eager full-prefix control.
+        _ = try await prepare(key, route: "cpu/full", resources: .current())
+        var issues = [String: String]()
+        let candidates = await available(for: key)
+        for id in candidates.sorted() where id != "cpu/full" {
+            do {
+                let bound = try await prepare(key, route: id, resources: .current())
+                for input in inputs { _ = try await generate(input, bound, compareLogits: true) }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if id == baseline { throw error }
+                issues[id] = String(describing: error)
+            }
+        }
+        return issues
+    }
+
+    private func generate(_ input: Prompt, _ prepared: Prepared, compareLogits: Bool) async throws -> Generation {
+        let start = ContinuousClock.now
+        let cached: TextSession?, exported: TextProgramSession?, lease: MemoryBudget.Reservation?
+        var stream: StreamState?
         var logits: Matrix
-        let cached: TextSession?, exported: TextProgramSession?
-        switch backend {
-        case .dense(let device, true, let fused):
-            let session = try model.session(device: device, pageSize: pageSize, fused: fused, budget: budget)
-            cached = session
-            exported = nil
-            logits = try await session.prefill(context)
-        case .dense(let device, false, let fused):
+        var context = input.tokens
+        switch prepared.backend {
+        case .stream:
+            guard let binding = prepared.binding else { throw AdaptiveError("missing streaming text program") }
+            var state = try binding.makeState()
+            let hidden = try await state.prefillLast { [model, tokens = input.tokens] range in
+                try model.embed(Array(tokens[range]))
+            }
+            logits = try model.logits(hidden)
+            stream = state
             cached = nil
             exported = nil
-            logits = try model.step(context, at: 0, pages: nil, on: device, fused: fused)
+            lease = nil
+        case .fused(let device):
+            let session = try model.session(device: device, pageSize: pageSize, fused: true, budget: budget)
+            cached = session
+            exported = nil
+            lease = nil
+            logits = try await session.prefill(context)
+        case .full:
+            cached = nil
+            exported = nil
+            lease = nil
+            logits = try model.step(context, at: 0, pages: nil, on: .cpu, fused: false)
         case .exported(let graph):
-            try require(
-                graph.prompt == input.tokens.count && input.maximum - 1 <= graph.capacity - graph.prompt,
-                "unavailable prompt specialization")
+            lease = try budget.reserve(graph.stateBytes)
             let session = graph.session()
             exported = session
             cached = nil
             logits = try await session.prefill(context)
         }
+        defer { withExtendedLifetime(lease) {} }
         let first = milliseconds(.now - start)
+        var output = [Int](), times = [Double]()
         for i in 0..<input.maximum {
             try Task.checkCancellation()
-            guard let token = logits.elements.indices.max(by: { logits.elements[$0] < logits.elements[$1] })
-            else {
-                throw AdaptiveError("no logits")
+            if compareLogits {
+                let reference = try model.step(context, at: 0, pages: nil, on: .cpu, fused: false)
+                let error = try logits.relativeError(to: reference)
+                try require(error < 0.005, "text step \(i) relative L2 \(error) exceeded the threshold")
             }
+            guard let token = logits.elements.indices.max(by: { logits.elements[$0] < logits.elements[$1] })
+            else { throw AdaptiveError("no logits") }
             output.append(token)
-            if token == model.eos || i + 1 == input.maximum { break }
+            if model.stopTokens.contains(token) || i + 1 == input.maximum { break }
             let tick = ContinuousClock.now
-            if let cached {
+            if compareLogits { context.append(token) }
+            if var state = stream {
+                let hidden = try await state.append(model.embed([token]))
+                logits = try model.logits(hidden)
+                stream = state
+            } else if let cached {
                 logits = try await cached.decode(token)
             } else if let exported {
                 logits = try await exported.decode(token)
             } else {
-                context.append(token)
+                if !compareLogits { context.append(token) }
                 logits = try model.step(context, at: 0, pages: nil, on: .cpu, fused: false)
             }
             times.append(milliseconds(.now - tick))
         }
-        return try Generation(tokens: output, text: model.text(output), prefillMS: first, decodeMS: times)
+        return try Generation(
+            tokens: output, text: model.text(output), prefillMS: first, decodeMS: times, residency: stream?.traffic)
     }
 }

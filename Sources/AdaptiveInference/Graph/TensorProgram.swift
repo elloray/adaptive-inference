@@ -4,18 +4,40 @@ import Foundation
 /// parameters and exact operator semantics. Dataflow carries the associated
 /// dependency, type and lifetime information for the placement planner.
 public struct TensorProgram: Sendable {
+    public enum Unary: String, Sendable {
+        case tanh, gelu, geluTanh, erf, negate, absolute, exp, log, sqrt, reciprocal, logSoftmax
+    }
+    public enum Binary: String, Sendable { case add, subtract, multiply, divide, power, minimum, maximum }
+    public enum Normalization: String, Sendable { case layerNorm, rmsNorm, headRMSNorm }
+
     public struct Step: Sendable {
         public enum Kernel: Hashable, Sendable {
             case projection(String)
             case bias(String)
+            case convolution(TemporalConvolution, weight: String)
+            case recurrent(RecurrentLayer)
             case silu, relu, sigmoid, softmax, identity
+            case unary(Unary)
+            case leakyRelu(alpha: Float)
             case add, multiply
-            case attention(Attention, causal: Bool)
+            case binary(Binary)
+            case channel(Binary, weight: String, left: Bool)
+            case concatenate, mean
+            case slice(start: Int, count: Int)
+            case normalize(Normalization, gain: String, bias: String?, epsilon: Float)
+            case rotary(width: Int, theta: Float)
+            case rotaryTable(RotaryTable)
+            case cumulativeSum(exclusive: Bool)
+            /// A local window includes the current query. Positions stay absolute.
+            case attention(Attention, causal: Bool, window: Int? = nil)
 
-            var parameter: String? {
+            var parameters: [String] {
                 switch self {
-                case .projection(let id), .bias(let id): id
-                default: nil
+                case .projection(let id), .bias(let id), .channel(_, let id, _), .convolution(_, let id): [id]
+                case .recurrent(let layer): layer.parameters
+                case .rotaryTable(let t): [t.cosine, t.sine]
+                case .normalize(_, let gain, let bias, _): [gain] + (bias.map { [$0] } ?? [])
+                default: []
                 }
             }
 
@@ -23,14 +45,27 @@ public struct TensorProgram: Sendable {
                 switch self {
                 case .projection: "projection"
                 case .bias: "bias"
+                case .convolution: "conv1d"
+                case .recurrent(let layer): layer.kind.rawValue
                 case .silu: "silu"
                 case .relu: "relu"
                 case .sigmoid: "sigmoid"
                 case .softmax: "softmax"
                 case .identity: "identity"
+                case .unary(let op): op.rawValue
+                case .leakyRelu: "leakyRelu"
                 case .add: "add"
                 case .multiply: "multiply"
-                case .attention: "attention"
+                case .binary(let op): op.rawValue
+                case .channel(let op, _, _): "channel/" + op.rawValue
+                case .concatenate: "concatenate"
+                case .mean: "mean"
+                case .slice: "slice"
+                case .normalize(let kind, _, _, _): kind.rawValue
+                case .rotary: "rotary"
+                case .rotaryTable: "rotaryTable"
+                case .cumulativeSum: "cumulativeSum"
+                case .attention(_, _, let window): window == nil ? "attention" : "slidingAttention"
                 }
             }
         }
@@ -47,32 +82,46 @@ public struct TensorProgram: Sendable {
 
     /// The external input name is canonicalized to "input" in steps and graph.
     public let input, output: String
+    public let inputs: [Input]
+    public let cachePorts: [String: CachePorts]
+    public let recurrentPorts: [String: RecurrentPorts]
     public let inputWidth: Int
     public let rows: Int?
     /// A fixed leading unit dimension at the file boundary, stripped inside the IR.
     public let batched: Bool
+    /// Optional [1,C,S] external ports. Internal rows always represent time.
+    public let channelsFirst, outputChannelsFirst: Bool
     public let steps: [Step]
     public let weights: [String: Matrix]
     public let graph: Dataflow
+    public let stateSchema: GraphStateSchema?
+    public let positionLimit: Int?
+    public let managedPositions: [String]
     public let digest: String
 
     public init(
         input: String, inputWidth: Int, rows: Int? = nil, batched: Bool = false,
+        channelsFirst: Bool = false, outputChannelsFirst: Bool? = nil,
         steps: [Step], weights: [String: Matrix],
         output: String
     ) throws {
         try self.init(
-            input: input, inputWidth: inputWidth, rows: rows, batched: batched, steps: steps, weights: weights,
+            input: input, inputWidth: inputWidth, rows: rows, batched: batched, channelsFirst: channelsFirst,
+            outputChannelsFirst: outputChannelsFirst ?? channelsFirst, steps: steps, weights: weights,
             output: output, preserveOrder: false)
     }
 
     init(
         input: String, inputWidth: Int, rows: Int?, batched: Bool = false,
+        channelsFirst: Bool = false, outputChannelsFirst: Bool = false,
         steps declared: [Step], weights: [String: Matrix],
-        output: String, preserveOrder: Bool
+        output: String, preserveOrder: Bool, inventoryDigest: String? = nil,
+        ports: [Input]? = nil, cachePorts: [String: CachePorts] = [:],
+        recurrentPorts: [String: RecurrentPorts] = [:]
     ) throws {
         try require(
             !input.isEmpty && !declared.isEmpty && inputWidth > 0 && (rows ?? 1) > 0
+                && (batched || (!channelsFirst && !outputChannelsFirst))
                 && output != input && output != "input", "invalid tensor program interface")
         var nodes: [Dataflow.Node] = [try .init("input", .input(TensorShape([-1, inputWidth])))]
         var definitions = [String: Step]()
@@ -86,25 +135,16 @@ public struct TensorProgram: Sendable {
                 "reserved or duplicate value name")
             let step = Step(name, declaration.kernel, inputs: declaration.inputs.map { $0 == input ? "input" : $0 })
             var signature = [name, String(step.inputs.count)] + step.inputs + [step.kernel.operation]
-            let op: Dataflow.Operation
-            switch step.kernel {
-            case .projection(let id), .bias(let id):
+            let op = try step.kernel.descriptor(weights, signature: &signature)
+            let parameters = step.kernel.parameters
+            signature.append(String(parameters.count))
+            for id in parameters {
                 guard let matrix = weights[id] else { throw AdaptiveError("missing tensor parameter") }
-                if case .bias = step.kernel {
-                    try require(matrix.rows == 1, "bias must be a channel vector")
-                    op = .activation
-                } else {
-                    op = .linear(channels: matrix.rows)
-                }
-                let digest = digests[id] ?? matrix.elements.withUnsafeBytes { Evidence.digest(Data($0)) }
+                // A file importer may already have hashed the complete,
+                // immutable tensor inventory (including the configuration).
+                let digest = inventoryDigest ?? digests[id] ?? matrix.elements.withUnsafeBytes { Evidence.digest(Data($0)) }
                 digests[id] = digest
                 signature += [id, String(matrix.rows), String(matrix.columns), digest]
-            case .relu, .silu, .sigmoid, .softmax, .identity: op = .activation
-            case .add: op = .residual
-            case .multiply: op = .multiply
-            case .attention(let heads, let causal):
-                op = .attention(heads)
-                signature += [String(heads.heads), String(heads.kvHeads), String(heads.width), String(causal)]
             }
             nodes.append(.init(name, op, inputs: step.inputs))
             definitions[name] = step
@@ -120,27 +160,55 @@ public struct TensorProgram: Sendable {
         }
         // Validate parameter dimensions even on branches pruned by import.
         for step in definitions.values {
-            if let id = step.kernel.parameter {
-                try require(inferred[step.inputs[0]]?.dimensions.last == weights[id]?.columns, "weight shape mismatch")
+            guard let source = step.inputs.first, let width = inferred[source]?.dimensions.last else {
+                throw AdaptiveError("missing operator input")
             }
+            try step.kernel.validate(width: width, weights: weights)
         }
         let ordered = graph.nodes.compactMap { definitions[$0.name] }
-        let used = Set(ordered.compactMap { $0.kernel.parameter })
+        let used = Set(ordered.flatMap { $0.kernel.parameters })
         self.input = input
+        self.inputs = ports ?? [Input(input, width: inputWidth)]
+        self.cachePorts = cachePorts
+        self.recurrentPorts = recurrentPorts
         self.output = output
         self.inputWidth = inputWidth
         self.rows = rows
         self.batched = batched
+        self.channelsFirst = channelsFirst
+        self.outputChannelsFirst = outputChannelsFirst
         self.steps = ordered
         self.weights = weights.filter { used.contains($0.key) }
-        self.graph = graph
-        let signature = ["program-v1", input, String(inputWidth), rows.map(String.init) ?? "*", String(batched), output]
+        let rotations = ordered.compactMap { step -> RotaryTable? in
+            if case .rotaryTable(let table) = step.kernel { return table }
+            return nil
+        }
+        let limit = rotations.compactMap { weights[$0.cosine]?.rows }.min()
+        try require((rows ?? 1) <= (limit ?? Int.max), "fixed sequence exceeds rotary table length")
+        positionLimit = limit
+        managedPositions = Set(rotations.compactMap(\.positionInput)).sorted()
+        let schema = rows == nil
+            ? GraphStateSchema(
+                steps: ordered, graph: graph, cachePorts: cachePorts, recurrentPorts: recurrentPorts,
+                positionLimit: limit)
+            : nil
+        stateSchema = schema
+        self.graph = try schema?.annotate(graph) ?? graph
+        let portDigest = try Evidence.digest(Evidence.data(self.inputs))
+        let cacheDigest = try Evidence.digest(Evidence.data(cachePorts))
+        let recurrentDigest = try Evidence.digest(Evidence.data(recurrentPorts))
+        let signature = [
+            "program-v5", portDigest, cacheDigest, recurrentDigest, input, String(inputWidth),
+            rows.map(String.init) ?? "*", String(batched),
+            String(channelsFirst), String(outputChannelsFirst), output,
+        ]
             + ordered.flatMap { tokens[$0.name]! }
         digest = try Evidence.digest(Evidence.data(signature))
     }
 
     public func analyze(rows count: Int) throws -> Dataflow.Analysis {
-        try require(rows == nil || rows == count, "incorrect fixed row count")
+        try require(
+            (rows == nil || rows == count) && count <= (positionLimit ?? Int.max), "incorrect sequence length")
         return try graph.analyze(specializations: ["input": [count, inputWidth]])
     }
 }

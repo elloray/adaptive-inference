@@ -39,11 +39,27 @@ public struct Attention: Hashable, Codable, Sendable {
         }
     }
 
+    /// Avoid overflowing an *unscaled* FP32 dot when its scaled result
+    /// fits. The full graph and cached CPU paths must agree on this case.
+    @inline(__always)
+    func scaledScore(
+        _ q: [Float], at i: Int, _ k: [Float], at j: Int, factor: Float
+    ) throws -> Float {
+        var dot: Float = 0
+        for d in 0..<width { dot += q[i + d] * k[j + d] }
+        if dot.isFinite { return dot * factor }
+        var sum = 0.0
+        for d in 0..<width { sum += Double(q[i + d]) * Double(k[j + d]) }
+        let scaled = Float(sum / sqrt(Double(width)))
+        try require(scaled.isFinite, "non-finite attention score")
+        return scaled
+    }
+
     /// The query tile never narrows the key axis. Four-dimensional storage is
     /// [group, key, 1, query] with softmax over axis 1, including the last tile.
     public func evaluate(
         query q: Matrix, key k: Matrix, value v: Matrix, batch: Int = 1,
-        causalOffset: Int? = nil, validKeys: [Int]? = nil,
+        causalOffset: Int? = nil, validKeys: [Int]? = nil, window: Int? = nil,
         strategy: Strategy = .init()
     ) throws -> Matrix {
         try require(
@@ -55,6 +71,10 @@ public struct Attention: Hashable, Codable, Sendable {
         if let off = causalOffset {
             try require((0..<keys).contains(off) && tokens <= keys - off, "invalid causal offset")
         }
+        if let window {
+            try require(causalOffset != nil && window > 0, "invalid attention window")
+        }
+        let span = min(window ?? keys, keys)
         let group: Int
         switch strategy.heads {
         case .batched: group = heads
@@ -63,7 +83,7 @@ public struct Attention: Hashable, Codable, Sendable {
         }
         let block = min(strategy.tile ?? tokens, tokens)
         try require(block > 0 && group > 0 && group <= heads, "invalid attention tile")
-        let size = try product([group, block, keys])
+        let size = try product([group, block, span])
         guard size <= strategy.maxScoreElements else { throw AdmissionFailure.insufficientMemory }
         var result = [Float](repeating: 0, count: q.elements.count)
         var scores = [Float](repeating: 0, count: size)
@@ -72,32 +92,24 @@ public struct Attention: Hashable, Codable, Sendable {
         for b in 0..<batch {
             for h0 in stride(from: 0, to: heads, by: group) {
                 for q0 in stride(from: 0, to: tokens, by: block) {
+                    try Task.checkCancellation()
                     let hs = min(group, heads - h0), nq = min(block, tokens - q0)
                     func address(_ h: Int, _ i: Int, _ j: Int) -> Int {
-                        h * nq * keys + (strategy.fourDimensional ? j * nq + i : i * keys + j)
+                        h * nq * span + (strategy.fourDimensional ? j * nq + i : i * span + j)
                     }
                     // Batch all independent score rows in the current head group.
                     for h in 0..<hs {
                         let head = h0 + h, kv = (head / perKey) * width
                         for i in 0..<nq {
                             let query = ((b * tokens + q0 + i) * heads + head) * width
-                            let length = min(valid[b], causalOffset.map { $0 + q0 + i + 1 } ?? keys)
+                            let end = causalOffset.map { $0 + q0 + i + 1 } ?? keys
+                            let first = max(0, end - span)
+                            let length = min(valid[b], end) - first
+                            guard length > 0 else { throw AdaptiveError("empty attention window after masking") }
                             for j in 0..<length {
-                                let key = (b * keys + j) * kvWidth + kv
-                                var dot: Float = 0
-                                for d in 0..<width { dot += q.elements[query + d] * k.elements[key + d] }
-                                var scaled = dot * factor
-                                if !dot.isFinite {
-                                    // A legal scaled dot product can fit Float even when
-                                    // the unscaled sum overflows. Keep the hot path FP32.
-                                    var sum = 0.0
-                                    for d in 0..<width {
-                                        sum += Double(q.elements[query + d]) * Double(k.elements[key + d])
-                                    }
-                                    scaled = Float(sum / sqrt(Double(width)))
-                                    try require(scaled.isFinite, "non-finite attention score")
-                                }
-                                scores[address(h, i, j)] = scaled
+                                let key = (b * keys + first + j) * kvWidth + kv
+                                scores[address(h, i, j)] = try scaledScore(
+                                    q.elements, at: query, k.elements, at: key, factor: factor)
                             }
                         }
                     }
@@ -105,13 +117,16 @@ public struct Attention: Hashable, Codable, Sendable {
                         let head = h0 + h, kv = (head / perKey) * width
                         for i in 0..<nq {
                             let query = ((b * tokens + q0 + i) * heads + head) * width
-                            let length = min(valid[b], causalOffset.map { $0 + q0 + i + 1 } ?? keys)
+                            let end = causalOffset.map { $0 + q0 + i + 1 } ?? keys
+                            let first = max(0, end - span)
+                            let length = min(valid[b], end) - first
+                            guard length > 0 else { throw AdaptiveError("empty attention window after masking") }
                             var maximum = -Float.infinity, sum: Float = 0
                             for j in 0..<length { maximum = max(maximum, scores[address(h, i, j)]) }
                             for j in 0..<length {
                                 let weight = expf(scores[address(h, i, j)] - maximum)
                                 sum += weight
-                                let value = (b * keys + j) * kvWidth + kv
+                                let value = (b * keys + first + j) * kvWidth + kv
                                 for d in 0..<width { result[query + d] += weight * v.elements[value + d] }
                             }
                             for d in 0..<width { result[query + d] /= sum }
@@ -134,11 +149,16 @@ struct SoftmaxPartial {
     init(width: Int) { weighted = Array(repeating: 0, count: width) }
 
     mutating func add(_ score: Float, value: [Float], at offset: Int) {
-        let next = max(maximum, score)
-        let prior = expf(maximum - next), weight = expf(score - next)
-        sum = sum * prior + weight
-        for i in weighted.indices { weighted[i] = weighted[i] * prior + weight * value[offset + i] }
-        maximum = next
+        if score > maximum {
+            let prior = expf(maximum - score)
+            sum = sum * prior + 1
+            for i in weighted.indices { weighted[i] = weighted[i] * prior + value[offset + i] }
+            maximum = score
+        } else {
+            let weight = expf(score - maximum)
+            sum += weight
+            for i in weighted.indices { weighted[i] += weight * value[offset + i] }
+        }
     }
 
     mutating func merge(_ page: Self) {

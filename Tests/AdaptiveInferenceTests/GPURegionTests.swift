@@ -87,3 +87,70 @@ import Testing
         weights: [:], widths: ["x": 8, "y": 8])
     #expect(throws: AdmissionFailure.self) { try GPURegion(large, rows: 8192, metal: metal) }
 }
+
+@Test func mixedRegionsKeepActivationsUntilTheFinalReader() async throws {
+    guard let metal = try? MetalExecutor(), HardwareProfile.current().neuralEngines > 0 else { return }
+    let program = try TensorProgram(
+        input: "features", inputWidth: 3,
+        steps: [
+            .init("p", .projection("w"), inputs: ["features"]),
+            .init("s", .silu, inputs: ["p"]),
+            .init("y", .normalize(.rmsNorm, gain: "g", bias: nil, epsilon: 0.00001), inputs: ["s"]),
+        ], weights: ["w": fixture(4, 3, seed: 33), "g": Matrix(rows: 1, columns: 4, [1, 1, 1, 1])], output: "y")
+    let graph = try TensorGraph(program: program, metal: metal)
+    let mixed = program.generatedPaths(gpu: true, ane: true, limit: 12).filter { $0.blocks.count == 2 }
+    #expect(Set(mixed.map { $0.blocks[0].target.rawValue }) == ["gpu", "ane"])
+    for rows in [1, 7] {
+        let input = try fixture(rows, 3)
+        let baseline = try await graph.execute(input, route: "host").tensor
+        for path in mixed {
+            let item = try await graph.execute(input, route: path.id)
+            #expect(try item.tensor.worstRowError(to: baseline) < 0.005)
+            #expect(item.residency.uploadedBytes == rows * 3 * 4)
+            #expect(item.residency.readbackBytes == rows * 4 * 4)
+            #expect(item.residency.sharedHandoffs == 1)
+            #expect(item.residency.crossBackendBytes == rows * 4 * 4)
+            if rows == 1 { #expect(item.residency.deviceLayoutBytes == 0) }
+            else { #expect(item.residency.deviceLayoutBytes >= rows * 4 * 4) }
+        }
+    }
+}
+
+@Test func forkReusesSharedViewsUntilRelease() throws {
+    guard let metal = try? MetalExecutor() else { return }
+    let input = try fixture(3, 5)
+    var store = ActivationStore(input)
+    let tensor = try store.device("input", .rows, metal: metal)
+    store.store("producer", tensor)
+    let first = try store.device("producer", .channels, metal: metal)
+    let second = try store.device("producer", .channels, metal: metal)
+    #expect(first.buffer === second.buffer)
+    #expect(try first.host() == input)
+    #expect(store.traffic.deviceLayoutBytes == 60)
+    #expect(store.traffic.uploadedBytes == 60)
+    #expect(store.traffic.readbackBytes == 0)
+    #expect(try store.host("producer") == input)
+    #expect(try store.host("producer") == input)
+    #expect(store.traffic.readbackBytes == 60)
+    store.release("producer")
+    #expect(throws: AdaptiveError.self) { try store.host("producer") }
+}
+
+@Test func hostBackedAndFusedProjectionsReportDifferentActivationTransfers() async throws {
+    let program = try TensorProgram(
+        input: "x", inputWidth: 3,
+        steps: [
+            .init("a", .projection("w"), inputs: ["x"]),
+            .init("b", .projection("v"), inputs: ["x"]),
+            .init("out", .add, inputs: ["a", "b"]),
+        ], weights: ["w": fixture(5, 3), "v": fixture(5, 3, seed: 33)], output: "out")
+    let graph = try TensorGraph(program: program, metal: MetalExecutor())
+    let x = try fixture(7, 3)
+    let separate = try await graph.execute(x, route: "mps")
+    let fused = try await graph.execute(x, route: "fused/mps")
+    #expect(try fused.tensor.relativeError(to: separate.tensor) < 0.0001)
+    #expect(separate.residency.uploadedBytes == 2 * 7 * 3 * 4)
+    #expect(fused.residency.uploadedBytes == 7 * 3 * 4)
+    #expect(separate.residency.readbackBytes == 2 * 7 * 5 * 4)
+    #expect(fused.residency.readbackBytes == separate.residency.readbackBytes)
+}

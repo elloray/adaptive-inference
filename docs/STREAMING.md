@@ -1,0 +1,359 @@
+# Stateful inference in Swift
+
+This is a guide to the implementation on the graph partitioning branch.
+The new importers, kernels and session paths still need a native build,
+numerical qualification and measurements. Earlier speech experiments do
+not measure this code.
+
+## Pick an entry point
+
+| Model | Operation | State owner |
+| --- | --- | --- |
+| [Editable graph](EDITABLE.md) or supported ONNX file | `call(.sequence(prompt:continuation:))` | One complete request, including every continuation row |
+| Same graph with input arriving over time | `session()`, `prefill`, `decode`, `reset` | One actor per stream |
+| Native Swift `TensorProgram` | `Adaptive.load(model: program)`, then `engine.session()` or `engine.run(.sequence(...))` | Same compiler and budget as file import |
+| Dense language model | `generate(Prompt)` | New decoder state for each prompt |
+| Core AI asset with declared mutable buffers | `nativeSession(startingAt:)`, then `call` | One zero-initialized state bound to its loaded program |
+| Core AI asset with `adaptive.sequence` | `call(.recurrent(prefill:decode:))` or `sequenceSession()` | One qualified preference for a closed request, or one pinned program for an interactive session |
+| Core AI functions with an application-supplied feedback ABI | `sequenceSession(contract)` | Application declares the feedback mapping and step limit |
+
+Ordinary `forward` evaluates all supplied rows from an empty history.
+It never resumes a previous request. Use a session for incremental inputs.
+
+## A complete example
+
+Save this model as `prefix/adaptive-tensors.json`. It combines causal
+self-attention with an independent running sum. The two state slots are
+derived from the operations and do not need names in a separate manifest.
+
+```json
+{
+  "version": 1,
+  "inputWidth": 2,
+  "output": "result",
+  "steps": [
+    {"name":"attended","op":"attention","inputs":["input","input","input"],
+     "attention":{"heads":1,"kvHeads":1,"width":2},"causal":true,"window":4},
+    {"name":"sum","op":"cumulativeSum","inputs":["input"]},
+    {"name":"result","op":"add","inputs":["attended","sum"]}
+  ],
+  "weights": {}
+}
+```
+
+Inside an async throwing Swift function, use the same model for a closed
+request and an interactive stream.
+
+```swift
+import AdaptiveInference
+import CoreAI
+import Foundation
+
+let url = URL(fileURLWithPath: "prefix", isDirectory: true)
+let model = try await Adaptive.load(model: url, goal: .performance)
+let prompt = try TensorValues(shape: [2, 2], dtype: .float32, values: [1, 0, 0, 1]).materialize()
+let next = try TensorValues(shape: [1, 2], dtype: .float32, values: [2, -1]).materialize()
+
+let all = try await model.call(.sequence(prompt: prompt, continuation: next))
+print(all.output["result"]!.shape)                 // [3, 2]
+print(all.receipt.decision.route)
+
+let session = try model.session()
+let first = try await session.prefill(prompt, expectedSteps: 1)
+let last = try await session.decode(next)
+print(first.shape, last.shape)                     // [2, 2], [1, 2]
+if let status = await session.status {
+    print(status.position, status.storage, status.reservedBytes)
+    print(status.residency.readbackBytes)
+}
+try await session.reset()
+```
+
+The expected first output row is `[2, 0]`. The only visible key at that
+position is the first row. The cumulative sum also equals that first row.
+
+The CLI accepts the closed request below in `call.json`.
+For a graph with several external inputs, supply every port on each step.
+In Swift use dictionaries keyed by the model's input names. In JSON use
+`prompt/<name>` and `continuation/<name>`. The input lengths must match
+within each group. Omit the entire continuation group for prefill alone.
+
+```json
+{
+  "entry": "sequence",
+  "inputs": {
+    "prompt": {"dtype":"float32","shape":[2,2],"values":[1,0,0,1]},
+    "continuation": {"dtype":"float32","shape":[1,2],"values":[2,-1]}
+  }
+}
+```
+
+```sh
+adaptive-inference inspect prefix
+adaptive-inference run prefix call.json --goal performance --report receipt.json
+```
+
+## What the compiler can prove
+
+[GraphStateSchema](../Sources/AdaptiveInference/State/GraphStateSchema.swift)
+walks the live, ordered graph. Every operation must preserve the causal
+prefix. Fixed row counts, a live noncausal attention layer or convolution
+that looks ahead disable incremental execution. Purely row-wise graphs
+do not need a session. Inspect `model.graphState` or `editable.state`
+before requesting one. The schema describes storage without allocating it.
+
+| Operation | Retained data |
+| --- | --- |
+| Causal MHA, MQA or GQA | Per-layer keys and values at the KV head count. The current row participates exactly once. |
+| Sliding attention | A ring per layer. Its visible window includes the current key. Logical positions continue across wraps. |
+| Rotary embedding | Absolute position shared by the stream. Rotated keys enter the cache. |
+| Causal temporal convolution | The required suffix of the input, bounded by dilation times kernel extent |
+| Forward cumulative sum | One accumulator per channel, with inclusive or exclusive output |
+| Forward RNN, GRU or LSTM | Hidden vector per layer, plus a separate cell for LSTM |
+
+For one attention layer with KV width `K`, a window of `W` and capacity
+`T`, the private Metal storage is `8 × K × min(T, W)` bytes at Float32.
+Without a window use `T`. The host rounds the retained rows up to a page
+boundary, with at most 16 rows per page. Use
+`try schema.bytes(capacity: n, storage: .pagedCPU)` or `.privateMetal` for
+a checked estimate across all layers. This accounts for managed mutable
+buffers. Model weights, transient activations, the caller's tensors and
+driver allocations are separate.
+
+A dynamic ONNX [Attention](https://onnx.ai/onnx/operators/onnx__Attention.html)
+may expose all four past/present key and value ports. The importer accepts
+the causal six-input form with an omitted mask and three outputs. It checks
+single ownership, shape `[1, kvHeads, dynamicTime, headWidth]`, lack of other
+readers and agreement with every live state slot. Adaptive takes ownership
+of these ports. Only the data tensors remain in the public call. Sessions
+begin empty. Importing arbitrary external cache contents and exporting
+private history are outside this contract.
+
+A forward ONNX RNN or GRU may expose `initial_h` and `Y_h`. For
+[LSTM](https://onnx.ai/onnx/operators/onnx__LSTM.html), both hidden and cell
+pairs must be present. Each is Float32 with shape `[1,1,H]` and the declared
+hidden size. Inspect `slot.recurrentPorts` for the original names. A new
+session starts from zeros. The data result is the sequence output. These
+ports cannot be externally seeded, exported, shared or read elsewhere.
+A graph that declares feedback must provide pairs for every live writer.
+A dynamic graph without explicit feedback can infer all its slots instead.
+
+The ONNX [RotaryEmbedding](https://onnx.ai/onnx/operators/onnx__RotaryEmbedding.html)
+adapter supplies a shared `[1,S]` Int64 position input only on a dedicated
+edge into the operator. Inspect `editable.managedPositions` for its name.
+Positions are always contiguous from zero. The shortest table bounds the
+session independently of any sliding window. The interface does not accept
+padded, externally offset or reordered positions.
+
+For a graph already in memory, provide distinct `FunctionInput` values
+with the same shapes and horizon. Use a digest of the sample sequence
+to identify the calibration set.
+
+```swift
+let sample = try CalibrationSet(
+    examples: [example], qualification: [heldOut], sequenceDigest: digest)
+let plan = try await Adaptive.calibrate(model: program, samples: [sample])
+let engine = try Adaptive.load(model: program, goal: .performance, calibration: plan)
+let result = try await engine.run(request)
+```
+
+## Admission, lifetime and qualification
+
+- `session(capacity:)` sets an upper bound. An explicit `expectedSteps`
+  reserves exactly prompt length plus that count and caps this request.
+  Zero means prefill only. If both bounds are omitted, Adaptive allows
+  up to one more prompt tile of growing state, reducing the reservation
+  to fit the shared state budget. An open request needs space for at
+  least one decode. When every window has reached its fixed footprint,
+  the stream can use the full position range at no extra state cost.
+  Check `session.status?.capacity` after prefill. Provide an explicit
+  capacity for a longer full-attention session. Inspect `maxSessionRows`
+  and `promptChunkRows` for the independent context and scratch limits.
+- A closed `sequence` can be longer than a single `forward`. Its
+  `maxCollectedRows` covers the whole prompt and every continuation row.
+  Combined Float32 inputs and visible outputs are limited to 64 MiB per
+  collected request. The session, rotary-table, state and available-memory
+  limits also apply. This is a logical I/O limit, not a process memory cap.
+- A session prepares the prompt chunk size, any shorter tail and any
+  required single-row specialization before the first write. Each call consumes a
+  whole prompt or one continuation row. A new prefill replaces the old
+  request only after success, so both reservations may briefly coexist.
+  Use `reset()` first to release the old request when space is limited.
+- The selected route and mutable storage stay pinned through all writes.
+  Interleaving different sessions is supported. Overlapping calls on one
+  session fail admission. Invalid inputs are rejected before mutation.
+  Failed partial writes require a fresh prefill. The engine cannot replay
+  a partially executed request on a different device. Backend execution
+  failures temporarily exclude a measured route for later requests of
+  that shape. Invalid input and cancellation do not penalize the route.
+- Calibration uses [disjoint examples and checks](API.md#calibration-and-failure-handling)
+  with the same `sequence` structure as the CLI call. It compares each
+  output row with an independent full-prefix evaluation of the same IR.
+  The same control checks the deployed baseline, the other routes and
+  the final complete cycle of every timing round. Each row must have
+  relative L2 error below 0.005. If the untiled CPU reference cannot fit,
+  calibration cannot qualify that class. A timed growing-prefix recompute
+  candidate is only available for closed requests within `maxRows`.
+  Interactive calls never retain inputs to implement replay.
+- Ordinary forward, prefill alone, each known continuation length and an
+  open stream are distinct request classes. A prefill-only measurement
+  cannot qualify decoding. An open stream uses the baseline without
+  matching evidence. Selection may change on a new request.
+  Interactive latency feedback sums service intervals, excluding the gap
+  between calls. It does not infer a continuous power window. The same
+  engine discards any partly collected shared-power window interrupted
+  by an interactive step.
+- Model samples or an installed matching plan can drive automatic selection.
+  Local learning from application requests is opt-in. The framework needs
+  trusted power observations to optimize energy. Otherwise it reports the
+  latency fallback or an unmeasured baseline.
+
+## Device residence
+
+The CPU route uses Accelerate and paged state. Depending on the operations
+and the host, additional routes may combine MPSGraph or generated Core ML
+regions with host state or private Metal state. An eligible Metal route
+keeps row operators, immutable parameters and all recurrent state on the
+GPU side, with bounded command batches. For dense generation, the streaming
+routes embed successive prompt tiles on demand and read only the final
+hidden row for the vocabulary projection. They do not keep a prompt-length
+array of embeddings. Eager comparison routes account separately for the
+full activation set and tiled score workspace or fused projection scratch.
+The compiler can also keep state on Metal
+and run unsupported row operators on the host. A device preference permits
+system fallback.
+
+The planner also offers two-phase routes when it can keep state on the
+same device. For example, `sequence/prefill-ane+metal` uses eligible
+Core ML regions for prefill, then keeps all continuation rows in Metal
+operators. `sequence/prefill-gpu+host` can use MPSGraph for the prompt
+and Accelerate for the continuation. On both paths, stateful operations
+have the same owner in both phases. Only immutable regions change.
+A one-row tail of a prompt still uses the prompt schedule. These routes
+are omitted for a known zero-step horizon. `Route.stages` describes
+prefill and `Route.decodeStages` gives the continuation override, if any.
+The scheduler compares the complete request with uniform alternatives.
+A candidate is never assembled from the winners of separate phase timings.
+
+An activation has a completed producer and lazily materialized views.
+[Shared Metal storage](https://developer.apple.com/documentation/metal/mtlstoragemode/shared)
+backs the row-major MPSGraph view or a channel-major Core ML view. A layout
+change uses a Metal transpose unless one dimension is 1. Each view is
+reused until its last consumer. A CPU reader materializes a host matrix.
+The implementation checks the actual returned allocation when requesting
+[Core ML output backings](https://developer.apple.com/documentation/coreml/mlpredictionoptions/outputbackings).
+It copies the returned result if the framework chose another allocation.
+
+`Receipt.residency` covers one completed request and
+`GraphSession.Status.residency` accumulates through the last completed
+step. A missing field means the execution supplied no counters.
+
+| Counter | Meaning |
+| --- | --- |
+| `uploadedBytes`, `readbackBytes` | Logical activations crossing the host boundary, including host-backed projections and region calls |
+| `deviceLayoutBytes` | Output bytes of explicit device transposes |
+| `sharedHandoffs`, `crossBackendBytes` | Reads of an existing device result and the subset of logical bytes crossing device layouts |
+| `fallbackCopyBytes` | Returned results copied into an Adaptive-managed device view |
+| `sequenceSubmissions` | Explicit Metal sequence command buffers committed by Adaptive |
+
+These counters exclude private framework work, weight upload and internal
+memory traffic. They cannot establish zero-copy execution, physical bandwidth,
+ANE occupancy or the number of kernels dispatched by Apple frameworks.
+
+## Opaque Core AI assets
+
+```swift
+let model = try await Adaptive.load(model: assetURL, goal: .performance)
+let stream = try model.nativeSession(startingAt: "prefill")
+let first = try await stream.call(FunctionInput("prefill", promptInputs))
+let next = try await stream.call(FunctionInput("decode", tokenInputs))
+try await stream.reset()
+```
+
+Use the actual entry and input names from the asset. The first entry may be
+omitted if exactly one mutable function exists. Each subsequent function must
+belong to the same loaded program and expose identical state descriptors.
+Public state descriptors do not reveal internal operator placements,
+masking rules or valid token positions.
+
+### Declared explicit feedback
+
+An asset author can embed a JSON string under `adaptive.sequence` in creator
+metadata. The following example declares a maximum of 16 continuation calls.
+These are model-defined interface names.
+
+```json
+{
+  "version": 1,
+  "prefill": "begin",
+  "decode": "advance",
+  "limit": 16,
+  "links": {"prior": "next"},
+  "retained": {"history": "prefix"},
+  "zeroed": ["prior"]
+}
+```
+
+```swift
+let session = try model.sequenceSession()
+let initial = try await session.prefill(promptInputs)
+let following = try await session.decode(tokenInputs)
+try await session.reset()
+```
+
+- A link maps a decode input to the updated output of both functions.
+  A retained input comes only from the first output and stays unchanged.
+- Omit `zeroed` if the first function produces its own initial cache or if
+  the caller supplies the initial binding. Named zero inputs require a
+  fixed, compatible descriptor on the first function. The caller cannot
+  override a managed binding.
+- Native state names come from the public descriptors. They have to match
+  across both entries. Adaptive validates the declared names at import and
+  checks shapes and scalar types before running a session.
+- Use `model.sequenceContract` or `inspect` to see a declared mapping.
+  If there is none, pass `SequenceSession.Contract` explicitly. Adaptive
+  cannot infer cache semantics from names or equal shapes alone.
+
+The interactive opaque session pins one loaded program. This mapping never
+enables cross-program state migration. The ordinary stateless calibration
+path cannot qualify a native sequence.
+
+### Scheduled whole requests on declared assets
+
+For an asset with `adaptive.sequence`, supply a closed sequence to qualify
+and schedule the complete request, including prefill and each decode.
+
+```swift
+let result = try await model.call(.recurrent(
+    prefill: promptInputs, decode: [firstTokenInputs, secondTokenInputs]))
+print(result.receipt.decision.route)
+print(result.output.keys.sorted())
+```
+
+The Swift call, CLI and model samples use the same representation. In JSON
+use `"entry":"adaptive.sequence/2"`, with the actual continuation count.
+Binding keys are `prefill/<input>`, `decode/0/<input>`, `decode/1/<input>`
+and so on. The count is explicit because a step driven by feedback can
+have no external inputs. Public output names use the same prefixes.
+Hidden state never enters the response.
+
+The execution validates all steps before starting. It admits a single
+program for the entire request, reserves state against the model's shared
+budget, and compares each public tensor independently during qualification.
+Fixed response descriptors contribute to the admission estimate. A dynamic
+output can require additional space. The model's declared limit applies,
+with at most 65,536 continuation calls in one collected response. A closed
+request must expose an output at each decode or, for zero steps, at prefill.
+The engine uses a separate request class per input shape sequence and step
+count. Without qualifying evidence it selects the safe baseline.
+
+The `feedback.aimodel` fixture uses a running sum. After generating fresh
+fixtures as described in the README, the example should return `6`, `14`
+and `24` in each channel. These are expected values, pending verification.
+
+```sh
+adaptive-inference inspect "$FIXTURES/feedback.aimodel"
+adaptive-inference run "$FIXTURES/feedback.aimodel" "$FIXTURES/feedback-call.json" --unit cpu
+adaptive-inference calibrate "$FIXTURES/feedback.aimodel" "$FIXTURES/feedback-samples.json" --save "$PLAN"
+adaptive-inference run "$FIXTURES/feedback.aimodel" "$FIXTURES/feedback-call.json" --plan "$PLAN"
+```

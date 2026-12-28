@@ -5,7 +5,7 @@ import Foundation
 /// links carry explicit state directly as NDArrays. Native state is private
 /// to the program and is never exported as part of the returned outputs.
 public actor SequenceSession {
-    public struct Contract: Sendable {
+    public struct Contract: Sendable, Encodable, Equatable {
         public let prefill: String
         public let decode: String
         public let limit: Int
@@ -14,10 +14,13 @@ public actor SequenceSession {
         /// Decode input name -> immutable prefill output. Carried without a per-step write.
         public let retained: [String: String]
         public let native: Set<String>
+        /// Explicit feedback inputs initialized to zero by the session.
+        public let zeroed: Set<String>
 
         public init(
             prefill: String = "prefill", decode: String = "decode", limit: Int,
-            links: [String: String] = [:], retained: [String: String] = [:], native: Set<String> = []
+            links: [String: String] = [:], retained: [String: String] = [:], native: Set<String> = [],
+            zeroed: Set<String> = []
         ) {
             self.prefill = prefill
             self.decode = decode
@@ -25,11 +28,14 @@ public actor SequenceSession {
             self.links = links
             self.retained = retained
             self.native = native
+            self.zeroed = zeroed
         }
     }
 
     private let program: Program
+    private let meteredOwner: Engine<CoreWorkload>?
     private let stateBudget: MemoryBudget?
+    private let zeroInputs: [String: NDArrayDescriptor]
     public nonisolated let stateBytes: Int
     private var reservation: MemoryBudget.Reservation?
     public nonisolated let contract: Contract
@@ -39,11 +45,19 @@ public actor SequenceSession {
     public private(set) var steps: Int?
 
     public init(program: Program, contract: Contract, stateBudget: MemoryBudget? = nil) throws {
+        try self.init(program: program, contract: contract, stateBudget: stateBudget, meteredOwner: nil)
+    }
+
+    init(
+        program: Program, contract: Contract, stateBudget: MemoryBudget?, meteredOwner: Engine<CoreWorkload>?
+    ) throws {
+        self.meteredOwner = meteredOwner
         guard let a = program.descriptors[contract.prefill], let b = program.descriptors[contract.decode],
             contract.limit > 0, Set(a.stateNames) == contract.native,
             Set(b.stateNames) == contract.native,
             Set(contract.links.values).union(contract.retained.values).count == contract.links.count
                 + contract.retained.count,
+            contract.zeroed.isSubset(of: contract.links.keys),
             Set(contract.links.keys).isDisjoint(with: contract.retained.keys),
             contract.native.isDisjoint(with: contract.links.keys),
             contract.native.isDisjoint(with: contract.retained.keys)
@@ -65,13 +79,21 @@ public actor SequenceSession {
                 throw AdaptiveError("incompatible native state")
             }
         }
+        var zeroInputs = [String: NDArrayDescriptor]()
         for (input, output) in contract.links {
-            guard a.inputNames.contains(input), b.inputNames.contains(input), a.outputNames.contains(output),
+            guard b.inputNames.contains(input), a.outputNames.contains(output),
                 b.outputNames.contains(output), case .ndArray(let target) = b.inputDescriptor(of: input)
             else {
                 throw AdaptiveError("invalid recurrent port")
             }
             var ports = [target]
+            if contract.zeroed.contains(input) {
+                guard a.inputNames.contains(input), case .ndArray(let seed) = a.inputDescriptor(of: input),
+                    seed.shape == target.shape, seed.scalarType == target.scalarType
+                else { throw AdaptiveError("invalid initial feedback descriptor") }
+                zeroInputs[input] = seed
+                ports.append(seed)
+            }
             for d in [a, b] {
                 guard case .ndArray(let source) = d.outputDescriptor(of: output),
                     source.shape == target.shape, source.scalarType == target.scalarType
@@ -92,6 +114,7 @@ public actor SequenceSession {
             }
             try account([source, target])
         }
+        self.zeroInputs = zeroInputs
         self.stateBytes = extent
         self.program = program
         self.stateBudget = stateBudget
@@ -113,13 +136,25 @@ public actor SequenceSession {
     @discardableResult
     public func prefill(_ inputs: [String: NDArray]) async throws -> [String: NDArray] {
         guard !busy else { throw AdmissionFailure.busy }
-        let space = try stateBudget?.reserve(stateBytes)
-        let state = contract.native.isEmpty ? nil : try program.makeState(for: contract.prefill)
-        // A replacement prompt does not invalidate a working session if it
-        // fails before publishing its own new state.
+        try require(contract.zeroed.isDisjoint(with: inputs.keys), "initial feedback is owned by the session")
+        try Task.checkCancellation()
+        try program.validateInputs(contract.prefill, inputs: inputs, suppliedBySession: contract.zeroed)
         busy = true
         defer { busy = false }
-        let result = try await program.run(contract.prefill, inputs: inputs, state: state)
+        if let meteredOwner {
+            return try await meteredOwner.duringInteractiveStep { try await self.replace(inputs) }
+        }
+        return try await replace(inputs)
+    }
+
+    private func replace(_ inputs: [String: NDArray]) async throws -> [String: NDArray] {
+        // A replacement prompt does not invalidate a working session if it
+        // fails before publishing its own new state.
+        let space = try stateBudget?.reserve(stateBytes)
+        let state = contract.native.isEmpty ? nil : try program.makeState(for: contract.prefill)
+        var prompt = inputs
+        for (name, spec) in zeroInputs { prompt[name] = try ProgramState.zeroed(spec) }
+        let result = try await program.run(contract.prefill, inputs: prompt, state: state)
         var (output, next) = try split(result)
         for (input, name) in contract.retained {
             guard let value = output.removeValue(forKey: name) else {
@@ -140,11 +175,21 @@ public actor SequenceSession {
             throw AdaptiveError("prompt required or generation limit reached")
         }
         try require(Set(carry.keys).isDisjoint(with: inputs.keys), "explicit state owned by the session")
+        let token = inputs.merging(carry) { _, v in v }
+        try Task.checkCancellation()
+        try program.validate(contract.decode, inputs: token, state: native)
         busy = true
         defer { busy = false }
+        if let meteredOwner {
+            return try await meteredOwner.duringInteractiveStep { try await self.advance(token, after: n) }
+        }
+        return try await advance(token, after: n)
+    }
+
+    private func advance(_ token: [String: NDArray], after n: Int) async throws -> [String: NDArray] {
+        try Task.checkCancellation()
         do {
-            let result = try await program.run(
-                contract.decode, inputs: inputs.merging(carry) { _, v in v }, state: native)
+            let result = try await program.run(contract.decode, inputs: token, state: native)
             let (output, next) = try split(result)
             for (key, value) in next { carry[key] = value }
             steps = n + 1

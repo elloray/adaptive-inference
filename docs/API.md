@@ -1,6 +1,6 @@
 # Native Swift API
 
-`AdaptiveInference` is a SwiftPM library for Apple silicon and macOS 27 or later. The package links the system Core AI, Metal, MPS, Accelerate, Core ML device discovery, CryptoKit and IOKit frameworks. Model discovery, verification, execution, dispatch and calibration run in Swift. No model or executable plugin is fetched.
+`AdaptiveInference` is a SwiftPM library for Apple silicon and macOS 27 or later. The package links the system Core AI, Metal, MPS, Accelerate, Core ML, CryptoKit and IOKit frameworks. Model discovery, verification, execution, dispatch and calibration run in Swift. No model or executable plugin is fetched.
 
 ## Application entry
 
@@ -180,12 +180,13 @@ and timings can be sensitive.
 
 | Source | Requirements | Initial uncalibrated execution |
 | --- | --- | --- |
-| `.aimodel` file or directory | Exposed function descriptions and compatible NDArrays | System default, or an explicit `preference` |
+| `.aimodel` file or directory | Exposed function descriptions and compatible NDArrays | System default, CPU for guarded mutable updates, or an allowed explicit `preference` |
 | Directory with `adaptive-graph.json` | Named reference, equivalent stateless implementations, per-asset fingerprints | The manifest's reference |
-| [ONNX file](EDITABLE.md#supported-onnx-contract) | One Float32 input, one output, supported visible operators | Host, or a pinned graph route |
-| Directory with [`adaptive-tensors.json`](EDITABLE.md) | Inline Float32 weights and named operations | Host, or a pinned graph route |
+| [ONNX file](EDITABLE.md#supported-onnx-contract) | Synchronized Float32 inputs, one data output, optional validated attention or recurrent state ports | Host, or a pinned graph route |
+| Directory with [`adaptive-tensors.json`](EDITABLE.md) | Named operations, inline Float32 or adjacent Safetensors weights | Host, or a pinned graph route |
+| Single [Safetensors file](EDITABLE.md#external-and-embedded-weights) | Embedded version 2 graph and exact parameter inventory | Host, or a pinned graph route |
 | Directory with `echo-model.json` | Verified ASR export, tokenizer, embedding scales, audio encoder and mutable decoder | System encoder, neural-engine decoder preference on hosts exposing one, greedy prefill |
-| Directory with `config.json` | Supported Qwen2 dense causal architecture, tokenizer and Safetensors file or shard index | Accelerate projections and paged CPU KV |
+| Directory with `config.json` | Supported dense Qwen2, Qwen3, Llama or Mistral configuration, tokenizer and Safetensors file or shard index | Accelerate projections and paged CPU KV |
 
 The importer owns each architecture's semantics. An unsupported configuration throws. Treat model packages and calibration inputs as trusted application assets. Supply a separate digest pin to detect replacement. A checksum stored beside a file checks internal consistency only. The runtime checks paths, sizes and digests before loading. Keep the underlying files immutable throughout use.
 
@@ -204,7 +205,16 @@ Applications with existing Core AI NDArrays should pass `FunctionInput("main", [
 {"entry":"main","inputs":{"x":{"dtype":"float32","shape":[2],"values":[0.5,-1]}}}
 ```
 
-`adaptive-inference inspect` reads public program summaries. `run MODEL CALL.json` returns named outputs. The automatic path accepts stateless functions. Use `Program` or `SequenceSession` for mutations.
+`adaptive-inference inspect` reads public program summaries. `run MODEL CALL.json` returns named outputs. An individual function call accepts stateless entries. For mutable buffers use a [native session](STREAMING.md#opaque-core-ai-assets). The importer excludes the system and Neural Engine preferences before specializing a program with a guarded mutable slice update.
+
+An exporter may describe prefill and decode entries, feedback ports, zero initialization and a step limit in [`adaptive.sequence`](STREAMING.md#declared-explicit-feedback). Interactive clients can then use `sequenceSession()`. Pass a [complete request](STREAMING.md#scheduled-whole-requests-on-declared-assets) to qualify and schedule it by shape and continuation count.
+
+```swift
+let result = try await model.call(.recurrent(prefill: inputs, decode: [step1, step2]))
+```
+
+The declaration contains no device policy. Each closed request binds fresh state to one loaded program. The CLI and calibration samples use the same `adaptive.sequence/N` entry and namespaced input keys.
+
 
 ### Discovering paths in one program
 
@@ -304,10 +314,18 @@ File import and native Swift share `TensorProgram`. Construct
 `TensorGraph(program: program)` to request automatic region generation,
 or pass `generateRegions: false` to keep only the original route types.
 `program.steps` contains the ordered executable operations. `program.analyze(rows:)`
-checks the concrete shape. The external input name is available as
-`program.input` and is normalized to `input` in the internal graph.
+checks the concrete shape. `program.inputs` lists the external ports in
+declaration order. Multiple synchronous inputs become one internal matrix
+and checked channel slices. `program.input` gives the name for a single port.
 For a [supported file](EDITABLE.md), `Adaptive.load(model:goal:)` does this
 automatically. Use `EditableModel(at:)` to inspect the IR before running it.
+
+For both file import and `Adaptive.load(model: program)`, a live causal
+graph can expose an [incremental session](STREAMING.md). Use
+`handle.graphState`, `program.stateSchema` or the inspection JSON to see
+the inferred slots. A closed sequence is a separate calibration class.
+`receipt.residency` reports per-call materializations and device handoffs.
+A nil value means this route supplies no such instrumentation.
 
 The original `TensorGraph(inputWidth:steps:weights:...)` initializer keeps
 its explicit device menu.
@@ -479,9 +497,32 @@ The speech adapter implements these contracts with a single outstanding encoder 
 
 ### Text
 
-`Prompt([1, 2, 3], maximum: 8)` operates on token IDs and returns `Generation` including tokens and prefill/decode times. The request class includes original prompt length and maximum decode steps after the first token. The engine has no access to the eventual stopping point. Dense implementations include `cpu/full`, `cpu/paged`, `cpu/fused` and `mps/paged`. MPS accelerates projections while attention and sampling stay on the host. Text generation accepts the supported tokenizer representation. Use token IDs when the tokenizer normalizer or text encoder is unsupported.
+`DenseDecoder` reads supported Hugging Face configurations and Safetensors.
+`Qwen2` remains a source-compatible alias. The importer recognizes dense
+Qwen2, Qwen3, Llama and Mistral with SiLU gated MLPs, RMSNorm and unscaled
+full-width rotary embedding. It checks per-layer attention windows, head
+sizes, Q/K normalization, biases, tied embeddings and the complete weight
+inventory. Expert models, custom code, quantized dense weights, scaled
+RoPE and unrecognized configurations are rejected. The speech importer
+has its own quantized contract.
 
-Optional exported prefill/decode functions are listed in `programs/index.json` as objects with `name`, `preference` and `digest`. The latter binds the corresponding `programs/NAME/program.json`. Its model identity, prompt length, capacity, precision and asset fingerprint must match. A separately trusted weights pin also requires a trusted index pin. The graph owns its exact prompt class and maximum capacity. Only compatible classes enter comparison. The CLI accepts these pins through `--digest` and `--program-index-digest`. To check a specific exported route, pass its identifier from a qualified plan to `generate --route`. Supply no route to let the scheduler choose.
+Use `Prompt([1, 2, 3], maximum: 8)` to supply token IDs. Text entry also
+requires compatible tokenizer rules. Supported paths include a subset of
+ByteLevel BPE and SentencePiece-style BPE with byte fallback. No external
+tokenizer code is executed. Chat templates and prompt formatting belong
+to the application. `Generation` includes the token IDs, decoded text,
+prefill time, individual decode times and optional residency counters.
+
+The request class contains the original prompt length and maximum decode
+steps after the first token. The stopping point can be earlier. The
+`cpu/paged` baseline lowers the decoder body into the same streaming IR as
+other graphs. `cpu/full` recomputes the prefix. `cpu/fused` and `mps/paged`
+combine projections with host attention. Generated `sequence/` routes
+can also hold recurrent state on Metal. The embedding and vocabulary head
+stay on the host. Enrollment compares per-step logits with the independent
+full-prefix implementation and requires token agreement.
+
+Optional exported prefill/decode functions for the original full-attention Qwen2 contract are listed in `programs/index.json` as objects with `name`, `preference` and `digest`. The latter binds the corresponding `programs/NAME/program.json`. Its model identity, prompt length, capacity, precision and asset fingerprint must match. A separately trusted weights pin also requires a trusted index pin. The graph owns its exact prompt class and maximum capacity. Only compatible classes enter comparison. The CLI accepts these pins through `--digest` and `--program-index-digest`. To check a specific exported route, pass its identifier from a qualified plan to `generate --route`. Supply no route to let the scheduler choose.
 
 ## Calibration and failure handling
 
@@ -504,7 +545,7 @@ The calibration input is a JSON array with one object per request class. Each ob
 
 For energy, supply a live, trusted, timestamped log with `--power-file`. The CLI ignores earlier records, checks ordering and coverage, trims the first 300 and last 100 ms of each window and requires at least ten samples. The included experiment uses `macmon pipe -i 100` under an exclusive host lock. No meter is started by the library. Apps can supply a `Calibrator.Meter` instead. The framework times complete cycles in rotated order, with at least 12 warmups, 450 ms of warming and 2 s per timed window by default. Faster implementations can repeat more full cycles. Power is averaged per window, then multiplied by that window's mean ms. Scores use medians of matched rounds. When the measured reference is feasible, compare each candidate with that reference before minimizing cost. A replacement needs a cost median at least 3% lower (strictly below 97% of the reference), a majority of paired wins and a median paired reduction above both 3% and the median absolute deviation of the reductions. A noisy lowest median cannot hide a consistent alternative. If none pass, retain the reference.
 
-Calibration requires exact speech and generation token sequences. Native speech enrollment also compares the valid encoder embedding vectors with the reference at relative L2 below 0.005. Agreement on a few examples cannot certify a route for every utterance. Use a representative development set and keep an independent evaluation set. Graphs require matching keys, shapes, types and finite values, exact integers and relative L2 below 0.005 on floating outputs. Numerical mismatches are attached to a request class. Initialization and execution failures can exclude a whole route. A class with no measurements cannot inherit another class's result. The public calibration API runs trusted candidates in-process. Use the isolated qualification tools before registering experimental assets that could terminate the host.
+Calibration requires exact speech and generation token sequences. Native speech enrollment also compares the valid encoder embedding vectors with the reference at relative L2 below 0.005. Agreement on a few examples cannot certify a route for every utterance. Use a representative development set and keep an independent evaluation set. Graphs require matching keys, shapes, types and finite values, exact integers and relative L2 below 0.005 on floating outputs. Generated sequence routes must pass the same bound on each prompt and decode row against a full forward call. Numerical mismatches are attached to a request class. Initialization and execution failures can exclude a whole route. A class with no measurements cannot inherit another class's result. The public calibration API runs trusted candidates in-process. Use the isolated qualification tools before registering experimental assets that could terminate the host.
 
 ### When to split a graph
 
@@ -672,7 +713,7 @@ Use `Dataflow` for explicit dependencies, `TensorGraph` for editable projections
 
 - `ProgramStore` deduplicates preparation, reports reuse and returns immutable handles. `specialize` requests the system specialization without loading a named function. `prime` resolves functions. Apple controls persistence of this cache. `ArtifactStore` publishes verified builder results separately under a content key. Only application-supplied closures build new artifacts.
 - Share a store explicitly to reuse handles across independent loads. A model handle keeps programs alive after LRU eviction. Calls on one program serialize across suspension points. A published asset, loaded function, route plan and mutable state have separate lifetimes.
-- An optional `MemoryBudget` can be shared across `LoadOptions.stateBudget`, `SequenceWorkload`, `SequenceSession` and explicit `Program.makeState(for:budget:)` calls. It covers retained state exposed by descriptors, logical text KV or allocated host pages. Framework-internal temporaries and the full process footprint are outside the budget. A replacement prefill reserves its state before releasing the previous prompt. Admission can fall back before dispatch. If a race consumes the last space afterwards, execution fails without replay.
+- An optional `MemoryBudget` can be shared across `LoadOptions.stateBudget`, `SequenceWorkload`, `SequenceSession` and explicit `Program.makeState(for:budget:)` calls. It covers state exposed by descriptors, logical text KV, allocated host pages or full reservations for generated stream slots. A shared `MemoryBudget` can also be passed to `Adaptive.load(model: program, stateBudget:)`. Framework-internal temporaries and the full process footprint are outside the budget. A replacement prefill reserves its state before releasing the previous prompt. Admission can fall back before dispatch. If a race consumes the last space afterwards, execution fails without replay.
 - Native states come from `Program.makeState(for:)`. A state can move between compatible functions of its owner. A failed submitted call poisons that state. Explicit KV can cross a declared compatible boundary. `SequenceSession` enforces prefill, reset and step limits.
 - Only a pre-dispatch `AdmissionFailure` can trigger immediate reselection. Explicit routes propagate the failure. A submitted inference is never replayed. A measured regression can trigger a trial after three consistent observations, with a noise margin and rollback. After a switch the controller waits for three consecutive usable observations. Three missing measurements during a trial end it without attributing a speedup. If a previously slow route recovers, it can be tried again after at least six valid observations on the replacement and a new sustained regression. Without live energy readings, energy mode uses the calibrated table and admission feedback.
 - Cache repair is opt-in. Only a cached ANE model for which **all** entries fail with the recognized Foundation lookup error is eligible. A description such as `nilError` without the original type is insufficient. The store checks memory pressure before and after acquiring the lock, reopens the entire family, then checks pressure again before attempting an intervention.

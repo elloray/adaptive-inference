@@ -5,10 +5,23 @@ import Foundation
 public struct BoundRoute<Input: Sendable, Output: Sendable>: Sendable {
     public let setupMS: Double
     public let run: @Sendable (Input) async throws -> Output
+    // Diagnostics travel with this invocation, even if a different request
+    // finishes while this actor is suspended. Never store "last run" counters.
+    let reported: @Sendable (Input) async throws -> (output: Output, residency: TensorResidency?)
 
     public init(setupMS: Double = 0, run: @escaping @Sendable (Input) async throws -> Output) {
         self.setupMS = setupMS
         self.run = run
+        self.reported = { input in (try await run(input), nil) }
+    }
+
+    init(
+        reportingSetupMS: Double,
+        operation: @escaping @Sendable (Input) async throws -> (output: Output, residency: TensorResidency?)
+    ) {
+        setupMS = reportingSetupMS
+        reported = operation
+        run = { input in try await operation(input).output }
     }
 }
 
@@ -26,6 +39,9 @@ public protocol Workload: Sendable {
     /// A compiled specialization may only be warm for one shape.
     func residentRoutes(for request: RequestClass) async -> Set<String>
     func bind(_ request: RequestClass, route: String, resources: Resources) async throws -> BoundRoute<Input, Output>
+    /// Optional independent control for qualification. The production baseline
+    /// is still timed and must agree with this output for every example.
+    func bindReference(_ request: RequestClass, resources: Resources) async throws -> BoundRoute<Input, Output>
     var availableRoutes: Set<String> { get async }
     func available(for request: RequestClass) async -> Set<String>
     /// Optional timing shortlist during unmetered enrollment. Only qualified
@@ -49,6 +65,9 @@ public extension Workload {
     func bind(_ request: RequestClass, route: String, resources: Resources) async throws -> BoundRoute<Input, Output> {
         try await admit(request, route: route, resources: resources)
         return BoundRoute { try await self.execute($0, route: route) }
+    }
+    func bindReference(_ request: RequestClass, resources: Resources) async throws -> BoundRoute<Input, Output> {
+        try await bind(request, route: baseline, resources: resources)
     }
     func variableWork(_ output: Output) -> VariableWork? { nil }
     var availableRoutes: Set<String> { Set(identity.routes.map(\.id)) }
@@ -93,6 +112,9 @@ public struct Receipt: Codable, Sendable {
     public let energyMJ: Double?
     /// Duration used by the online latency controller, if it consumed feedback.
     public let feedbackMS: Double?
+    /// Logical transfers visible to the tensor executor. Opaque programs
+    /// return nil. A measured CPU path can report zero transfers.
+    public let residency: TensorResidency?
 }
 
 public struct Inference<Output: Sendable>: Sendable {
@@ -208,32 +230,20 @@ public actor Engine<Model: Workload> {
         }
     }
 
-    /// A per-request objective reuses the loaded model and its measured plan.
-    /// It does not mutate the default or retarget another request in flight.
-    public func run(_ input: Model.Input, goal override: Goal? = nil) async throws -> Inference<Model.Output> {
-        let goal = override ?? self.goal
-        let start = ContinuousClock.now
-        let request = try model.classify(input)
-        let live = resources()
-        guard !readingMeter else { throw AdmissionFailure.busy }
-        readingMeter = meter != nil
-        var completedRequest = false
-        if sharedPower != nil { intervals.begin() }
-        defer {
-            readingMeter = false
-            if sharedPower != nil {
-                if !completedRequest { interrupted(intervals.discard()) }
-                intervals.end()
-            }
-        }
+    /// Common admission for whole requests and interactive sessions. Candidate
+    /// preparation may fail over before dispatch. No user operation runs here.
+    private func select<Binding: Sendable>(
+        _ request: RequestClass, goal: Goal, live: Resources, candidates: Set<String>,
+        prepare: @Sendable (String) async throws -> Binding
+    ) async throws -> (Decision, Binding, [String: String]) {
         let decision: Decision
-        let bound: BoundRoute<Model.Input, Model.Output>
-        var allowed = await model.available(for: request)
+        let bound: Binding
+        var allowed = candidates
         var declined = [String: String]()
         switch mode {
         case .fixed(let id):
             try require(allowed.contains(id), "explicit route is unavailable")
-            bound = try await model.bind(request, route: id, resources: live)
+            bound = try await prepare(id)
             decision = Decision(
                 route: id, requested: goal, objective: goal, calibrated: false,
                 reason: "explicit route", switched: false, estimatedMS: nil, estimatedMJ: nil)
@@ -257,7 +267,7 @@ public actor Engine<Model: Workload> {
                     expectedUses: expectedUses)
                 let candidate = proposal.decision
                 do {
-                    let binding = try await model.bind(request, route: candidate.route, resources: live)
+                    let binding = try await prepare(candidate.route)
                     try Task.checkCancellation()
                     guard scheduler.accept(proposal) else { throw AdmissionFailure.unavailable }
                     bound = binding
@@ -274,6 +284,53 @@ public actor Engine<Model: Workload> {
                 }
             }
         }
+        return (decision, bound, declined)
+    }
+
+    /// Never replay a submitted request. Input errors and cancellation do
+    /// not disqualify an otherwise usable route.
+    func executionFailed(_ error: any Error, decision: Decision, for request: RequestClass) {
+        if error is ProgramFailure { scheduler.exclude(decision.route) }
+        if error is RegionExecutionFailure, decision.estimatedMS != nil {
+            cooldown[request, default: [:]][decision.route] = 3
+        }
+    }
+
+    private func recordCompletion(_ decision: Decision, for request: RequestClass) {
+        scheduler.recordCompletion(decision, for: request)
+        if decision.graph != nil {
+            let previous = repeated.flatMap { $0.request == request ? $0.count : nil } ?? 0
+            repeated = (request, min(4096, previous + 1))
+        } else {
+            repeated = nil
+        }
+    }
+
+    /// A per-request objective reuses the loaded model and its measured plan.
+    /// It does not mutate the default or retarget another request in flight.
+    public func run(_ input: Model.Input, goal override: Goal? = nil) async throws -> Inference<Model.Output> {
+        let goal = override ?? self.goal
+        let start = ContinuousClock.now
+        let request = try model.classify(input)
+        let live = resources()
+        guard !readingMeter else { throw AdmissionFailure.busy }
+        readingMeter = meter != nil
+        var completedRequest = false
+        if sharedPower != nil { intervals.begin() }
+        defer {
+            readingMeter = false
+            if sharedPower != nil {
+                if !completedRequest { interrupted(intervals.discard()) }
+                intervals.end()
+            }
+        }
+        let candidates = await model.available(for: request)
+        let workload = self.model
+        let (decision, bound, declined) = try await select(
+            request, goal: goal, live: live, candidates: candidates
+        ) { id in
+            try await workload.bind(request, route: id, resources: live)
+        }
         try Task.checkCancellation()
         let ready = ContinuousClock.now
         let before = meter?()
@@ -281,15 +338,11 @@ public actor Engine<Model: Workload> {
             sharedPower != nil && decision.objective == .energy && decision.calibrated ? Date() : nil
         let submitted = ContinuousClock.now
         let result: Model.Output
+        let residency: TensorResidency?
         do {
-            result = try await bound.run(input)
+            (result, residency) = try await bound.reported(input)
         } catch {
-            // No replay of a partially submitted request. Resource failures can
-            // exclude a route for the next request, input errors cannot.
-            if error is ProgramFailure { scheduler.exclude(decision.route) }
-            if error is RegionExecutionFailure, decision.estimatedMS != nil {
-                cooldown[request, default: [:]][decision.route] = 3
-            }
+            executionFailed(error, decision: decision, for: request)
             throw error
         }
         let completed = ContinuousClock.now
@@ -312,13 +365,7 @@ public actor Engine<Model: Workload> {
             feedback = scheduler.observe(
                 decision, for: request, ms: executionMS, mj: energy, work: work)
         }
-        scheduler.recordCompletion(decision, for: request)
-        if decision.graph != nil {
-            let previous = repeated.flatMap { $0.request == request ? $0.count : nil } ?? 0
-            repeated = (request, min(4096, previous + 1))
-        } else {
-            repeated = nil
-        }
+        recordCompletion(decision, for: request)
         completedRequest = true
         if let completedReference, decision.route == model.baseline,
             decision.estimatedMS == nil, !Task.isCancelled
@@ -331,7 +378,71 @@ public actor Engine<Model: Workload> {
                 decision: decision, planSource: planSource, request: request,
                 elapsedMS: elapsed, schedulerMS: milliseconds(ready - start), executionMS: executionMS,
                 resources: live,
-                declined: declined, energyMJ: energy, feedbackMS: feedback))
+                declined: declined, energyMJ: energy, feedbackMS: feedback, residency: residency))
+    }
+}
+
+extension Engine {
+    // An interactive step is not a continuous whole-request meter window.
+    // Exclude overlapping work on this engine and drop incomplete intervals
+    // even if the step finished in the gap between two metered requests.
+    nonisolated var tracksPower: Bool { meter != nil || sharedPower != nil }
+
+    func duringInteractiveStep<T: Sendable>(
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        guard !readingMeter else { throw AdmissionFailure.busy }
+        readingMeter = meter != nil
+        if sharedPower != nil {
+            intervals.begin()
+            interrupted(intervals.discard())
+        }
+        defer {
+            readingMeter = false
+            if sharedPower != nil { intervals.end() }
+        }
+        return try await operation()
+    }
+}
+
+extension Engine where Model == EditableModel {
+    func completedSequence(_ key: RequestClass, decision: Decision, elapsedMS: Double) {
+        guard case .dynamic = mode else { return }
+        if decision.objective == .performance {
+            _ = scheduler.observe(decision, for: key, ms: elapsedMS)
+        }
+        recordCompletion(decision, for: key)
+    }
+
+    func beginSequence(
+        _ key: RequestClass, capacity requested: Int?, goal override: Goal?
+    ) async throws -> (Decision, StreamState, [String: String]) {
+        guard let compiler = model.streaming, compiler.accepts(key) else {
+            throw AdaptiveError("graph has no incremental execution contract")
+        }
+        let live = resources()
+        let capacity: Int
+        if let requested {
+            capacity = requested
+        } else {
+            guard key.phase == StreamCompiler.openPhase else { throw AdmissionFailure.unavailable }
+            let storage: GraphStateSchema.Storage
+            if case .fixed(let id) = mode {
+                guard let placement = compiler.placements[id] else { throw AdmissionFailure.unavailable }
+                storage = placement.storage
+            } else {
+                // With no declared horizon the CPU baseline owns the
+                // admission policy. Never guess a future decode count.
+                storage = .pagedCPU
+            }
+            capacity = try compiler.openCapacity(after: key.shape[0], storage: storage)
+        }
+        let candidates = compiler.available(key, capacity: capacity, interactive: true)
+        guard !candidates.isEmpty else { throw AdmissionFailure.insufficientMemory }
+        return try await select(key, goal: override ?? goal, live: live, candidates: candidates) { id in
+            let binding = try await compiler.bind(key, route: id, capacity: capacity, resources: live)
+            return try binding.makeState()
+        }
     }
 }
 

@@ -50,25 +50,10 @@ struct Parameters {
     var names: Set<String> { Set(files.keys) }
 
     func read(_ name: String, _ shape: [Int]) throws -> [Float] {
-        guard let file = files[name], let field = file.fields[name] else {
+        guard let file = files[name] else {
             throw AdaptiveError("missing \(name)")
         }
-        let start = try file.offset(name, shape, types: ["F32", "F16", "BF16"])
-        let count = try product(shape)
-        let values = file.bytes.withUnsafeBytes { bytes in
-            (0..<count).map { offset -> Float in
-                switch field.dtype {
-                case "F32": return bytes.loadUnaligned(fromByteOffset: start + offset * 4, as: Float.self)
-                case "F16":
-                    return Float(bytes.loadUnaligned(fromByteOffset: start + offset * 2, as: Float16.self))
-                default:
-                    let bits = bytes.loadUnaligned(fromByteOffset: start + offset * 2, as: UInt16.self)
-                    return Float(bitPattern: UInt32(bits) << 16)
-                }
-            }
-        }
-        try require(values.allSatisfy(\.isFinite), "non-finite weight")
-        return values
+        return try file.floats(name, shape: shape)
     }
 
     func matrix(_ name: String, _ rows: Int, _ columns: Int) throws -> Matrix {

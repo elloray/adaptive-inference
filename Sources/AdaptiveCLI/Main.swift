@@ -23,7 +23,9 @@ private let help = """
     UNIT is system, cpu, gpu or ane. Direct uses system defaults unless explicitly overridden.
     Automatic speech loading prefers a single ANE decoder on compatible hosts.
     Dynamic run, generate and transcribe accept --learning bundled|disabled and --power-file JSONL.
-    For ONNX or adaptive-tensors.json use run with entry forward and the input name from inspect.
+    For ONNX or editable graphs use run with entry forward and the input names from inspect.
+    A streamable graph also accepts entry sequence with prompt and optional continuation.
+    For declared .aimodel feedback use entry adaptive.sequence/N with prefill/ and decode/i/ bindings.
     Optionally pin a route with --route.
     A model with samples may calibrate once at load. Without samples or a plan the baseline runs.
     Explicit plan errors are fatal. The CLI never collects user inputs.
@@ -119,6 +121,9 @@ private struct Inspection: Encodable {
     let parameterBytes: Int?
     var candidates: [Route]? = nil
     var editable: EditableModel.Summary? = nil
+    var family: String? = nil
+    var graphState: GraphStateSchema? = nil
+    var sequenceContract: SequenceSession.Contract? = nil
 }
 
 @main
@@ -163,7 +168,8 @@ struct CLI {
                 try write(
                     Inspection(
                         kind: "program", digest: model.digest, programs: [model.summary], parameterBytes: nil,
-                        candidates: try CoreWorkload.identity(for: model).routes))
+                        candidates: try CoreWorkload.identity(for: model).routes,
+                        sequenceContract: try model.declaredSequence()))
             } else if FileManager.default.fileExists(atPath: root.appending(path: GraphFamily.filename).path) {
                 let model = try GraphFamily(at: root, trustedDigest: digest)
                 try write(
@@ -187,10 +193,15 @@ struct CLI {
                     Inspection(kind: "speech", digest: model.identity, programs: summaries, parameterBytes: nil)
                 )
             } else {
-                let model = try Qwen2(at: root, trustedDigest: digest)
+                let model = try DenseDecoder(at: root, trustedDigest: digest)
+                // Report generated candidates without specializing any graph
+                // or opening optional, pre-exported programs during inspection.
+                let generated = try TextWorkload(model, metal: try? MetalExecutor())
                 try write(
                     Inspection(
-                        kind: "text", digest: model.identity, programs: [], parameterBytes: model.parameterBytes
+                        kind: "text", digest: model.identity, programs: [], parameterBytes: model.parameterBytes,
+                        candidates: generated.identity.routes, family: model.family.rawValue,
+                        graphState: model.body.stateSchema
                     ))
             }
         case "run":

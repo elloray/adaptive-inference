@@ -17,6 +17,8 @@ public actor PreparationPool<Key: Hashable & Sendable, Value: Sendable> {
 
     private let capacity: Int
     private let parallelism: Int
+    private let budget: Int
+    private let cost: @Sendable (Key) -> Int
     private var running = 0
     private var queue = [CheckedContinuation<Void, Never>]()
     private var entries = [Key: Entry]()
@@ -27,6 +29,18 @@ public actor PreparationPool<Key: Hashable & Sendable, Value: Sendable> {
         try require(capacity > 0 && parallelism > 0 && parallelism <= capacity, "invalid preparation budget")
         self.capacity = capacity
         self.parallelism = parallelism
+        budget = capacity
+        cost = { _ in 1 }
+    }
+
+    /// Keep a complete specialization together. Count a pending build
+    /// against the budget immediately, just like a ready entry.
+    init(capacity: Int, budget: Int, cost: @escaping @Sendable (Key) -> Int) throws {
+        try require(capacity > 0 && budget > 0, "invalid preparation budget")
+        self.capacity = capacity
+        self.parallelism = 1
+        self.budget = budget
+        self.cost = cost
     }
 
     public var count: Int { entries.count }
@@ -51,12 +65,23 @@ public actor PreparationPool<Key: Hashable & Sendable, Value: Sendable> {
             entries[key] = item
             return (item, item.ready ? .memory : .joined)
         }
-        if entries.count >= capacity {
-            let victim = entries.filter { $0.value.pins == 0 && $0.value.ready }
-                .min(by: { $0.value.accesses < $1.value.accesses })
-            guard let victim else { throw AdmissionFailure.busy }
-            entries.removeValue(forKey: victim.key)
-            preparationMS.removeValue(forKey: victim.key)
+        let required = cost(key)
+        guard required >= 0 && required <= budget else { throw AdmissionFailure.insufficientMemory }
+        var free = entries.keys.reduce(budget) { $0 - cost($1) }
+        if entries.count >= capacity || free < required {
+            let victims = entries.filter { $0.value.pins == 0 && $0.value.ready }
+                .sorted { $0.value.accesses < $1.value.accesses }
+            var count = 0
+            while entries.count - count >= capacity || free < required {
+                guard count < victims.count else { throw AdmissionFailure.busy }
+                free += cost(victims[count].key)
+                count += 1
+            }
+            // Only evict when the entire incoming specialization fits.
+            for victim in victims.prefix(count) {
+                entries.removeValue(forKey: victim.key)
+                preparationMS.removeValue(forKey: victim.key)
+            }
         }
         let id = UUID()
         let task = Task {

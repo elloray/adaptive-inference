@@ -31,10 +31,14 @@ public struct Route: Hashable, Codable, Sendable {
 
     public let id: String
     public let stages: [Stage]
+    /// Optional per-node continuation placement, chosen with the prompt
+    /// placement. A state owner cannot change between these two schedules.
+    public let decodeStages: [Stage]?
     public let additionalBytes: Int
-    public init(_ id: String, stages: [Stage], additionalBytes: Int = 0) {
+    public init(_ id: String, stages: [Stage], additionalBytes: Int = 0, decodeStages: [Stage]? = nil) {
         self.id = id
         self.stages = stages
+        self.decodeStages = decodeStages
         self.additionalBytes = additionalBytes
     }
 }
@@ -73,6 +77,12 @@ public struct PlanIdentity: Codable, Equatable, Sendable {
             try require(
                 !r.id.isEmpty && !r.stages.isEmpty && r.additionalBytes >= 0
                     && r.stages.allSatisfy { !$0.name.isEmpty && !$0.variant.isEmpty }, "invalid route")
+            if let decode = r.decodeStages {
+                try require(
+                    decode.count == r.stages.count && zip(r.stages, decode).allSatisfy {
+                        $0.name == $1.name && !$1.variant.isEmpty
+                    }, "inconsistent continuation schedule")
+            }
         }
     }
 }

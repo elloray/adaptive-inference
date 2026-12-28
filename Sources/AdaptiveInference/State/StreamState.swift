@@ -1,0 +1,198 @@
+import Foundation
+import Metal
+
+/// Created anew for every request. It is never stored alongside a prepared
+/// graph. A failed submitted chunk invalidates all its layers together.
+struct StreamState: Sendable {
+    let binding: StreamBinding
+    private let lease: MemoryBudget.Reservation
+    private var pages = [String: PagedKV]()
+    private var vectors = [String: [Float]]()
+    private var histories = [String: Matrix]()
+    private var buffers = [String: any MTLBuffer]()
+    private(set) var position = 0
+    private(set) var traffic = TensorResidency()
+    private(set) var valid = true
+
+    init(_ binding: StreamBinding) throws {
+        self.binding = binding
+        lease = try binding.budget.reserve(binding.bytes)
+        // The parent reservation covers every page through the advertised
+        // capacity. Charge actual page growth only against this private pool.
+        let pool = try MemoryBudget(bytes: binding.bytes)
+        for slot in binding.schema.slots {
+            if let kernels = binding.kernels {
+                buffers[slot.node] = try kernels.allocate(slot, capacity: binding.capacity)
+                continue
+            }
+            switch slot.kind {
+            case .keyValue:
+                guard let geometry = slot.attention else { throw AdaptiveError("missing attention geometry") }
+                let span = min(slot.window ?? binding.capacity, binding.capacity)
+                pages[slot.node] = try PagedKV(
+                    attention: geometry, pageSize: GraphStateSchema.pageSize(for: span),
+                    limit: binding.capacity, budget: pool, window: slot.window)
+            case .runningSum, .recurrent: vectors[slot.node] = [Float](repeating: 0, count: slot.channels)
+            case .position, .convolutionHistory: break
+            }
+        }
+    }
+
+    mutating func append(_ input: Matrix) async throws -> Matrix {
+        try require(input.columns == binding.program.inputWidth, "invalid streaming input channels")
+        return try await consume(rows: input.rows, lastOnly: false) { range in
+            try range.count == input.rows ? input : input.taking(range)
+        }
+    }
+
+    /// The caller can supply a large prompt a tile at a time. Only the final
+    /// row leaves the last device. No application inputs enter a cache.
+    mutating func prefillLast(_ read: @Sendable (Range<Int>) throws -> Matrix) async throws -> Matrix {
+        try require(position == 0, "prefill requires an empty stream")
+        return try await consume(rows: binding.promptRows, lastOnly: true, read: read)
+    }
+
+    private mutating func consume(
+        rows: Int, lastOnly: Bool, read: @Sendable (Range<Int>) throws -> Matrix
+    ) async throws -> Matrix {
+        let program = binding.program
+        guard valid, rows == (position == 0 ? binding.promptRows : 1), rows <= binding.capacity - position,
+            let width = program.graph.shapes[program.output]?.dimensions.last
+        else { throw AdaptiveError("invalid streaming append") }
+        try Task.checkCancellation()
+        var output = [Float]()
+        if !lastOnly && rows > binding.chunkRows { output.reserveCapacity(try product([rows, width])) }
+        do {
+            for start in stride(from: 0, to: rows, by: binding.chunkRows) {
+                try Task.checkCancellation()
+                let end = min(start + binding.chunkRows, rows)
+                let input = try read(start..<end)
+                // A one-row prompt tail still belongs to prefill. The cursor,
+                // never the tile shape, selects the continuation schedule.
+                let local = binding.placement.promptOnlyRegions && position >= binding.promptRows
+                let path = local ? GeneratedPath.empty : binding.placement.path
+                let prepared: [RegionExecutable]? = local ? [] : binding.prepared[input.rows]
+                guard input.rows == end - start, input.columns == program.inputWidth, let blocks = prepared
+                else { throw AdaptiveError("invalid chunk or missing specialization") }
+                // Each layer sees this chunk and its own committed prefix.
+                // Discarding an intermediate tile still observes its fence.
+                var values = ActivationStore(input)
+                try await execute(&values, path: path, blocks: blocks)
+                try Task.checkCancellation()
+                position += input.rows
+                if lastOnly && end < rows {
+                    traffic.record(values.traffic)
+                    continue
+                }
+                let y = try lastOnly ? values.lastRow(program.output) : values.host(program.output)
+                try require(
+                    y.rows == (lastOnly ? 1 : input.rows) && y.columns == width, "unexpected streaming output shape")
+                traffic.record(values.traffic)
+                if lastOnly || input.rows == rows { return y }
+                output.append(contentsOf: y.elements)
+            }
+            return try Matrix(rows: rows, columns: width, output)
+        } catch {
+            valid = false
+            for cache in pages.values { cache.invalidate() }
+            throw error
+        }
+    }
+
+    /// Consecutive Metal encoders share a command buffer, including in
+    /// mixed placements. Fence before a different executor can observe any
+    /// output, on budget pressure, and before returning to the caller.
+    private mutating func execute(
+        _ values: inout ActivationStore, path: GeneratedPath, blocks: [RegionExecutable]
+    ) async throws {
+        let program = binding.program
+        let resident = binding.placement.residentRows
+        guard !resident || binding.kernels?.residentRows != nil else {
+            throw AdaptiveError("resident sequence not prepared")
+        }
+        var pending = SequenceCommands(limit: binding.commandBudget)
+        for (index, step) in program.steps.enumerated() {
+            try Task.checkCancellation()
+            let consumed: [String]
+            if let slot = path.owner[step.name] {
+                let region = path.blocks[slot].region
+                if step.name != region.output { continue }
+                try pending.finish(&values)
+                try await values.dispatch(blocks[slot], region: region, metal: binding.metal)
+                consumed = [region.input]
+            } else if let kernels = binding.kernels, resident || MetalSequence.handles(step.kernel) {
+                let args = try step.inputs.map { try values.device($0, .rows, metal: kernels.metal) }
+                let batch = try pending.next(kernels.metal)
+                let y = try kernels.apply(
+                    step.kernel, inputs: args, state: buffers[step.name],
+                    start: position, capacity: binding.capacity, batch: batch)
+                values.store(step.name, y)
+                try pending.encoded(bytes: y.bytes, store: &values)
+                consumed = step.inputs
+            } else {
+                try pending.finish(&values)
+                let args = try step.inputs.map { try values.host($0) }
+                let result: Matrix
+                switch step.kernel {
+                case .attention(_, causal: true, window: _):
+                    guard let kv = pages[step.name], kv.length == position else {
+                        throw AdaptiveError("KV position diverged")
+                    }
+                    if position == 0 {
+                        result = try kv.prefill(query: args[0], key: args[1], value: args[2])
+                    } else {
+                        result = try kv.decode(query: args[0], key: args[1], value: args[2])
+                    }
+                case .convolution(let conv, let name):
+                    guard let filter = program.weights[name], conv.right == 0,
+                        (histories[step.name]?.rows ?? 0) == min(position, conv.left)
+                    else { throw AdaptiveError("inconsistent convolution state") }
+                    let x = args[0]
+                    result = try conv.evaluate(x, filter: filter, history: histories[step.name])
+                    histories[step.name] = try conv.suffix(x, after: histories[step.name])
+                case .recurrent(let layer):
+                    guard var state = vectors[step.name] else { throw AdaptiveError("missing recurrent state") }
+                    result = try layer.evaluate(args[0], weights: program.weights, state: &state)
+                    vectors[step.name] = state
+                case .cumulativeSum(let exclusive):
+                    guard var sum = vectors[step.name] else { throw AdaptiveError("missing accumulator") }
+                    result = try args[0].cumulativeSum(exclusive: exclusive, state: &sum)
+                    vectors[step.name] = sum
+                default:
+                    result = try step.kernel.evaluate(args, weights: program.weights, position: position)
+                }
+                values.store(step.name, result)
+                consumed = step.inputs
+            }
+            for name in consumed where (program.graph.lastUse[name] ?? Int.max) <= index + 1 {
+                values.release(name)
+            }
+        }
+        try pending.finish(&values)
+    }
+}
+
+extension StreamBinding {
+    /// Closed requests and interactive decoding share the exact same code,
+    /// including first-call allocation and final tensor materialization.
+    func run(_ prompt: Matrix, continuation: Matrix?) async throws -> Matrix {
+        try await runReporting(prompt, continuation: continuation).output
+    }
+
+    func runReporting(_ prompt: Matrix, continuation: Matrix?) async throws
+        -> (output: Matrix, residency: TensorResidency)
+    {
+        var state = try makeState()
+        let first = try await state.append(prompt)
+        guard let continuation else { return (first, state.traffic) }
+        let count = first.rows + continuation.rows
+        var elements = first.elements
+        elements.reserveCapacity(try product([count, first.columns]))
+        for row in 0..<continuation.rows {
+            let token = try continuation.taking(row..<(row + 1))
+            let y = try await state.append(token)
+            elements.append(contentsOf: y.elements)
+        }
+        return (try Matrix(rows: count, columns: first.columns, elements), state.traffic)
+    }
+}

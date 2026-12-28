@@ -32,3 +32,28 @@ func independentTokenizer() throws {
     #expect(ref.cases.count > 200 && total > 1000)
     print("BPE cases", ref.cases.count, "tokens", total)
 }
+
+@Test func legacyBPEUsesMetaspaceAndByteFallback() throws {
+    let dir = try folder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var vocab = ["▁": 256, "a": 257, "▁a": 258, "▁a▁a": 259]
+    for i in 0...255 { vocab[String(format: "<0x%02X>", i)] = i }
+    let raw = String(decoding: try Evidence.data(vocab), as: UTF8.self)
+    let json = """
+        {"model":{"type":"BPE","vocab":\(raw),"merges":[["▁","a"],["▁a","▁a"]],"byte_fallback":true},
+        "normalizer":{"type":"Sequence","normalizers":[
+          {"type":"Prepend","prepend":"▁"},{"type":"Replace","pattern":{"String":" "},"content":"▁"}]},
+        "decoder":{"type":"Sequence","decoders":[
+          {"type":"Replace","pattern":{"String":"▁"},"content":" "},{"type":"ByteFallback"},
+          {"type":"Fuse"},{"type":"Strip","content":" ","start":1,"stop":0}]},
+        "added_tokens":[]}
+        """
+    let url = dir.appending(path: "tokenizer.json")
+    try Data(json.utf8).write(to: url)
+    let vocabulary = try Vocabulary(url, prepareEncoding: true)
+    #expect(try vocabulary.encodeWords("a a a") == [259, 258])
+    let text = " a  你好"
+    let ids = try vocabulary.encodeWords(text)
+    #expect(try vocabulary.decode(ids) == text)
+    #expect(try vocabulary.decode([229, 143]) == "\u{fffd}\u{fffd}")
+}

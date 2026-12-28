@@ -163,6 +163,7 @@ struct TensorFile: Sendable {
     }
     let bytes: Data
     let fields: [String: Field]
+    let embeddedGraph: String?
     let start: Int
 
     init(_ url: URL) throws {
@@ -173,7 +174,9 @@ struct TensorFile: Sendable {
         let start = 8 + Int(length)
         guard var map = try JSONSerialization.jsonObject(with: bytes[8..<start]) as? [String: Any]
         else { throw AdaptiveError("invalid tensor map") }
-        map.removeValue(forKey: "__metadata__")
+        let metadata = map.removeValue(forKey: "__metadata__")
+        try require(metadata == nil || metadata is [String: String], "invalid Safetensors metadata")
+        embeddedGraph = (metadata as? [String: String])?["adaptive.graph"]
         let fields = try JSONDecoder().decode(
             [String: Field].self, from: JSONSerialization.data(withJSONObject: map))
         var previous = 0
@@ -196,5 +199,27 @@ struct TensorFile: Sendable {
             throw AdaptiveError("missing or incompatible tensor \(name)")
         }
         return start + field.data_offsets[0]
+    }
+}
+
+extension TensorFile {
+    func floats(_ name: String, shape: [Int]) throws -> [Float] {
+        guard let field = fields[name] else { throw AdaptiveError("missing tensor parameter") }
+        let start = try offset(name, shape, types: ["F32", "F16", "BF16"])
+        let count = try product(shape)
+        let values = bytes.withUnsafeBytes { bytes in
+            (0..<count).map { offset -> Float in
+                switch field.dtype {
+                case "F32": return bytes.loadUnaligned(fromByteOffset: start + offset * 4, as: Float.self)
+                case "F16":
+                    return Float(bytes.loadUnaligned(fromByteOffset: start + offset * 2, as: Float16.self))
+                default:
+                    let bits = bytes.loadUnaligned(fromByteOffset: start + offset * 2, as: UInt16.self)
+                    return Float(bitPattern: UInt32(bits) << 16)
+                }
+            }
+        }
+        try require(values.allSatisfy(\.isFinite), "non-finite weight")
+        return values
     }
 }

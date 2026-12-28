@@ -20,6 +20,16 @@ public extension HardwareProfile {
 }
 
 public extension Adaptive {
+    /// Native Swift graphs use the same reference and numerical gate as
+    /// imported files. The returned plan can be supplied to Adaptive.load.
+    static func calibrate(
+        model program: TensorProgram, samples: [CalibrationSet<FunctionInput>],
+        stateBudget: MemoryBudget? = nil, power: Calibrator.Meter? = nil
+    ) async throws -> Calibration {
+        let model = try EditableModel(program: program, stateBudget: stateBudget)
+        return try await tune(model, samples: .graph(samples), power: power)
+    }
+
     /// Perform one explicit calibration using independent inputs for qualification.
     /// Use this API to inspect results before installation or supply custom data.
     static func calibrate(
@@ -43,7 +53,8 @@ public extension Adaptive {
                 return try await tune(family, samples: samples, store: options.programStore, power: power)
             }
             let asset = try Artifact.open(root, expectedDigest: options.digest)
-            return try await tune(asset, samples: samples, store: options.programStore, power: power)
+            return try await tune(
+                asset, samples: samples, store: options.programStore, power: power, stateBudget: options.stateBudget)
         case .speech:
             let package = try QwenASR(at: root, trustedDigest: options.digest)
             return try await tune(package, samples: samples, options: options, power: power)
@@ -57,16 +68,15 @@ public extension Adaptive {
     internal static func openEditable(_ root: URL, options: LoadOptions) throws -> EditableModel {
         try require(options.preference == nil, "choose an editable graph route instead of a Core AI unit")
         try require(options.programIndexDigest == nil, "editable graphs cannot load external programs")
-        return try EditableModel(at: root, trustedDigest: options.digest, budget: options.budget)
+        return try EditableModel(
+            at: root, trustedDigest: options.digest, budget: options.budget, stateBudget: options.stateBudget)
     }
 
     internal static func tune(
         _ model: EditableModel, samples: TuningInputs, power: Calibrator.Meter?
     ) async throws -> Calibration {
         guard case .graph(let sets) = samples else { throw AdaptiveError("expected graph samples") }
-        return try await Calibrator.fit(model, sets: sets, power: power) {
-            try TensorValues.equivalent($0, $1)
-        }
+        return try await Calibrator.fit(model, sets: sets, power: power, equivalent: model.equivalent)
     }
 
     internal static func tune(
@@ -84,14 +94,16 @@ public extension Adaptive {
 
     internal static func tune(
         _ asset: Artifact, samples: TuningInputs,
-        store: ProgramStore?, power: Calibrator.Meter?
+        store: ProgramStore?, power: Calibrator.Meter?, stateBudget: MemoryBudget? = nil
     ) async throws -> Calibration {
         guard case .graph(let sets) = samples else { throw AdaptiveError("expected graph samples") }
         let topology = try ProgramTopology(asset)
-        let units = topology.identity.hardware.preferences
+        let units = topology.identity.hardware.preferences.filter { unit in
+            topology.identity.routes.contains { $0.id == unit.rawValue }
+        }
         let model = try await CoreWorkload(
-            asset, topology: topology, preferences: units, optional: units.subtracting([.system]),
-            store: store, certified: nil)
+            asset, topology: topology, preferences: units, optional: units.subtracting([topology.baseline]),
+            store: store, certified: nil, stateBudget: stateBudget)
         return try await Calibrator.fit(model, sets: sets, power: power, excluded: model.loadFailures) {
             try TensorValues.equivalent($0, $1)
         }
@@ -124,14 +136,14 @@ public extension Adaptive {
         power: Calibrator.Meter?
     ) async throws -> Calibration {
         guard case .text(let sets) = samples else { throw AdaptiveError("expected text samples") }
-        return try await Calibrator.fit(model, sets: sets, power: power) { $0.tokens == $1.tokens }
+        return try await Calibrator.fit(model, sets: sets, power: power, screen: model.screen) { $0.tokens == $1.tokens }
     }
 
     /// A model can supply optional prompt specializations in programs/*. Each
     /// directory must bind its asset to this exact tensor inventory. Opening a
     /// directory never loads arbitrary plugins, scripts or model-supplied code.
     internal static func openText(at root: URL, options: LoadOptions) async throws -> TextWorkload {
-        let model = try Qwen2(at: root, trustedDigest: options.digest, budget: options.budget)
+        let model = try DenseDecoder(at: root, trustedDigest: options.digest, budget: options.budget)
         var programs = [TextProgram]()
         let devices = HardwareProfile.current().preferences
         if FileManager.default.fileExists(atPath: root.appending(path: "programs/index.json").path) {

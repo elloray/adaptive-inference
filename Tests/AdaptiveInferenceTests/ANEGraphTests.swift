@@ -149,3 +149,26 @@ private func predictANEGraph(_ bytes: Data, input: Matrix, width: Int) throws ->
     #expect(throws: AdaptiveError.self) { try encode(.init("out", .identity, inputs: ["in"]), rows: 0) }
     #expect(throws: AdaptiveError.self) { try encode(.init("out", .identity, inputs: ["in"]), rows: Int.max) }
 }
+
+@Test func temporalConvolutionNormalizationAndChannelSlicesCompileTogether() throws {
+    let x = try fixture(7, 4)
+    let conv = try TemporalConvolution(taps: 3, dilation: 2, groups: 2, paddingLeft: 2)
+    let weights = try [
+        "filter": fixture(6, 6, seed: 155), "g": Matrix(rows: 1, columns: 3, [0.5, 1, 1.5]),
+        "bias": Matrix(rows: 1, columns: 3, [-0.5, 0.1, 2]),
+    ]
+    let steps: [TensorProgram.Step] = [
+        .init("features", .convolution(conv, weight: "filter"), inputs: ["x"]),
+        .init("selected", .slice(start: 2, count: 3), inputs: ["features"]),
+        .init("norm", .normalize(.layerNorm, gain: "g", bias: "bias", epsilon: 1e-5), inputs: ["selected"]),
+        .init("result", .unary(.geluTanh), inputs: ["norm"]),
+    ]
+    let region = TensorRegion(
+        input: "x", output: "result", inputWidth: 4, outputWidth: 3, steps: steps, weights: weights,
+        widths: ["x": 4, "features": 6, "selected": 3, "norm": 3, "result": 3])
+    var expected = x
+    for step in steps { expected = try step.kernel.evaluate([expected], weights: weights) }
+    let bytes = try ANEGraph.encode(region, rows: 7, fused: false)
+    let y = try predictANEGraph(bytes, input: x, width: 3)
+    #expect(try y.worstRowError(to: expected) < 0.005)
+}

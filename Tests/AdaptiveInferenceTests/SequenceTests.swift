@@ -93,3 +93,124 @@ import Testing
     await #expect(throws: AdaptiveError.self) { try await engine.run(Input(start: 1, steps: -1)) }
     await #expect(throws: AdaptiveError.self) { try await engine.run(Input(start: 1, steps: 7)) }
 }
+
+@Test(.enabled(if: hasFixtures)) func statefulHandleHonorsExplicitFeedbackBudget() async throws {
+    let source = fixtures.appending(path: "classifier.aimodel")
+    let pool = try MemoryBudget(bytes: 1 << 20)
+    let options = LoadOptions(preference: .cpu, stateBudget: pool, learning: .disabled)
+    let model = try await Adaptive.load(model: source, options: options)
+    #expect(throws: AdaptiveError.self) { try model.nativeSession(startingAt: "residual") }
+    let contract = SequenceSession.Contract(
+        prefill: "residual", decode: "residual", limit: 3, links: ["x": "twice"])
+    let session = try model.sequenceSession(contract)
+    let data = try NDArray([Float](repeating: 1, count: 56), [1, 8, 7])
+    try await session.prefill(["x": data])
+    #expect(pool.reserved == session.stateBytes)
+    _ = try await session.decode([:])
+    #expect(try await session.explicitState.tensor("x").values(Float.self) == [Float](repeating: 4, count: 56))
+    try await session.reset()
+    #expect(pool.reserved == 0)
+}
+
+@Test func embeddedSequenceUsesOnlyDeclaredAndUnsharedFeedbackPairs() throws {
+    let source = """
+        {"version":1,"prefill":"open","decode":"tick","limit":12,
+         "links":{"prior":"next"},"retained":{"frozen":"prefix"},"zeroed":["prior"]}
+        """
+    let entries: [ProgramSummary.Entry] = [
+        .init(name: "open", inputs: ["x", "prior"], states: ["state"], outputs: ["next", "prefix", "y"]),
+        .init(name: "tick", inputs: ["token", "prior", "frozen"], states: ["state"], outputs: ["next", "y"]),
+    ]
+    let contract = try SequenceSession.Contract.parse(source, entries: entries)
+    #expect(contract.native == ["state"] && contract.zeroed == ["prior"])
+    #expect(contract.prefill == "open" && contract.decode == "tick")
+    #expect(contract.limit == 12 && contract.retained == ["frozen": "prefix"])
+    for (field, invalid) in [
+        ("\"tick\"", "\"unknown\""), ("\"prefix\"", "\"next\""),
+        ("[\"prior\"]", "[\"frozen\"]"), ("[\"prior\"]", "[\"prior\",\"prior\"]"),
+        ("\"version\":1", "\"version\":2"), ("\"limit\":12", "\"limit\":0"),
+        ("\"limit\":12", "\"limit\":12,\"device\":\"ane\""),
+    ] {
+        #expect(throws: AdaptiveError.self) {
+            try SequenceSession.Contract.parse(source.replacingOccurrences(of: field, with: invalid), entries: entries)
+        }
+    }
+    let different = ProgramSummary.Entry(
+        name: "tick", inputs: entries[1].inputs, states: ["foreign"], outputs: entries[1].outputs)
+    #expect(throws: AdaptiveError.self) {
+        try SequenceSession.Contract.parse(source, entries: [entries[0], different])
+    }
+}
+
+@Test(.enabled(if: hasFixtures)) func explicitZeroSeedAndBadBindingsPreserveHistory() async throws {
+    let source = fixtures.appending(path: "classifier.aimodel")
+    let handle = try await Adaptive.load(
+        model: source, options: LoadOptions(preference: .cpu, learning: .disabled))
+    #expect(handle.sequenceContract == nil)
+    #expect(throws: AdaptiveError.self) { try handle.sequenceSession() }
+    let contract = SequenceSession.Contract(
+        prefill: "residual", decode: "residual", limit: 3, links: ["x": "twice"], zeroed: ["x"])
+    let session = try handle.sequenceSession(contract)
+    let invalid = try NDArray([Float(9)], [1])
+    await #expect(throws: AdaptiveError.self) { try await session.prefill(["x": invalid]) }
+    try await session.prefill([:])
+    await #expect(throws: AdaptiveError.self) { try await session.decode(["extra": invalid]) }
+    #expect(await session.steps == 0)
+    _ = try await session.decode([:])
+    #expect(try await session.explicitState.tensor("x").values(Float.self) == [Float](repeating: 0, count: 56))
+}
+
+@Test func closedFeedbackValidatesEveryBindingAndHorizon() throws {
+    let contract = SequenceSession.Contract(
+        prefill: "seed", decode: "repeat", limit: 2, links: ["p": "new"])
+    let binder = try NativeSequence(contract, entries: [
+        .init(name: "seed", inputs: ["x"], states: [], outputs: ["new", "y"]),
+        .init(name: "repeat", inputs: ["p", "n"], states: [], outputs: ["new", "z"]),
+    ])
+    let x = try NDArray([Float(1), 0], [1, 2])
+    let y = try NDArray([Float(1)], [1])
+    let one = FunctionInput.recurrent(prefill: ["x": x], decode: [["n": y]])
+    let two = FunctionInput.recurrent(prefill: ["x": x], decode: [["n": y], ["n": x]])
+    #expect(try binder.classify(one) == RequestClass("adaptive.sequence", shape: [3, 1, 2, 2, 1], expectedSteps: 1))
+    #expect(try binder.classify(two).expectedSteps == 2)
+    for malformed in [
+        FunctionInput.recurrent(prefill: ["x": x], decode: [["p": y]]),
+        FunctionInput.recurrent(prefill: ["x": x], decode: [["n": y], ["n": y], ["n": y]]),
+        FunctionInput("adaptive.sequence/01", one.tensors),
+        FunctionInput("adaptive.sequence/-1", [:]),
+        FunctionInput("adaptive.sequence/0", one.tensors),
+        FunctionInput("adaptive.sequence/1", ["prefill/x": x, "decode/1/n": y]),
+    ] {
+        #expect(throws: AdaptiveError.self) { try binder.classify(malformed) }
+    }
+}
+
+@Test(.enabled(if: hasFixtures)) func declaredAssetRunsClosedAndInteractiveWithoutClientStateBindings() async throws {
+    let asset = fixtures.appending(path: "feedback.aimodel")
+    let pool = try MemoryBudget(bytes: 1 << 20)
+    let handle = try await Adaptive.load(
+        model: asset, options: LoadOptions(preference: .cpu, stateBudget: pool, learning: .disabled))
+    let automatic = try handle.sequenceSession()
+    #expect(automatic.contract.links == ["prior": "updated"])
+    let x = try NDArray([Float](repeating: 3, count: 4), [1, 4])
+    let step = try NDArray([Float](repeating: 4, count: 4), [1, 4])
+    let y = try await automatic.prefill(["x": x])
+    #expect(Set(y.keys) == ["y"])
+    #expect(try y.tensor("y").values(Float.self) == [Float](repeating: 6, count: 4))
+    let call = try Evidence.read(FunctionCall.self, at: fixtures.appending(path: "feedback-call.json"))
+    let answer = try await handle.call(call.materialize())
+    #expect(answer.receipt.request.expectedSteps == 2)
+    #expect(Set(answer.output.keys) == ["prefill/y", "decode/0/y", "decode/1/y"])
+    #expect(try answer.output.tensor("prefill/y").values(Float.self) == [Float](repeating: 6, count: 4))
+    #expect(try answer.output.tensor("decode/0/y").values(Float.self) == [Float](repeating: 14, count: 4))
+    #expect(try answer.output.tensor("decode/1/y").values(Float.self) == [Float](repeating: 24, count: 4))
+    let wrong = try NDArray([Float(1)], [1])
+    await #expect(throws: AdaptiveError.self) {
+        try await handle.call(.recurrent(prefill: ["x": x], decode: [["x": step], ["x": wrong]]))
+    }
+    #expect(pool.reserved == automatic.stateBytes)
+    let z = try await automatic.decode(["x": step])
+    #expect(try z.tensor("y").values(Float.self) == [Float](repeating: 14, count: 4))
+    try await automatic.reset()
+    #expect(pool.reserved == 0)
+}

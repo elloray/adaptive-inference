@@ -24,9 +24,10 @@ public extension TuningInputs {
         try decode(Data(contentsOf: source), root: source.deletingLastPathComponent(), model: model)
     }
 
-    /// Keep single-file ONNX and Core AI assets byte-for-byte unchanged.
+    /// Keep single-file tensor and Core AI assets byte-for-byte unchanged.
     static func sampleURL(for model: URL) -> URL {
-        if model.pathExtension == "aimodel" || EditableModel.format(at: model) == .onnx {
+        let format = EditableModel.format(at: model)
+        if model.pathExtension == "aimodel" || format == .onnx || format == .safetensors {
             return model.deletingLastPathComponent().appending(path: model.lastPathComponent + ".samples.json")
         }
         return model.appending(path: "adaptive-samples.json")

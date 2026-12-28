@@ -33,10 +33,10 @@ The next ordinary request still uses the original objective.
 | --- | --- | --- |
 | Stateless `.aimodel` | `call(FunctionInput)` | Function and shape, optional discovery of equivalent chains, Core AI preferences |
 | Graph family directory | `call(FunctionInput)` | Dynamic reference, static functions, registered whole graphs and compatible pipelines |
-| Recurrent programs | `SequenceWorkload`, `SequenceSession` | Choose by shape and step count, pin native state, explicit tensor links or recomputation for the session |
-| [ONNX subset and editable JSON](docs/EDITABLE.md) | `call(FunctionInput)` | Swift graph import, generated CPU, MPSGraph and Core ML candidates |
-| `TensorProgram` and `TensorGraph` | `Engine.run(Matrix)` | Typed operators, region search and optional prebuilt Core AI variants |
-| Dense Qwen2 package | `generate(Prompt)` | Full recomputation, paged CPU, fused projections, MPS and supplied static programs |
+| [Stateful Core AI program](docs/STREAMING.md#opaque-core-ai-assets) | `nativeSession()`, `sequenceSession()`, `call(.recurrent(prefill:decode:))` | Bind native state or declared feedback to one loaded program. Qualify an entire declared sequence by shape and length |
+| [ONNX subset, editable JSON and graph-bearing Safetensors](docs/EDITABLE.md) | `call(FunctionInput)`, [`session()`](docs/STREAMING.md) | Typed Swift graph, inferred KV and recurrent state, generated CPU, Metal, MPSGraph and Core ML candidates |
+| Swift `TensorProgram` or `TensorGraph` | `Adaptive.load(model: program)` or `Engine.run(Matrix)` | Same region search, plus optional prebuilt Core AI variants for `TensorGraph` |
+| [Dense Qwen2, Qwen3, Llama or Mistral](docs/API.md#text) | `generate(Prompt)` | Shared causal graph, full and sliding KV, recomputation, fused projections and compatible device routes |
 | Supported quantized Qwen3-ASR export | `transcribe(Waveform)` | Accelerate features, encoder preference, prefill strategy, pinned stateful decoder |
 | Custom model | `Workload` and `Engine.run` | Application-defined operations with a common qualification and scheduling protocol |
 
@@ -58,8 +58,13 @@ The [native graph importer](docs/EDITABLE.md) is under development and has
 not been built or validated on this branch. Supported ONNX files can use the
 same load call as other models. For a graph with one input named `X`, use
 `try await model.call(FunctionInput("forward", ["X": tensor]))`. Inspect the
-file for its actual input name, rank and channel count. Generated Core ML
-routes permit CPU fallback. A region boundary currently passes through host memory.
+file for its input names, axis order, channel counts and state slots. For
+a causal sequence, use `let stream = try model.session()` followed by
+`try await stream.prefill(prompt)` and `try await stream.decode(row)`.
+See the [end-to-end example](docs/STREAMING.md#a-complete-example).
+Eligible adjacent regions can share Metal-backed activations. Generated
+Core ML routes permit CPU fallback. The optional `receipt.residency`
+describes transfers visible to the executor.
 The [Apple research notes](docs/APPLE-RESEARCH.zh.md) explain the design tradeoffs
 and separate ideas for future work from measured results.
 

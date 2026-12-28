@@ -136,6 +136,15 @@ extension Dataflow {
                     throw AdaptiveError("missing projection width")
                 }
                 macs[name] = try product(shape.dimensions + [width])
+            case .recurrent(let layer):
+                guard let width = concrete[node.inputs[0]]?.dimensions.last, width <= Int.max - layer.hiddenSize
+                else { throw AdaptiveError("missing recurrent input width") }
+                macs[name] = try product(shape.dimensions + [width + layer.hiddenSize, layer.gates])
+            case .convolution(let conv, _):
+                guard let width = concrete[node.inputs[0]]?.dimensions.last else {
+                    throw AdaptiveError("missing temporal convolution width")
+                }
+                macs[name] = try product(shape.dimensions + [width / conv.groups, conv.taps])
             case .attention:
                 guard let keys = concrete[node.inputs[1]]?.dimensions, keys.count >= 2 else {
                     throw AdaptiveError("missing key length")
@@ -176,10 +185,15 @@ extension Dataflow.Operation {
         switch self {
         case .input: "input"
         case .linear: "linear"
+        case .convolution: "conv1d"
+        case .recurrent(let layer): layer.kind.rawValue
         case .activation: "activation"
         case .residual: "residual"
         case .multiply: "multiply"
         case .concatenate: "concatenate"
+        case .broadcast: "broadcast"
+        case .reduceChannels: "reduceChannels"
+        case .slice: "slice"
         case .attention: "attention"
         case .region: "region"
         }

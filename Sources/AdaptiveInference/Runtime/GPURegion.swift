@@ -13,10 +13,13 @@ actor GPURegion {
 
     nonisolated static func supports(_ step: TensorProgram.Step) -> Bool {
         switch step.kernel {
-        case .projection, .bias, .silu, .relu, .sigmoid, .softmax, .identity:
+        case .projection, .convolution, .bias, .silu, .relu, .sigmoid, .softmax, .identity, .normalize,
+            .leakyRelu, .mean, .channel, .unary, .slice, .cumulativeSum:
             return step.inputs.count == 1
-        case .add, .multiply:
+        case .add, .multiply, .binary:
             return step.inputs.count == 2
+        case .concatenate: return step.inputs.count >= 2
+        case .rotary, .rotaryTable, .recurrent: return false
         case .attention:
             return step.inputs.count == 3
         }
@@ -90,18 +93,51 @@ actor GPURegion {
             }
             let x = args[0]
             switch step.kernel {
-            case .projection, .attention: break
+            case .projection, .convolution, .attention: break
+            case .binary:
+                let dims = step.inputs.compactMap { widths[$0] }
+                try require(
+                    dims.count == 2 && dims.max() == width && dims.allSatisfy { $0 == width || $0 == 1 },
+                    "invalid GPU broadcast")
+            case .slice(let start, let count):
+                try require(
+                    width == count && start >= 0 && start < channels && width <= channels - start,
+                    "invalid GPU channel slice")
+            case .mean: try require(width == 1, "invalid GPU mean shape")
+            case .concatenate:
+                var available = width
+                for input in step.inputs {
+                    guard let d = widths[input], d <= available else { throw AdaptiveError("invalid GPU concatenation") }
+                    available -= d
+                }
+                try require(available == 0, "invalid GPU concatenation")
             default:
                 try require(
                     step.inputs.allSatisfy { widths[$0] == width }, "unexpected GPU graph broadcast")
             }
+            try step.kernel.validate(width: channels, weights: region.weights)
             let result: MPSGraphTensor
             switch step.kernel {
             case .projection(let key):
                 let weight = try constant(key, width, channels)
                 result = graph.matrixMultiplication(
                     primary: x, secondary: graph.transpose(weight, permutation: [1, 0], name: nil), name: nil)
-            case .attention(let layout, let causal):
+            case .convolution(let conv, let key):
+                let group = channels / conv.groups
+                let weights = try constant(key, width, group * conv.taps)
+                let filter = graph.reshape(weights, shape: shape(width, group, 1, conv.taps), name: nil)
+                guard let descriptor = MPSGraphConvolution2DOpDescriptor(
+                    strideInX: 1, strideInY: 1, dilationRateInX: conv.dilation, dilationRateInY: 1,
+                    groups: conv.groups, paddingLeft: conv.left, paddingRight: conv.right,
+                    paddingTop: 0, paddingBottom: 0, paddingStyle: .explicit,
+                    dataLayout: .NCHW, weightsLayout: .OIHW)
+                else { throw AdmissionFailure.unavailable }
+                let transposed = graph.transpose(x, permutation: [1, 0], name: nil)
+                let input = graph.reshape(transposed, shape: shape(1, channels, 1, rows), name: nil)
+                let y = graph.convolution2D(input, weights: filter, descriptor: descriptor, name: nil)
+                let flattened = graph.reshape(y, shape: shape(width, rows), name: nil)
+                result = graph.transpose(flattened, permutation: [1, 0], name: nil)
+            case .attention(let layout, let causal, let window):
                 try require(
                     channels == layout.queryWidth && width == channels
                         && widths[step.inputs[1]] == layout.kvWidth && widths[step.inputs[2]] == layout.kvWidth,
@@ -111,7 +147,7 @@ actor GPURegion {
                 guard try product([layout.heads, rows, rows]) <= min(limit, 1 << 26) else {
                     throw AdmissionFailure.insufficientMemory
                 }
-                result = attention(graph, args, layout, rows: rows, causal: causal)
+                result = attention(graph, args, layout, rows: rows, causal: causal, window: window)
             case .bias(let key): result = graph.addition(x, try constant(key, 1, width), name: nil)
             case .add: result = graph.addition(x, args[1], name: nil)
             case .multiply: result = graph.multiplication(x, args[1], name: nil)
@@ -120,6 +156,36 @@ actor GPURegion {
             case .silu: result = graph.multiplication(x, graph.sigmoid(with: x, name: nil), name: nil)
             case .softmax: result = graph.softMax(with: x, axis: 1, name: nil)
             case .identity: result = graph.identity(with: x, name: nil)
+            case .unary(let op): result = unary(graph, x, op)
+            case .leakyRelu(let alpha): result = graph.leakyReLU(with: x, alpha: Double(alpha), name: nil)
+            case .binary(let op): result = binary(graph, x, args[1], op)
+            case .channel(let op, let name, let left):
+                guard let m = region.weights[name] else { throw AdaptiveError("missing GPU constant") }
+                let y = try constant(name, 1, m.columns)
+                result = binary(graph, left ? y : x, left ? x : y, op)
+            case .slice(let start, let count):
+                result = graph.sliceTensor(x, dimension: 1, start: start, length: count, name: nil)
+            case .mean: result = graph.mean(of: x, axes: [1], name: nil)
+            case .concatenate:
+                result = args.dropFirst().reduce(x) { graph.concatTensor($0, with: $1, dimension: 1, name: nil) }
+            case .normalize(let kind, let gain, let bias, let epsilon):
+                guard let size = region.weights[gain]?.columns else { throw AdaptiveError("missing GPU gain") }
+                let g = try constant(gain, 1, size)
+                let offset = try bias.map { try constant($0, 1, size) }
+                let grouped = graph.reshape(x, shape: shape(rows * (channels / size), size), name: nil)
+                let centered = kind == .layerNorm
+                    ? graph.subtraction(grouped, graph.mean(of: grouped, axes: [1], name: nil), name: nil)
+                    : grouped
+                let squared = graph.multiplication(centered, centered, name: nil)
+                let variance = graph.mean(of: squared, axes: [1], name: nil)
+                let eps = graph.constant(Double(epsilon), dataType: .float32)
+                let scale = graph.reciprocalSquareRoot(graph.addition(variance, eps, name: nil), name: nil)
+                let scaled = graph.multiplication(graph.multiplication(centered, scale, name: nil), g, name: nil)
+                let y = offset.map { graph.addition(scaled, $0, name: nil) } ?? scaled
+                result = graph.reshape(y, shape: shape(rows, channels), name: nil)
+            case .cumulativeSum(let exclusive):
+                result = graph.cumulativeSum(x, axis: 0, exclusive: exclusive, reverse: false, name: nil)
+            case .rotary, .rotaryTable, .recurrent: throw AdmissionFailure.unavailable
             }
             tensors[step.name] = result
         }
@@ -143,8 +209,56 @@ actor GPURegion {
         return executable
     }
 
+    private static func binary(
+        _ g: MPSGraph, _ x: MPSGraphTensor, _ y: MPSGraphTensor, _ op: TensorProgram.Binary
+    ) -> MPSGraphTensor {
+        switch op {
+        case .add: g.addition(x, y, name: nil)
+        case .subtract: g.subtraction(x, y, name: nil)
+        case .multiply: g.multiplication(x, y, name: nil)
+        case .divide: g.division(x, y, name: nil)
+        case .power: g.power(x, y, name: nil)
+        case .minimum: g.minimum(x, y, name: nil)
+        case .maximum: g.maximum(x, y, name: nil)
+        }
+    }
+
+    private static func unary(
+        _ g: MPSGraph, _ x: MPSGraphTensor, _ op: TensorProgram.Unary
+    ) -> MPSGraphTensor {
+        func scalar(_ value: Double) -> MPSGraphTensor { g.constant(value, dataType: .float32) }
+        switch op {
+        case .tanh: return g.tanh(with: x, name: nil)
+        case .erf: return g.erf(with: x, name: nil)
+        case .negate: return g.negative(with: x, name: nil)
+        case .absolute: return g.absolute(with: x, name: nil)
+        case .exp: return g.exponent(with: x, name: nil)
+        case .log: return g.logarithm(with: x, name: nil)
+        case .sqrt: return g.squareRoot(with: x, name: nil)
+        case .reciprocal: return g.reciprocal(with: x, name: nil)
+        case .logSoftmax:
+            let maxValue = g.reductionMaximum(with: x, axis: 1, name: nil)
+            let centered = g.subtraction(x, maxValue, name: nil)
+            let sum = g.reductionSum(with: g.exponent(with: centered, name: nil), axis: 1, name: nil)
+            return g.subtraction(centered, g.logarithm(with: sum, name: nil), name: nil)
+        case .gelu, .geluTanh:
+            let gate: MPSGraphTensor
+            if op == .gelu {
+                gate = g.erf(with: g.multiplication(x, scalar(1 / sqrt(2.0)), name: nil), name: nil)
+            } else {
+                let xx = g.multiplication(x, x, name: nil)
+                let cubic = g.multiplication(g.multiplication(xx, x, name: nil), scalar(0.044715), name: nil)
+                let v = g.multiplication(g.addition(x, cubic, name: nil), scalar(sqrt(2 / Double.pi)), name: nil)
+                gate = g.tanh(with: v, name: nil)
+            }
+            let half = g.multiplication(x, scalar(0.5), name: nil)
+            return g.multiplication(half, g.addition(gate, scalar(1), name: nil), name: nil)
+        }
+    }
+
     private static func attention(
-        _ graph: MPSGraph, _ args: [MPSGraphTensor], _ layout: Attention, rows: Int, causal: Bool
+        _ graph: MPSGraph, _ args: [MPSGraphTensor], _ layout: Attention, rows: Int, causal: Bool,
+        window: Int?
     ) -> MPSGraphTensor {
         let heads = layout.heads, kv = layout.kvHeads, width = layout.width
         func split(_ tensor: MPSGraphTensor, grouped: Bool) -> MPSGraphTensor {
@@ -158,7 +272,18 @@ actor GPURegion {
             return graph.transpose(x, permutation: [0, 2, 1, 3], name: nil)
         }
         let descriptor = MPSGraphSDPADescriptor(scale: 1 / sqrtf(Float(width)))
-        descriptor.isCausal = causal
+        if let window, window < rows {
+            // SDPA allows either a causal flag or an additive mask. Combine
+            // both bounds in one broadcast mask, shared by all query heads.
+            var mask = [Float](repeating: -.infinity, count: rows * rows)
+            for i in 0..<rows {
+                for j in max(0, i + 1 - window)...i { mask[i * rows + j] = 0 }
+            }
+            descriptor.maskTensor = graph.constant(
+                mask.withUnsafeBytes { Data($0) }, shape: shape(1, 1, rows, rows), dataType: .float32)
+        } else {
+            descriptor.isCausal = causal
+        }
         let context = graph.scaledDotProductAttention(
             query: split(args[0], grouped: false), key: split(args[1], grouped: true),
             value: split(args[2], grouped: true), descriptor: descriptor, name: nil)
@@ -167,29 +292,38 @@ actor GPURegion {
     }
 
     func run(_ input: Matrix) throws -> Matrix {
+        try run(ResidentTensor(input, metal: metal)).value.host()
+    }
+
+    func run(_ input: ResidentTensor) throws -> ResidentResult {
         try Task.checkCancellation()
-        try require(input.rows == rows && input.columns == inputWidth, "wrong GPU specialization")
+        try require(
+            input.order == .rows && input.rows == rows && input.columns == inputWidth
+                && input.buffer.device === metal.device, "wrong GPU specialization or device")
         return try autoreleasepool {
-            let buffer = try metal.copy(input.elements)
-            let feed = MPSGraphTensorData(buffer, shape: Self.shape(rows, inputWidth), dataType: .float32)
+            let feed = MPSGraphTensorData(input.buffer, shape: Self.shape(rows, inputWidth), dataType: .float32)
+            let result = try ResidentTensor(rows: rows, columns: outputWidth, order: .rows, metal: metal)
+            let target = MPSGraphTensorData(result.buffer, shape: Self.shape(rows, outputWidth), dataType: .float32)
             let failure = Failure()
             let descriptor = MPSGraphExecutableExecutionDescriptor()
             descriptor.waitUntilCompleted = true
             descriptor.completionHandler = { _, error in
                 if let error { failure.message.withLock { $0 = error.localizedDescription } }
             }
-            // Synchronous run, with the executable's default CPU synchronization.
             let outputs = executable.run(
-                with: metal.queue, inputs: [feed], results: nil, executionDescriptor: descriptor)
+                with: metal.queue, inputs: [feed], results: [target], executionDescriptor: descriptor)
             try failure.check()
             guard outputs.count == 1, let value = outputs.first, value.dataType == .float32,
                 value.shape == Self.shape(rows, outputWidth)
             else { throw AdaptiveError("unexpected GPU result") }
-            var result = [Float](repeating: 0, count: rows * outputWidth)
-            result.withUnsafeMutableBytes { raw in
-                value.mpsndarray().readBytes(raw.baseAddress!, strideBytes: nil)
+            // A framework may return a different wrapper. Never read unfilled
+            // storage, and do not write into a potentially aliased source.
+            if value !== target {
+                let actual = try ResidentTensor(rows: rows, columns: outputWidth, order: .rows, metal: metal)
+                value.mpsndarray().readBytes(actual.buffer.contents(), strideBytes: nil)
+                return ResidentResult(value: actual, copied: true)
             }
-            return try Matrix(rows: rows, columns: outputWidth, result)
+            return ResidentResult(value: result, copied: false)
         }
     }
 }

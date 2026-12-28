@@ -84,13 +84,20 @@ public final class PagedKV: Sendable {
     public let budget: MemoryBudget
     public let attention: Attention
     public let pageSize, limit: Int
+    /// Absolute positions are never rebased. A local layer only retains the
+    /// most recent window. Full-attention layers keep the entire prefix.
+    public let window: Int?
+    private var retained: Int { min(limit, window ?? limit) }
     public var length: Int { state.withLock { $0.length } }
     public var pageIDs: [UUID] { state.withLock { $0.pages.map(\.id) } }
     public var valid: Bool { state.withLock { $0.valid } }
 
-    public init(attention: Attention, pageSize: Int, limit: Int, budget: MemoryBudget) throws {
+    public init(
+        attention: Attention, pageSize: Int, limit: Int, budget: MemoryBudget, window: Int? = nil
+    ) throws {
         _ = try product([pageSize, attention.kvWidth, 8])
-        try require(limit > 0, "invalid sequence limit")
+        try require(limit > 0 && (window ?? 1) > 0, "invalid sequence limit or attention window")
+        self.window = window
         self.attention = attention
         self.pageSize = pageSize
         self.limit = limit
@@ -137,7 +144,8 @@ public final class PagedKV: Sendable {
                 "prefill required before decode or batch change")
             let start = replace ? 0 : live.length
             try require(tokens <= limit - start, "KV capacity exceeded")
-            let end = start + tokens, needed = (end - 1) / pageSize + 1
+            let end = start + tokens, span = retained
+            let needed = (min(end, span) - 1) / pageSize + 1
             if let kernel {
                 try require(
                     kernel.pageSize == pageSize && kernel.attention == g && kernel.pageCount >= needed,
@@ -153,43 +161,59 @@ public final class PagedKV: Sendable {
             let factor = 1 / sqrtf(Float(g.width))
             for lane in 0..<batch {
                 for i in 0..<tokens {
+                    try Task.checkCancellation()
                     for h in 0..<g.heads {
                         let j = ((lane * tokens + i) * g.heads + h) * g.width
                         let channel = (h / (g.heads / g.kvHeads)) * g.width
-                        func part(_ keys: [Float], _ values: [Float], first: Int, count: Int) -> SoftmaxPartial
-                        {
-                            var partial = SoftmaxPartial(width: g.width)
+                        func accumulate(
+                            _ keys: [Float], _ values: [Float], first: Int, count: Int,
+                            into partial: inout SoftmaxPartial
+                        ) throws {
                             for position in first..<(first + count) {
                                 let kv = position * g.kvWidth + channel
-                                var dot: Float = 0
-                                for d in 0..<g.width { dot += q.elements[j + d] * keys[kv + d] }
-                                partial.add(dot * factor, value: values, at: kv)
+                                let score = try g.scaledScore(q.elements, at: j, keys, at: kv, factor: factor)
+                                partial.add(score, value: values, at: kv)
                             }
-                            return partial
                         }
                         var all = SoftmaxPartial(width: g.width)
-                        // Pages contain only the old prefix. A partial last page
-                        // must not expose zero padding or the pending write slot.
-                        if start > 0 {
-                            for index in live.pages.indices {
-                                let base = kernel?.spans[index].lowerBound ?? index * pageSize
-                                let count = min(pageSize, start - base)
-                                let page = live.pages[index]
-                                all.merge(part(page.keys, page.values, first: lane * pageSize, count: count))
-                            }
+                        // Read the visible old prefix in chronological order.
+                        // A wrap may split a page, even within a single query.
+                        let first = max(0, start + i + 1 - span)
+                        var cursor = first
+                        while cursor < start {
+                            let slot = cursor % span
+                            let index = slot / pageSize
+                            let base = kernel?.spans[index].lowerBound ?? index * pageSize
+                            let offset = slot - base
+                            let count = min(start - cursor, span - slot, pageSize - offset)
+                            let page = live.pages[index]
+                            // Carry one online reduction across old pages instead
+                            // of allocating a new width-sized vector per page.
+                            try accumulate(
+                                page.keys, page.values, first: lane * pageSize + offset, count: count, into: &all)
+                            cursor += count
                         }
-                        all.merge(part(k.elements, v.elements, first: lane * tokens, count: i + 1))
+                        let skip = max(0, first - start)
+                        if all.sum == 0 {
+                            try accumulate(k.elements, v.elements, first: lane * tokens + skip, count: i + 1 - skip, into: &all)
+                        } else {
+                            var current = SoftmaxPartial(width: g.width)
+                            try accumulate(k.elements, v.elements, first: lane * tokens + skip, count: i + 1 - skip, into: &current)
+                            all.merge(current)
+                        }
                         for d in 0..<g.width { output[j + d] = all.weighted[d] / all.sum }
                     }
                 }
             }
             let result = try Matrix(rows: q.rows, columns: g.queryWidth, output)
+            try Task.checkCancellation()
             if replace { live.pages.removeAll() }
             while live.pages.count < needed { live.pages.append(Page(elements: pageElements)) }
             for b in 0..<batch {
-                for i in 0..<tokens {
-                    let p = (start + i) / pageSize
-                    let dest = (b * pageSize + (start + i) % pageSize) * g.kvWidth
+                for i in max(0, tokens - span)..<tokens {
+                    let slot = (start + i) % span
+                    let p = slot / pageSize
+                    let dest = (b * pageSize + slot % pageSize) * g.kvWidth
                     let src = (b * tokens + i) * g.kvWidth
                     for j in 0..<g.kvWidth {
                         live.pages[p].keys[dest + j] = k.elements[src + j]
@@ -252,7 +276,8 @@ public actor PageScheduler {
             batch > 0 && query.rows.isMultiple(of: batch) && query.rows / batch <= state.limit - state.length,
             "invalid step extent")
         let extent = state.length + query.rows / batch
-        let count = (extent - 1) / state.pageSize + 1
+        let retained = min(extent, state.window ?? state.limit)
+        let count = (retained - 1) / state.pageSize + 1
         let result = try await cache.withReady(count) { kernel in
             try state.decode(query: query, key: key, value: value, batch: batch, kernel: kernel)
         }
@@ -261,7 +286,7 @@ public actor PageScheduler {
         try lead.record(build: await cache.preparationMS[count], step: max(ms, 1e-6))
         if result == nil { await schedule(count) }
         if (state.pageSize - extent % state.pageSize) % state.pageSize <= lead.tokens
-            && count < (state.limit - 1) / state.pageSize + 1
+            && count < (min(state.window ?? state.limit, state.limit) - 1) / state.pageSize + 1
         {
             await schedule(count + 1)
         }

@@ -25,7 +25,7 @@ public struct ProgramSummary: Codable, Sendable {
     public let computeTypes: [String]
     public let storage: [String: Int]
 
-    private var hasMutableSliceUpdate: Bool {
+    var hasMutableSliceUpdate: Bool {
         operations["slice_update", default: 0] > 0 && entries.contains(where: { !$0.states.isEmpty })
     }
 
@@ -73,15 +73,24 @@ public final class ProgramState: Sendable {
         let array: Mutex<NDArray?>
         let descriptor: NDArrayDescriptor
         init(_ d: NDArrayDescriptor) throws {
-            try require(d.shape.allSatisfy { $0 > 0 }, "state dimensions must be specialized")
             descriptor = d
-            var value = NDArray(descriptor: d)
-            _ = value.mutableRawView().withUnsafeMutableBytes { base, _, _ in
-                memset(base, 0, d.minimumByteCount)
-            }
-            array = Mutex(value)
+            array = Mutex(try ProgramState.zeroed(d))
         }
     }
+
+    /// The binding and mutable state paths use exactly the same descriptor,
+    /// including padding and stride requirements.
+    static func zeroed(_ d: NDArrayDescriptor) throws -> NDArray {
+        try require(
+            !d.hasDynamicShape && d.shape.allSatisfy { $0 > 0 } && d.minimumByteCount > 0,
+            "state dimensions must be specialized")
+        var value = NDArray(descriptor: d)
+        _ = value.mutableRawView().withUnsafeMutableBytes { base, _, _ in
+            memset(base, 0, d.minimumByteCount)
+        }
+        return value
+    }
+
     let cells: [String: Cell]
     private let allocation: MemoryBudget.Reservation?
     let owner: UUID
@@ -92,7 +101,7 @@ public final class ProgramState: Sendable {
         var total = 0
         for key in descriptor.stateNames {
             guard case .ndArray(let d) = descriptor.stateDescriptor(of: key),
-                d.shape.allSatisfy({ $0 > 0 }), d.minimumByteCount > 0,
+                !d.hasDynamicShape, d.shape.allSatisfy({ $0 > 0 }), d.minimumByteCount > 0,
                 total <= Int.max - d.minimumByteCount
             else {
                 throw AdaptiveError("invalid native state extent")
@@ -185,12 +194,14 @@ public actor Program {
         return try ProgramState(d, owner: identity, budget: budget)
     }
 
-    public func run(_ entry: String, inputs: [String: NDArray], state: ProgramState? = nil) async throws
-        -> [String: NDArray]
-    {
-        guard let fn = functions[entry] else { throw ProgramFailure.entry(entry) }
-        let d = fn.descriptor
-        try require(Set(inputs.keys) == Set(d.inputNames), "incorrect inputs for \(entry)")
+    nonisolated func validateInputs(
+        _ entry: String, inputs: [String: NDArray], suppliedBySession: Set<String> = []
+    ) throws {
+        guard let d = descriptors[entry] else { throw ProgramFailure.entry(entry) }
+        let names = Set(inputs.keys)
+        try require(
+            names.isDisjoint(with: suppliedBySession) && names.union(suppliedBySession) == Set(d.inputNames),
+            "incorrect inputs for \(entry)")
         for (name, tensor) in inputs {
             guard case .ndArray(let spec) = d.inputDescriptor(of: name),
                 tensor.scalarType == spec.scalarType, tensor.shape.count == spec.shape.count,
@@ -199,6 +210,15 @@ public actor Program {
                 throw AdaptiveError("shape or scalar type mismatch for \(name)")
             }
         }
+    }
+
+    /// Recurrent callers can reject a malformed step without discarding a
+    /// valid history. No inference or state acquisition happens here.
+    nonisolated func validate(
+        _ entry: String, inputs: [String: NDArray], state: ProgramState?
+    ) throws {
+        guard let d = descriptors[entry] else { throw ProgramFailure.entry(entry) }
+        try validateInputs(entry, inputs: inputs)
         let cells = state?.cells ?? [:]
         try require(
             (state == nil || state?.owner == identity) && Set(cells.keys) == Set(d.stateNames),
@@ -208,6 +228,15 @@ public actor Program {
                 throw AdaptiveError("incompatible state descriptor for \(key)")
             }
         }
+    }
+
+    public func run(_ entry: String, inputs: [String: NDArray], state: ProgramState? = nil) async throws
+        -> [String: NDArray]
+    {
+        guard let fn = functions[entry] else { throw ProgramFailure.entry(entry) }
+        let d = fn.descriptor
+        try validate(entry, inputs: inputs, state: state)
+        let cells = state?.cells ?? [:]
         if running { await withCheckedContinuation { waiting.append($0) } }
         running = true
         defer {
@@ -217,6 +246,9 @@ public actor Program {
         try require(state?.isValid != false, "session invalidated by earlier write")
         do {
             var outputs = try await Self.call(fn, inputs, cells, 0, .init())
+            // A cancellation after submission may already have changed the
+            // mutable state. Invalidate it before returning to the caller.
+            try Task.checkCancellation()
             var result = [String: NDArray]()
             for key in d.outputNames {
                 guard let item = outputs.remove(key), let tensor = item.ndArray else {

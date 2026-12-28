@@ -23,6 +23,35 @@ actor ANERegion {
         return ANERegion(model: model, region: region, rows: rows)
     }
 
+    func run(_ input: ResidentTensor, metal: MetalExecutor) throws -> ResidentResult {
+        try Task.checkCancellation()
+        try require(
+            input.order == .channels && input.rows == rows && input.columns == inputWidth,
+            "Core ML region input mismatch")
+        return try autoreleasepool {
+            let x = try input.features()
+            let result = try ResidentTensor(rows: rows, columns: outputWidth, order: .channels, metal: metal)
+            let backing = try result.features()
+            let features = try MLDictionaryFeatureProvider(dictionary: ["x": x])
+            let options = MLPredictionOptions()
+            options.outputBackings = ["y": backing]
+            let output = try model.prediction(from: features, options: options)
+            guard let y = output.featureValue(for: "y")?.multiArrayValue,
+                y.dataType == .float32, y.shape.map(\.intValue) == [1, outputWidth, 1, rows]
+            else { throw AdaptiveError("Core ML region output mismatch") }
+            let strides = y.strides.map(\.intValue)
+            let direct = y === backing && strides.count == 4 && (rows == 1 || strides[3] == 1)
+                && (outputWidth == 1 || strides[1] == rows)
+            guard !direct else { return ResidentResult(value: result, copied: false) }
+            // Read logical elements first. The runtime may ignore the backing
+            // or return a view with noncanonical strides over the same bytes.
+            let values = Array(MLShapedArray<Float>(y).scalars)
+            try require(values.count == rows * outputWidth, "incorrect Core ML output storage")
+            _ = values.withUnsafeBytes { memcpy(result.buffer.contents(), $0.baseAddress!, $0.count) }
+            return ResidentResult(value: result, copied: true)
+        }
+    }
+
     func run(_ input: Matrix) throws -> Matrix {
         try require(input.rows == rows && input.columns == inputWidth, "Core ML region input mismatch")
         let channels = try input.transpose()
@@ -48,6 +77,28 @@ enum RegionExecutable: Sendable {
     case gpu(GPURegion)
     case ane(ANERegion)
 
+    var order: ResidentTensor.Order {
+        switch self {
+        case .gpu: .rows
+        case .ane: .channels
+        }
+    }
+
+    func run(_ input: ResidentTensor, metal: MetalExecutor) async throws -> ResidentResult {
+        try Task.checkCancellation()
+        do {
+            switch self {
+            case .gpu(let block): return try await block.run(input)
+            case .ane(let block): return try await block.run(input, metal: metal)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let source = error as NSError
+            throw RegionExecutionFailure(domain: source.domain, code: source.code)
+        }
+    }
+
     func run(_ input: Matrix) async throws -> Matrix {
         try Task.checkCancellation()
         do {
@@ -69,19 +120,22 @@ enum RegionExecutable: Sendable {
 struct RegionCache: Sendable {
     private struct Key: Hashable {
         let block: String
-        let rows: Int
+        let rows, bytes: Int
     }
     private struct Entry: Sendable {
-        let block: RegionExecutable
+        let blocks: [RegionExecutable]
         let setupMS: Double
     }
     private let pool: PreparationPool<Key, Entry>
+    private let grouped: Bool
+    private static let limit = 192 << 20
 
-    init(largestBlockBytes: Int) throws {
-        // Count logical parameter copies. Neither framework reports the
-        // physical footprint of compiled state or driver-private buffers.
-        let capacity = min(16, (192 << 20) / max(1, largestBlockBytes))
-        pool = try PreparationPool(capacity: capacity)
+    /// A forward pass may share arbitrary intervals. Streaming reuses whole
+    /// sets of blocks for a shape, so an LRU eviction cannot leave a partial
+    /// decoder that recompiles earlier layers while evicting later ones.
+    init(grouped: Bool = false) throws {
+        self.grouped = grouped
+        pool = try PreparationPool(capacity: 16, budget: Self.limit, cost: { $0.bytes })
     }
 
     func resident(rows: Int) async -> Set<String> {
@@ -92,28 +146,45 @@ struct RegionCache: Sendable {
     func prepare(_ path: GeneratedPath, rows: Int, metal: MetalExecutor?) async throws -> (
         blocks: [RegionExecutable], setupMS: Double
     ) {
+        guard !path.blocks.isEmpty else { return ([], 0) }
         var result = [RegionExecutable]()
         var setup = 0.0
-        for block in path.blocks {
+        let groups = grouped ? [path.blocks] : path.blocks.map { [$0] }
+        for blocks in groups {
             try Task.checkCancellation()
-            let key = Key(block: block.id, rows: rows)
-            let entry = try await pool.withValue(key) {
-                let start = ContinuousClock.now
-                let executable: RegionExecutable
-                switch block.target {
-                case .gpu:
-                    guard let metal else { throw AdmissionFailure.unavailable }
-                    executable = .gpu(try GPURegion(block.region, rows: rows, metal: metal))
-                case .ane, .fusedANE, .tileANE, .fusedTileANE:
-                    executable = .ane(
-                        try await ANERegion.prepare(
-                            block.region, rows: rows, fused: block.target.fused, tiled: block.target.tiled))
-                }
-                return Entry(block: executable, setupMS: milliseconds(.now - start))
-            } use: { value, _ in value }
-            result.append(entry.block)
+            let id = grouped ? path.id : blocks[0].id
+            let key = Key(block: id, rows: rows, bytes: blocks.reduce(0) { $0 + $1.weightBytes })
+            // Large paths can be retained by their live request, but cannot
+            // crowd all other models out of this logical parameter budget.
+            let entry: Entry
+            if key.bytes > Self.limit {
+                entry = try await Self.build(blocks, rows: rows, metal: metal)
+            } else {
+                entry = try await pool.withValue(key) {
+                    try await Self.build(blocks, rows: rows, metal: metal)
+                } use: { value, _ in value }
+            }
+            result.append(contentsOf: entry.blocks)
             setup += entry.setupMS
         }
         return (result, setup)
+    }
+
+    private static func build(_ blocks: [GeneratedBlock], rows: Int, metal: MetalExecutor?) async throws -> Entry {
+        let start = ContinuousClock.now
+        var result = [RegionExecutable]()
+        for block in blocks {
+            try Task.checkCancellation()
+            switch block.target {
+            case .gpu:
+                guard let metal else { throw AdmissionFailure.unavailable }
+                result.append(.gpu(try GPURegion(block.region, rows: rows, metal: metal)))
+            case .ane, .fusedANE, .tileANE, .fusedTileANE:
+                result.append(.ane(
+                    try await ANERegion.prepare(
+                        block.region, rows: rows, fused: block.target.fused, tiled: block.target.tiled)))
+            }
+        }
+        return Entry(blocks: result, setupMS: milliseconds(.now - start))
     }
 }

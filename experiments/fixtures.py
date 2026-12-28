@@ -60,6 +60,43 @@ def toy(directory):
     ai.AIProgram(module).save_asset(directory / "classifier.aimodel")
 
 
+def feedback(directory):
+    """State is a running sum. The client sees twice that sum, never the updated buffer."""
+    from coreai import authoring as ai
+    from coreai.runtime import AIModelAssetMetadata
+
+    def tensor(name=None):
+        return Annotated[ai.Value, ai.TensorType((1, 4), np.float32, name=name)]
+
+    with ai.Module.create() as module:
+
+        @ai.graph
+        def accumulate(x: tensor(), prior: tensor()) -> tuple[tensor("y"), tensor("updated")]:
+            total = ai.add(x, prior)
+            return ai.add(total, total), total
+
+    contract = {
+        "version": 1,
+        "prefill": "accumulate",
+        "decode": "accumulate",
+        "limit": 16,
+        "links": {"prior": "updated"},
+        "zeroed": ["prior"],
+    }
+    meta = AIModelAssetMetadata()
+    meta.set_custom("adaptive.sequence", json.dumps(contract))
+    ai.AIProgram(module).save_asset(directory / "feedback.aimodel", metadata=meta)
+
+    def call(seed):
+        inputs = {}
+        for i, key in enumerate(("prefill/x", "decode/0/x", "decode/1/x")):
+            inputs[key] = {"shape": [1, 4], "dtype": "float32", "values": [seed + i] * 4}
+        return {"entry": "adaptive.sequence/2", "inputs": inputs}
+
+    dump(directory / "feedback-call.json", call(3))
+    dump(directory / "feedback-samples.json", [{"examples": [call(1)], "qualification": [call(2)]}])
+
+
 def family(directory):
     """Same logical function, dynamic reference and two static entries in one asset."""
     from coreai import authoring as ai
@@ -345,6 +382,7 @@ if __name__ == "__main__":
         args.model = args.out / "tiny"
         fixture(args.model)
     toy(args.out)
+    feedback(args.out)
     family(args.out)
     pipeline(args.out)
     requests(args.out)
@@ -352,4 +390,4 @@ if __name__ == "__main__":
     pages(args.out)
     text(args.model, args.out)
     oracle(args.model, args.out)
-    print("Authored classifier, three attention graphs, two static language graphs and four oracles")
+    print("Authored classifier, recurrent feedback, three attention graphs, two static language graphs and four oracles")

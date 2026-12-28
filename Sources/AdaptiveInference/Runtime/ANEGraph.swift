@@ -24,11 +24,14 @@ enum ANEGraph {
 
     static func supports(_ step: TensorProgram.Step) -> Bool {
         switch step.kernel {
-        case .projection, .bias, .silu, .relu, .sigmoid, .softmax, .identity:
+        case .projection, .convolution, .bias, .silu, .relu, .sigmoid, .softmax, .identity, .unary,
+            .leakyRelu, .mean, .channel, .slice, .normalize:
             return step.inputs.count == 1
-        case .add, .multiply:
+        case .add, .multiply, .binary:
             return step.inputs.count == 2
-        case .attention(_, let causal):
+        case .concatenate: return step.inputs.count >= 2
+        case .rotary, .rotaryTable, .cumulativeSum, .recurrent: return false
+        case .attention(_, let causal, _):
             return !causal && step.inputs.count == 3
         }
     }
@@ -56,31 +59,54 @@ enum ANEGraph {
             // Never use external names for internal blobs or layer identifiers.
             let name = step.name == region.output ? "y" : "v\(index)"
             var width = inputs[0]
+            try step.kernel.validate(width: width, weights: region.weights)
+            for key in step.kernel.parameters {
+                guard let m = region.weights[key] else { throw AdaptiveError("missing Core ML parameter") }
+                let bytes = try product([m.elements.count, 4])
+                try require(bytes <= Int(Int32.max) - parameterBytes, "Core ML weights exceed protobuf limit")
+                parameterBytes += bytes
+            }
             switch step.kernel {
             case .projection(let id), .bias(let id):
                 guard let matrix = region.weights[id], matrix.columns == width else {
                     throw AdaptiveError("invalid Core ML parameter \(id)")
                 }
-                let bytes = try product([matrix.elements.count, 4])
-                try require(bytes <= Int(Int32.max) - parameterBytes, "Core ML weights exceed protobuf limit")
-                parameterBytes += bytes
                 if case .projection = step.kernel {
                     width = matrix.rows
                     if fused { projections[step.inputs[0], default: []].append((name, matrix)) }
                 } else {
                     try require(matrix.rows == 1, "expected one bias per channel")
                 }
+            case .convolution(_, let id):
+                guard let filter = region.weights[id] else { throw AdaptiveError("missing temporal filter") }
+                width = filter.rows
             case .add, .multiply:
                 try require(inputs[0] == inputs[1], "Core ML elementwise shape mismatch")
-            case .attention(let heads, _):
+            case .attention(let heads, _, _):
                 try require(
                     inputs == [heads.queryWidth, heads.kvWidth, heads.kvWidth],
                     "Core ML attention shape mismatch")
                 guard heads.heads <= remainingHeadTiles / tiles else { throw AdmissionFailure.insufficientMemory }
                 remainingHeadTiles -= heads.heads * tiles
                 try checkTensor(rows, queryWidth)
-            case .silu, .relu, .sigmoid, .softmax, .identity:
+            case .silu, .relu, .sigmoid, .softmax, .identity, .normalize, .unary, .leakyRelu, .channel:
                 break
+            case .slice(let start, let count):
+                try require(
+                    start >= 0 && start < width && count > 0 && count <= width - start,
+                    "invalid Core ML channel slice")
+                width = count
+            case .mean: width = 1
+            case .concatenate:
+                width = 0
+                for input in inputs {
+                    try require(input <= Int(Int32.max) - width, "oversized Core ML concatenation")
+                    width += input
+                }
+            case .binary:
+                width = max(inputs[0], inputs[1])
+                try require(inputs.allSatisfy { $0 == 1 || $0 == width }, "invalid Core ML channel broadcast")
+            case .rotary, .rotaryTable, .cumulativeSum, .recurrent: throw AdmissionFailure.unavailable
             }
             try checkTensor(rows, width)
             try require(region.widths[step.name] == width, "unexpected Core ML width at \(step.name)")
@@ -110,6 +136,25 @@ enum ANEGraph {
                 } else {
                     throw AdaptiveError("missing projection \(id)")
                 }
+            case .convolution(let conv, let id):
+                guard let filter = region.weights[id] else { throw AdaptiveError("missing temporal filter") }
+                net.layer(.convolution, inputs, [output]) { layer in
+                    layer.integer(1, filter.rows)
+                    layer.integer(2, filter.columns / conv.taps)
+                    layer.integer(10, conv.groups)
+                    layer.packed(20, [1, conv.taps])
+                    layer.packed(40, [1, conv.dilation])
+                    layer.message(50) { valid in
+                        valid.message(1) { border in
+                            border.message(10) // No padding on the height axis.
+                            border.message(10) { edge in
+                                edge.integer(1, conv.left)
+                                edge.integer(2, conv.right)
+                            }
+                        }
+                    }
+                    layer.weights(90, [filter])
+                }
             case .bias(let id):
                 guard let bias = region.weights[id] else { throw AdaptiveError("missing bias \(id)") }
                 net.layer(.bias, inputs, [output]) {
@@ -126,7 +171,34 @@ enum ANEGraph {
                 net.layer(.multiply, [inputs[0], gate], [output])
             case .softmax: net.layer(.softmaxND, inputs, [output]) { $0.integer(1, 1) }
             case .identity: net.layer(.copy, inputs, [output])
-            case .attention(let heads, _):
+            case .unary(let op): net.unary(op, inputs[0], output)
+            case .leakyRelu(let alpha):
+                net.layer(.activation, inputs, [output]) { $0.message(15) { $0.float(1, alpha) } }
+            case .binary(let op): net.binary(op, inputs, output)
+            case .channel(let op, let id, let left):
+                guard let m = region.weights[id] else { throw AdaptiveError("missing channel parameter") }
+                let name = output + "_operand"
+                net.constant(m, name, grouped: false)
+                net.binary(op, left ? [name, inputs[0]] : [inputs[0], name], output)
+            case .slice(let start, let count):
+                net.layer(.sliceStatic, inputs, [output]) {
+                    $0.packed(1, [0, start, 0, 0])
+                    $0.packed(2, [0, 0, 0, 0])
+                    $0.packed(3, [1, start + count, 1, rows])
+                    $0.packed(4, [0, 0, 0, 0])
+                    $0.packed(5, [1, 1, 1, 1])
+                }
+            case .mean: net.mean(inputs[0], output, axis: 1)
+            case .concatenate: net.layer(.concatND, inputs, [output]) { $0.integer(1, 1) }
+            case .normalize(let kind, let id, let bias, let epsilon):
+                guard let gain = region.weights[id], let width = widths[step.name] else {
+                    throw AdaptiveError("missing normalization parameter")
+                }
+                net.normalize(
+                    inputs[0], output, kind: kind, gain: gain, bias: bias.flatMap { region.weights[$0] },
+                    epsilon: epsilon, rows: rows, width: width)
+            case .rotary, .rotaryTable, .cumulativeSum, .recurrent: throw AdmissionFailure.unavailable
+            case .attention(let heads, _, _):
                 try net.attention(inputs, output, heads, rows: rows, queryWidth: queryWidth)
             }
         }
@@ -150,7 +222,10 @@ enum ANEGraph {
 private struct Network {
     enum Layer: Int {
         case convolution = 100, activation = 130, add = 230, multiply = 231, bias = 250, copy = 600
-        case softmaxND = 950, splitND = 975, concatND = 980, batchedMatmul = 1045, reshapeStatic = 1140
+        case unary = 220, erf = 790, gelu = 795, minimum = 870, maximum = 875
+        case addBroadcast = 880, power = 885, divide = 890
+        case multiplyBroadcast = 900, subtract = 905, constant = 1070, reduceMean = 1280, logSumExp = 1295
+        case sliceStatic = 995, softmaxND = 950, splitND = 975, concatND = 980, batchedMatmul = 1045, reshapeStatic = 1140
     }
 
     var wire = Wire()
@@ -170,6 +245,99 @@ private struct Network {
             for input in inputs { layer.bytes(2, Data(input.utf8)) }
             for output in outputs { layer.bytes(3, Data(output.utf8)) }
             layer.message(kind.rawValue, parameters)
+        }
+    }
+
+    mutating func constant(_ matrix: Matrix, _ output: String, grouped: Bool) {
+        layer(.constant, [], [output]) {
+            $0.packed(1, grouped ? [1, 1, matrix.columns, 1] : [1, matrix.columns, 1, 1])
+            $0.weights(2, [matrix])
+        }
+    }
+
+    mutating func binary(_ op: TensorProgram.Binary, _ inputs: [String], _ output: String) {
+        let kind: Layer
+        switch op {
+        case .add: kind = .addBroadcast
+        case .subtract: kind = .subtract
+        case .multiply: kind = .multiplyBroadcast
+        case .divide: kind = .divide
+        case .power: kind = .power
+        case .minimum: kind = .minimum
+        case .maximum: kind = .maximum
+        }
+        layer(kind, inputs, [output])
+    }
+
+    mutating func unary(_ op: TensorProgram.Unary, _ input: String, _ output: String) {
+        switch op {
+        case .gelu, .geluTanh: layer(.gelu, [input], [output]) { $0.integer(1, op == .gelu ? 0 : 1) }
+        case .erf: layer(.erf, [input], [output])
+        case .tanh: layer(.activation, [input], [output]) { $0.message(30) }
+        case .negate: layer(.multiply, [input], [output]) { $0.float(1, -1) }
+        case .absolute: layer(.unary, [input], [output]) { $0.integer(1, 6) }
+        case .exp: layer(.unary, [input], [output]) { $0.integer(1, 4) }
+        case .log: layer(.unary, [input], [output]) { $0.integer(1, 5) }
+        case .sqrt: layer(.unary, [input], [output]) { $0.integer(1, 0) }
+        case .reciprocal:
+            // INVERSE adds an implicit epsilon. POWER(-1) preserves the IR.
+            layer(.unary, [input], [output]) {
+                $0.integer(1, 3)
+                $0.float(2, -1)
+            }
+        case .logSoftmax:
+            let z = output + "_logZ"
+            layer(.logSumExp, [input], [z]) {
+                $0.packed(1, [1])
+                $0.integer(2, 1)
+            }
+            layer(.subtract, [input, z], [output])
+        }
+    }
+
+    mutating func mean(_ input: String, _ output: String, axis: Int) {
+        layer(.reduceMean, [input], [output]) {
+            $0.packed(1, [axis])
+            $0.integer(2, 1)
+        }
+    }
+
+    /// Keep S on the last axis. Per-head RMS operates on [1, heads, D, S]
+    /// and never mixes either different heads or different sequence positions.
+    mutating func normalize(
+        _ input: String, _ output: String, kind: TensorProgram.Normalization, gain: Matrix, bias: Matrix?,
+        epsilon: Float, rows: Int, width: Int
+    ) {
+        let grouped = kind == .headRMSNorm
+        var x = input
+        if grouped {
+            x = output + "_groups"
+            layer(.reshapeStatic, [input], [x]) { $0.packed(1, [1, width / gain.columns, gain.columns, rows]) }
+        } else if kind == .layerNorm {
+            let average = output + "_mean"
+            x = output + "_centered"
+            mean(input, average, axis: 1)
+            layer(.subtract, [input, average], [x])
+        }
+        let square = output + "_sq", variance = output + "_var", scale = output + "_inv"
+        let normalized = output + "_normalized", factor = output + "_gain"
+        layer(.multiply, [x, x], [square])
+        mean(square, variance, axis: grouped ? 2 : 1)
+        layer(.unary, [variance], [scale]) {
+            $0.integer(1, 1)  // RSQRT(x + epsilon)
+            $0.float(3, epsilon)
+        }
+        layer(.multiplyBroadcast, [x, scale], [normalized])
+        constant(gain, factor, grouped: grouped)
+        let scaled = grouped || bias != nil ? output + "_scaled" : output
+        layer(.multiplyBroadcast, [normalized, factor], [scaled])
+        if grouped {
+            layer(.reshapeStatic, [scaled], [output]) { $0.packed(1, [1, width, 1, rows]) }
+        } else if let bias {
+            layer(.bias, [scaled], [output]) {
+                $0.packed(1, [width])
+                $0.weights(2, [bias])
+            }
         }
     }
 

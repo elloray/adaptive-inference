@@ -132,8 +132,12 @@ struct Oracle: Decodable {
     #expect(model.layers == 2 && model.width == 16)
     let records = try Evidence.read([Oracle].self, at: fixtures.appending(path: "oracle.json"))
     let gpu = try MetalExecutor()
-    #expect(try TextWorkload(model).identity.revision == "dense-text-v1")
-    #expect(try TextWorkload(model, metal: gpu).identity.revision != "dense-text-v1")
+    let host = try TextWorkload(model)
+    let accelerated = try TextWorkload(model, metal: gpu)
+    #expect(host.identity.revision == "dense-text-v3")
+    #expect(host.identity != accelerated.identity)
+    #expect(model.body.stateSchema?.cacheCount == model.layers)
+    #expect(accelerated.identity.routes.contains { $0.id == "sequence/metal" })
     let units = (configuration["ADAPTIVE_DENSE_UNITS"] ?? "cpu").split(separator: ",").compactMap {
         Preference(rawValue: String($0))
     }

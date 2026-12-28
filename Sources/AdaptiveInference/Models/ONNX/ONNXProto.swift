@@ -69,17 +69,31 @@ struct ONNXProto {
         return name
     }
 
+    /// Small structural constants and explicitly bounded TensorProto int32_data.
+    mutating func integers(into output: inout [Int], maximum: Int = 64) throws {
+        if wire == 0 {
+            try require(output.count < maximum, "excessive ONNX integer data")
+            output.append(try integer())
+        } else {
+            var packed = try ONNXProto(bytes())
+            while packed.offset < packed.data.endIndex {
+                try require(output.count < maximum, "excessive ONNX integer data")
+                output.append(Int(truncatingIfNeeded: try packed.varint()))
+            }
+        }
+    }
+
     mutating func dimensions(into shape: inout [Int]) throws {
         if wire == 0 {
             shape.append(try integer())
         } else {
             var packed = try ONNXProto(bytes())
             while packed.offset < packed.data.endIndex {
-                try require(shape.count < 2, "expected ONNX vector or matrix")
+                try require(shape.count < 3, "unsupported ONNX tensor rank")
                 shape.append(Int(truncatingIfNeeded: try packed.varint()))
             }
         }
-        try require(shape.count <= 2 && shape.allSatisfy { (1...65536).contains($0) }, "invalid ONNX weight shape")
+        try require(shape.count <= 3 && shape.allSatisfy { (1...65536).contains($0) }, "invalid ONNX weight shape")
     }
 
     mutating func floats(into values: inout [Float], limit: Int, raw: Bool = false) throws {
@@ -104,6 +118,7 @@ struct ONNXProto {
         try require(wire == 5, "expected ONNX float attribute")
         var values = [Float]()
         try floats(into: &values, limit: 1)
+        try require(values[0].isFinite, "non-finite ONNX scalar attribute")
         return values[0]
     }
 }

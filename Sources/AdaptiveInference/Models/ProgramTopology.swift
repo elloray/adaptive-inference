@@ -14,6 +14,8 @@ struct ProgramTopology: Sendable {
     }
 
     let identity: PlanIdentity
+    let baseline: Preference
+    let sequence: SequenceSession.Contract?
     let entry: String?
     let paths: [Route]
 
@@ -28,7 +30,11 @@ struct ProgramTopology: Sendable {
 
     init(_ asset: Artifact) throws {
         let hardware = HardwareProfile.current()
-        var routes = Preference.allCases.map { unit in
+        sequence = try asset.declaredSequence()
+        let guarded = asset.summary.hasMutableSliceUpdate
+        baseline = guarded ? .cpu : .system
+        let preferences = Preference.allCases.filter { !guarded || $0 == .cpu || $0 == .gpu }
+        var routes = preferences.map { unit in
             Route(unit.rawValue, stages: [.init("graph", on: .coreAI(unit))])
         }
         let extra: [Route]
@@ -36,7 +42,8 @@ struct ProgramTopology: Sendable {
             try require(source.utf8.count <= 16_384, "oversized composition")
             let declaration = try JSONDecoder().decode(Declaration.self, from: Data(source.utf8))
             let chains = try Self.discover(declaration, in: asset.summary.entries)
-            extra = try Self.placements(chains, on: hardware.preferences, entries: asset.summary.entries)
+            extra = try Self.placements(
+                chains, on: hardware.preferences.intersection(preferences), entries: asset.summary.entries)
             entry = declaration.entry
         } else {
             extra = []
@@ -45,7 +52,7 @@ struct ProgramTopology: Sendable {
         paths = extra
         routes += extra
         identity = try PlanIdentity(
-            model: asset.digest, revision: entry == nil ? "program-1" : "composable-2",
+            model: asset.digest, revision: guarded ? "guarded-state-1" : (entry == nil ? "program-1" : "composable-2"),
             routes: routes, hardware: hardware)
     }
 

@@ -25,6 +25,7 @@ struct GeneratedBlock: Sendable {
 }
 
 struct GeneratedPath: Sendable {
+    static let empty = GeneratedPath([])
     let blocks: [GeneratedBlock]
     let owner: [String: Int]
     let denseHeads, tiledHeads: Int
@@ -39,7 +40,7 @@ struct GeneratedPath: Sendable {
             width = max(width, block.region.inputWidth, block.region.outputWidth)
             for step in block.region.steps {
                 owner[step.name] = i
-                if case .attention(let geometry, _) = step.kernel {
+                if case .attention(let geometry, _, _) = step.kernel {
                     if block.target.tiled { tiled = max(tiled, geometry.heads) }
                     else { heads = max(heads, geometry.heads) }
                 }
@@ -53,36 +54,34 @@ struct GeneratedPath: Sendable {
 }
 
 extension TensorProgram {
-    /// Enumerate closed intervals in execution order. Tracking actual uses
-    /// allows an internal fork and join, but never hides a residual needed
-    /// later. Separate invocations materialize their public boundaries.
-    func generatedPaths(gpu: Bool, ane: Bool, limit: Int) -> [GeneratedPath] {
-        guard gpu || ane, limit > 0, steps.count <= 128 else { return [] }
-        struct Span {
-            let start, end: Int
-            let input: String
-            let gpu, ane: Bool
-            let bytes: Int
-            var count: Int { end - start + 1 }
-        }
-        let widths = graph.shapes.mapValues { $0.dimensions.last! }
-        let n = steps.count
+    private struct Span {
+        let start, end: Int
+        let input: String
+        let gpu, ane: Bool
+        let bytes: Int
+        var count: Int { end - start + 1 }
+    }
+
+    private func intervals(gpu: Bool, ane: Bool, streaming: Bool) -> [Span] {
         var spans = [Span]()
         for end in steps.indices {
             var needed: Set<String> = [steps[end].name]
             var canGPU = gpu, canANE = ane, bytes = 0
-            for start in stride(from: end, through: 0, by: -1) {
+            scan: for start in stride(from: end, through: 0, by: -1) {
                 let step = steps[start]
                 guard needed.remove(step.name) != nil,
                     start == end || graph.lastUse[step.name]! <= end + 1
                 else { break }
+                if streaming && step.kernel.requiresCursor { break }
                 needed.formUnion(step.inputs)
                 canGPU = canGPU && GPURegion.supports(step)
                 canANE = canANE && ANEGraph.supports(step)
                 if !canGPU && !canANE { break }
                 // A lowerer may materialize a shared parameter at each use.
-                if let key = step.kernel.parameter, let weight = weights[key] {
-                    guard weight.elements.count <= ((64 << 20) - bytes) / 4 else { break }
+                for key in step.kernel.parameters {
+                    guard let weight = weights[key], weight.elements.count <= ((64 << 20) - bytes) / 4 else {
+                        break scan
+                    }
                     bytes += weight.elements.count * 4
                 }
                 if needed.count == 1, let source = needed.first {
@@ -90,16 +89,71 @@ extension TensorProgram {
                 }
             }
         }
+        return spans
+    }
+
+    private func block(
+        _ span: Span, on target: GeneratedBlock.Target, widths: [String: Int]
+    ) -> GeneratedBlock {
+        let slice = Array(steps[span.start...span.end])
+        let output = steps[span.end].name
+        let keys = Set(slice.flatMap { $0.kernel.parameters })
+        let region = TensorRegion(
+            input: span.input, output: output, inputWidth: widths[span.input]!, outputWidth: widths[output]!,
+            steps: slice, weights: Dictionary(uniqueKeysWithValues: keys.map { ($0, weights[$0]!) }), widths: widths)
+        return GeneratedBlock(
+            id: "\(target.rawValue)-\(span.start)-\(span.end)", target: target, region: region,
+            weightBytes: span.bytes, fusedGroups: target.fused ? ANEGraph.fusionCount(region) : 0)
+    }
+
+    /// Cover pure islands without swallowing a cursor-dependent instruction.
+    /// Use the fewest launches for the same coverage. This generates options,
+    /// never a performance claim or an unmeasured change of device.
+    func streamingPath(on backend: Backend, fused: Bool = false) -> GeneratedPath {
+        let spans = intervals(gpu: backend == .metal, ane: backend == .coreMLNeuralEngine, streaming: true)
+        let widths = graph.shapes.mapValues { $0.dimensions.last! }
+        let byEnd = Dictionary(grouping: spans, by: \.end)
+        var covered = [0], launches = [0], choice = [Span?]()
+        for i in steps.indices {
+            var n = covered[i], count = launches[i]
+            var best: Span?
+            for span in byEnd[i] ?? [] {
+                let score = covered[span.start] + span.count
+                let visits = launches[span.start] + 1
+                if score > n || (score == n && visits < count) {
+                    n = score
+                    count = visits
+                    best = span
+                }
+            }
+            covered.append(n)
+            launches.append(count)
+            choice.append(best)
+        }
+        var result = [GeneratedBlock]()
+        var end = steps.count
+        while end > 0 {
+            guard let span = choice[end - 1] else { end -= 1; continue }
+            var item = block(span, on: backend == .metal ? .gpu : .ane, widths: widths)
+            if fused && backend == .coreMLNeuralEngine && ANEGraph.canFuse(item.region) {
+                item = block(span, on: .fusedANE, widths: widths)
+            }
+            result.append(item)
+            end = span.start
+        }
+        return GeneratedPath(Array(result.reversed()))
+    }
+
+    /// Enumerate closed intervals in execution order. Tracking actual uses
+    /// allows an internal fork and join, but never hides a residual needed
+    /// later. Separate invocations materialize their public boundaries.
+    func generatedPaths(gpu: Bool, ane: Bool, limit: Int) -> [GeneratedPath] {
+        guard gpu || ane, limit > 0, steps.count <= 128 else { return [] }
+        let widths = graph.shapes.mapValues { $0.dimensions.last! }
+        let n = steps.count
+        let spans = intervals(gpu: gpu, ane: ane, streaming: false)
         func block(_ span: Span, on target: GeneratedBlock.Target) -> GeneratedBlock {
-            let slice = Array(steps[span.start...span.end])
-            let output = steps[span.end].name
-            let keys = Set(slice.compactMap { $0.kernel.parameter })
-            let region = TensorRegion(
-                input: span.input, output: output, inputWidth: widths[span.input]!, outputWidth: widths[output]!,
-                steps: slice, weights: weights.filter { keys.contains($0.key) }, widths: widths)
-            return GeneratedBlock(
-                id: "\(target.rawValue)-\(span.start)-\(span.end)", target: target, region: region,
-                weightBytes: span.bytes, fusedGroups: target.fused ? ANEGraph.fusionCount(region) : 0)
+            self.block(span, on: target, widths: widths)
         }
         var result = [GeneratedPath]()
         var seen = Set<String>()

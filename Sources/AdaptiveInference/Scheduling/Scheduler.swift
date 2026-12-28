@@ -80,7 +80,9 @@ public struct Scheduler: Sendable {
         let devices: [Backend]
         init(_ route: Route) {
             roles = route.stages.map(\.name)
-            devices = route.stages.map(\.backend)
+            // The same prompt placement can lead into distinct decode
+            // implementations. Do not equate them for placement reuse.
+            devices = route.stages.map(\.backend) + (route.decodeStages ?? route.stages).map(\.backend)
         }
     }
     private var placements = [String: Placement]()

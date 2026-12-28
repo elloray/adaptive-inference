@@ -36,10 +36,16 @@ public struct Dataflow: Sendable {
     public enum Operation: Sendable {
         case input(TensorShape)
         case linear(channels: Int)
+        case convolution(TemporalConvolution, channels: Int)
+        case recurrent(RecurrentLayer)
         case activation
         case residual
         case multiply
         case concatenate
+        /// Broadcast only a final unit channel dimension, never the row axis.
+        case broadcast
+        case reduceChannels
+        case slice(start: Int, count: Int)
         case attention(Attention)
         case region(TensorShape)
     }
@@ -78,12 +84,35 @@ public struct Dataflow: Sendable {
             case .linear(let channels):
                 try require(sources.count == 1, "linear arity")
                 return try output(channels)
+            case .recurrent(let layer):
+                try require(sources.count == 1 && first.dimensions.count >= 2, "recurrent input arity")
+                return try output(layer.hiddenSize)
+            case .convolution(let conv, let channels):
+                guard sources.count == 1, first.dimensions.count >= 2, let width = first.dimensions.last,
+                    width > 0, width.isMultiple(of: conv.groups), channels.isMultiple(of: conv.groups)
+                else { throw AdaptiveError("invalid temporal convolution shape") }
+                return try output(channels)
             case .activation:
                 try require(sources.count == 1, "activation arity")
                 return first
             case .residual, .multiply:
                 try require(sources.count == 2 && first == sources[1], "elementwise shape mismatch")
                 return first
+            case .broadcast:
+                guard sources.count == 2, first.precision == sources[1].precision, first.layout == sources[1].layout,
+                    first.dimensions.dropLast() == sources[1].dimensions.dropLast(),
+                    let a = first.dimensions.last, let b = sources[1].dimensions.last, a > 0, b > 0,
+                    a == b || a == 1 || b == 1
+                else { throw AdaptiveError("invalid channel broadcast") }
+                return try output(max(a, b))
+            case .slice(let start, let count):
+                guard sources.count == 1, let width = first.dimensions.last, start >= 0, start < width,
+                    count > 0, count <= width - start
+                else { throw AdaptiveError("invalid channel slice") }
+                return try output(count)
+            case .reduceChannels:
+                try require(sources.count == 1, "invalid channel reduction")
+                return try output(1)
             case .concatenate:
                 var width = 0
                 for item in sources {

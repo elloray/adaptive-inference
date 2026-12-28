@@ -36,3 +36,25 @@ actor Counter {
     #expect(try await retry.value == 42)
     #expect(await pool.pendingCount == 0)
 }
+
+@Test func weightedPreparationReservesAllOrKeepsPriorEntries() async throws {
+    let pool = try PreparationPool<Int, Int>(capacity: 4, budget: 10, cost: { $0 })
+    for size in [3, 5] {
+        _ = try await pool.withValue(size, build: { size }) { value, _ in value }
+    }
+    try await pool.withValue(5, build: { 0 }) { value, origin in
+        #expect(value == 5 && origin == .memory)
+        // Dropping 3 alone cannot fit 8 while 5 stays pinned.
+        await #expect(throws: AdmissionFailure.self) {
+            try await pool.withValue(8, build: { 8 }) { value, _ in value }
+        }
+        #expect(await pool.ready(3))
+    }
+    _ = try await pool.withValue(8, build: { 8 }) { value, _ in value }
+    #expect(await pool.count == 1)
+    #expect(await pool.ready(8))
+    await #expect(throws: AdmissionFailure.self) {
+        try await pool.withValue(11, build: { 11 }) { value, _ in value }
+    }
+    #expect(await pool.ready(8))
+}

@@ -29,7 +29,7 @@ extension SpeechRoute {
     }
 }
 
-extension Qwen2 {
+extension DenseDecoder {
     /// Typed dependency graph for one invocation. KV positions are owned by
     /// the layer's attention block. A projection backend does not own KV.
     public func dataflow() throws -> Dataflow {
@@ -38,32 +38,15 @@ extension Qwen2 {
             .init("ids", .input(input)),
             .init("embedding", .region(try TensorShape([-1, width])), inputs: ["ids"]),
         ]
-        var residual = "embedding"
-        for index in 0..<layers {
-            let prefix = "layer.\(index)."
-            func add(_ name: String, _ op: Dataflow.Operation, _ inputs: [String], state: String? = nil)
-                -> String
-            {
-                nodes.append(.init(prefix + name, op, inputs: inputs, state: state))
-                return prefix + name
-            }
-            let norm = add("input_norm", .activation, [residual])
-            let query = add("q", .linear(channels: attention.queryWidth), [norm])
-            let key = add("k", .linear(channels: attention.kvWidth), [norm])
-            let value = add("v", .linear(channels: attention.kvWidth), [norm])
-            let q = add("rotate_query", .activation, [query])
-            let k = add("rotate_key", .activation, [key])
-            let mix = add("context", .attention(attention), [q, k, value], state: prefix + "kv")
-            let output = add("o", .linear(channels: width), [mix])
-            let x = add("attention_residual", .residual, [residual, output])
-            let post = add("post_norm", .activation, [x])
-            let gate = add("gate", .linear(channels: intermediateWidth), [post])
-            let activation = add("silu", .activation, [gate])
-            let up = add("up", .linear(channels: intermediateWidth), [post])
-            let hidden = add("hidden", .multiply, [activation, up])
-            let delta = add("down", .linear(channels: width), [hidden])
-            residual = add("ffn_residual", .residual, [x, delta])
+        for node in body.graph.nodes.dropFirst() {
+            let state: String?
+            if case .attention = node.operation {
+                state = String(node.name.dropLast("context".count)) + "kv"
+            } else { state = nil }
+            let inputs = node.inputs.map { $0 == "input" ? "embedding" : $0 }
+            nodes.append(.init(node.name, node.operation, inputs: inputs, state: state))
         }
+        let residual = body.output
         nodes.append(.init("last_norm", .region(try TensorShape([1, width])), inputs: [residual]))
         nodes.append(.init("logits", .linear(channels: vocabSize), inputs: ["last_norm"]))
         return try Dataflow(nodes, outputs: ["logits"])

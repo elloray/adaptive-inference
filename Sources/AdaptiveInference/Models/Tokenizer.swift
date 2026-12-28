@@ -1,12 +1,13 @@
 import Foundation
 
-/// Decodes the ByteLevel BPE export and also supports WordLevel test vocabularies.
+/// Only explicitly supported, data-only tokenizer configurations are decoded.
 struct Vocabulary: Sendable {
     private struct Raw: Decodable {
         struct Model: Decodable {
             let type: String
             let vocab: [String: Int]
             let unk_token: String?
+            let byte_fallback: Bool?
         }
         struct Added: Decodable {
             let id: Int
@@ -16,7 +17,7 @@ struct Vocabulary: Sendable {
         struct Kind: Decodable { let type: String }
         let model: Model
         let added_tokens: [Added]
-        let decoder: Kind?
+        let decoder: SentencePieces.Decoder?
         let pre_tokenizer: Kind?
     }
 
@@ -25,6 +26,7 @@ struct Vocabulary: Sendable {
     let unknown: Int?
     let isByteLevel: Bool
     private let words: [Int: String]
+    private let pieces: SentencePieces?
     private let added: Set<Int>
     private let encoder: Result<BytePairEncoder, Error>?
 
@@ -43,8 +45,12 @@ struct Vocabulary: Sendable {
     init(_ url: URL, prepareEncoding: Bool = false) throws {
         let raw = try Evidence.read(Raw.self, at: url)
         isByteLevel = raw.decoder?.type == "ByteLevel" && raw.model.type == "BPE"
+        let fallback = raw.model.type == "BPE" && raw.model.byte_fallback == true
+        if fallback, let decoder = raw.decoder { pieces = try SentencePieces(decoder) }
+        else { pieces = nil }
+        let supported = isByteLevel || pieces != nil
         try require(
-            isByteLevel || (raw.model.type == "WordLevel" && raw.pre_tokenizer?.type == "Whitespace"),
+            supported || (raw.model.type == "WordLevel" && raw.pre_tokenizer?.type == "Whitespace"),
             "unsupported tokenizer")
         var words = [Int: String]()
         var tokens = raw.model.vocab
@@ -63,7 +69,7 @@ struct Vocabulary: Sendable {
             added.insert(item.id)
         }
         encoder =
-            prepareEncoding && isByteLevel
+            prepareEncoding && supported
             ? Result {
                 try BytePairEncoder(url: url, tokens: tokens, bytes: Self.byteForScalar)
             } : nil
@@ -80,6 +86,14 @@ struct Vocabulary: Sendable {
     }
 
     func decode(_ ids: [Int], skipSpecial: Bool = false) throws -> String {
+        if let pieces {
+            let selected = try ids.compactMap { id -> String? in
+                if skipSpecial && special.contains(id) { return nil }
+                guard let text = words[id] else { throw AdaptiveError("unknown generated token") }
+                return text
+            }
+            return pieces.decode(selected)
+        }
         var bytes = [UInt8]()
         for id in ids {
             if skipSpecial && special.contains(id) { continue }
@@ -101,7 +115,7 @@ struct Vocabulary: Sendable {
 
     func encodeWords(_ text: String) throws -> [Int] {
         if let encoder { return try encoder.get().encode(text) }
-        try require(!isByteLevel, "use token IDs for this tokenizer")
+        try require(!isByteLevel && pieces == nil, "use token IDs for this tokenizer")
         let pattern = try NSRegularExpression(pattern: #"\w+|[^\w\s]+"#)
         return try pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { match in
             guard let range = Range(match.range, in: text), let id = tokens[String(text[range])] ?? unknown

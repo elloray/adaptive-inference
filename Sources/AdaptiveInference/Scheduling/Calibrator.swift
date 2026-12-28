@@ -2,7 +2,7 @@ import Foundation
 
 /// Explicit, out-of-band calibration for any registered workload. Enrollment is
 /// conservative. Both the development set and a separate qualification set must
-/// agree with the baseline before timing. Production inference never runs a sweep.
+/// agree with the qualification reference before timing. Production inference never runs a sweep.
 public struct CalibrationSet<Input: Sendable>: Sendable {
     public let examples: [Input]
     public let qualification: [Input]
@@ -77,7 +77,7 @@ public enum Calibrator {
             let admitted = await model.available(for: key)
             let order = model.identity.routes.map(\.id).filter { admitted.contains($0) && failed[$0] == nil }
             try require(order.contains(model.baseline), "reference unavailable")
-            let anchor = try await model.bind(key, route: model.baseline, resources: .current())
+            let anchor = try await model.bindReference(key, resources: .current())
             var reference = [M.Output]()
             for input in inputs { reference.append(try await anchor.run(input)) }
             let work = reference.prefix(set.examples.count).compactMap { model.variableWork($0) }
@@ -115,7 +115,7 @@ public enum Calibrator {
                     for (input, truth) in zip(inputs, reference) {
                         let output = try await bound.run(input)
                         if try !equivalent(output, truth) {
-                            try require(name != model.baseline, "reference is not reproducible")
+                            try require(name != model.baseline, "baseline disagrees with qualification reference")
                             mismatches.insert(name)
                             rejected.append(.init(request: key, route: name, reason: "numerical gate"))
                             break
@@ -177,7 +177,7 @@ public enum Calibrator {
                         // Validate the last complete cycle outside the timed interval.
                         for (result, truth) in zip(results, reference) {
                             if try !equivalent(result, truth) {
-                                try require(name != model.baseline, "reference changed during timing")
+                                try require(name != model.baseline, "baseline disagrees with reference during timing")
                                 mismatches.insert(name)
                                 rejected.append(.init(request: key, route: name, reason: "unstable output"))
                                 break

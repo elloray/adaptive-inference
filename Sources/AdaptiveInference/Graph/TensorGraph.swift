@@ -42,6 +42,7 @@ public struct TensorGraph: Workload {
         /// How many independent projection groups actually ran as one product.
         public let fusedGroups: Int
         public let boundaries: Int
+        public let residency: TensorResidency
     }
 
     private struct Expression: Hashable, Sendable {
@@ -126,7 +127,7 @@ public struct TensorGraph: Workload {
     private let width: Int
     private let weights: [String: Matrix]
     private let placements: [String: Placement]
-    private let metal: MetalExecutor?
+    let metal: MetalExecutor?
     private let groups: [String: ProjectionGroup]
     private let maxScoreElements: Int
     private let liveBytesPerRow: Int
@@ -177,7 +178,7 @@ public struct TensorGraph: Workload {
         self.groups = projections
         let heads =
             steps.compactMap { step -> Int? in
-                if case .attention(let geometry, _) = step.kernel { return geometry.heads }
+                if case .attention(let geometry, _, _) = step.kernel { return geometry.heads }
                 return nil
             }.max() ?? 0
         var candidates = [Route]()
@@ -285,10 +286,9 @@ public struct TensorGraph: Workload {
         self.mixed = mixed
         identity = try PlanIdentity(
             model: Evidence.digest(Evidence.data(signature)),
-            revision: "tensor-graph-v7", routes: candidates, hardware: hardware)
+            revision: "tensor-graph-v8", routes: candidates, hardware: hardware)
         resident = Set(placements.compactMap { $0.value.generated == nil ? $0.key : nil })
-        let largest = placements.values.compactMap(\.generated).flatMap(\.blocks).map(\.weightBytes).max()
-        compiled = try RegionCache(largestBlockBytes: largest ?? 0)
+        compiled = try RegionCache()
         self.placements = placements
     }
 
@@ -318,7 +318,9 @@ public struct TensorGraph: Workload {
 
     public func classify(_ input: Matrix) throws -> RequestClass {
         try require(input.columns == width, "incorrect graph input channels")
-        try require(program.rows == nil || program.rows == input.rows, "incorrect fixed row count")
+        try require(
+            (program.rows == nil || program.rows == input.rows) && input.rows <= (program.positionLimit ?? Int.max),
+            "incorrect graph row count")
         return RequestClass("forward", shape: [input.rows, width])
     }
 
@@ -327,7 +329,7 @@ public struct TensorGraph: Workload {
             let rows = request.shape.first, rows > 0, request.shape[1] == width, let p = placements[id]
         else { return nil }
         if let n = p.region?.kernel.rows, n != rows { return nil }
-        guard program.rows == nil || program.rows == rows,
+        guard program.rows == nil || program.rows == rows, rows <= (program.positionLimit ?? Int.max),
             let host = p.attention.scores(rows: rows, heads: p.peakHeads, limit: maxScoreElements)
         else { return nil }
         guard let path = p.generated else { return host }
@@ -384,10 +386,11 @@ public struct TensorGraph: Workload {
             }
             do {
                 let prepared = try await compiled.prepare(path, rows: rows, metal: metal)
-                return BoundRoute(setupMS: prepared.setupMS) { input in
+                return BoundRoute(reportingSetupMS: prepared.setupMS) { input in
                     try require(input.rows == rows, "wrong region specialization")
-                    return try await self.evaluate(
+                    let result = try await self.evaluate(
                         input, route: route, profile: false, executions: prepared.blocks).output
+                    return (result, result.residency)
                 }
             } catch let failure as AdmissionFailure {
                 throw failure
@@ -402,9 +405,10 @@ public struct TensorGraph: Workload {
                 try group.checkTemporaryBytes(rows: rows, available: remaining)
             }
         }
-        return BoundRoute { input in
+        return BoundRoute(reportingSetupMS: 0) { input in
             try require(input.rows == rows, "wrong graph specialization")
-            return try await self.evaluate(input, route: route, profile: false).output
+            let result = try await self.evaluate(input, route: route, profile: false).output
+            return (result, result.residency)
         }
     }
 
@@ -465,29 +469,27 @@ public struct TensorGraph: Workload {
             throw AdmissionFailure.unavailable
         }
         try require(executions.count == (placement.generated?.blocks.count ?? 0), "unbound graph route")
-        var values = ["input": input]
+        var values = ActivationStore(input)
         var reused = 0, fusedGroups = 0
         var memo = [Expression: Matrix]()
         var remaining = placement.schedule.readers
         for (index, action) in placement.schedule.instructions {
+            try Task.checkCancellation()
             let step = steps[index]
             let expression: Expression
             switch action {
             case .generated(let slot, let block):
                 let region = block.region
-                guard let arg = values[region.input] else { throw AdaptiveError("missing region input") }
-                let result = try await executions[slot].run(arg)
-                try require(
-                    result.rows == arg.rows && result.columns == region.outputWidth, "incorrect region result")
-                values[step.name] = result
+                try await values.dispatch(executions[slot], region: region, metal: metal)
                 fusedGroups += block.fusedGroups
                 if let last = graph.lastUse[region.input], last <= index + 1 {
-                    values.removeValue(forKey: region.input)
+                    values.release(region.input)
                 }
                 continue
             case .supplied(let region):
                 let variant = region.kernel
-                guard let arg = values[region.input], let n = graph.shapes[region.output]?.dimensions.last,
+                let arg = try values.host(region.input)
+                guard let n = graph.shapes[region.output]?.dimensions.last,
                     variant.rows == nil || variant.rows == arg.rows
                 else {
                     throw AdaptiveError("missing input or wrong function specialization")
@@ -495,13 +497,14 @@ public struct TensorGraph: Workload {
                 let x = try NDArray(arg.elements, [1, arg.rows, arg.columns])
                 let y = try await variant.program.run(variant.entry, inputs: [variant.input: x])
                 let scores = try y.tensor(variant.output).values(Float.self, shape: [1, arg.rows, n])
-                values[step.name] = try Matrix(rows: arg.rows, columns: n, scores)
+                values.recordHostBoundary(arg, outputElements: scores.count)
+                values.store(step.name, try Matrix(rows: arg.rows, columns: n, scores))
                 if let use = graph.lastUse[region.input], use <= index + 1 {
-                    values.removeValue(forKey: region.input)
+                    values.release(region.input)
                 }
                 continue
             case .fused(let group):
-                guard let arg = values[group.input] else { throw AdaptiveError("missing projection source") }
+                let arg = try values.host(group.input)
                 let device: ProjectionDevice
                 if placement.gpu.contains(step.name), let metal {
                     device = .gpu(metal)
@@ -509,10 +512,13 @@ public struct TensorGraph: Workload {
                     device = .cpu
                 }
                 let split = try device.fused(arg, weights: group.matrices)
-                for (name, matrix) in zip(group.outputs, split) { values[name] = matrix }
+                if case .gpu = device {
+                    values.recordHostBoundary(arg, outputElements: split.reduce(0) { $0 + $1.elements.count })
+                }
+                for (name, matrix) in zip(group.outputs, split) { values.store(name, matrix) }
                 fusedGroups += 1
                 if graph.lastUse[group.input] == index + group.outputs.count {
-                    values.removeValue(forKey: group.input)
+                    values.release(group.input)
                 }
                 continue
             case .native(let key):
@@ -521,55 +527,36 @@ public struct TensorGraph: Workload {
             remaining[expression, default: 1] -= 1
             if let value = memo[expression] {
                 reused += 1
-                values[step.name] = value
+                values.store(step.name, value)
                 if remaining[expression] == 0 { memo.removeValue(forKey: expression) }
             } else {
-                let args = try step.inputs.map { key -> Matrix in
-                    guard let arg = values[key] else { throw AdaptiveError("missing intermediate") }
-                    return arg
-                }
+                let args = try step.inputs.map { try values.host($0) }
                 let tick = profile ? ContinuousClock.now : nil
-                let y: Matrix
-                switch step.kernel {
-                case .projection(let name):
-                    let device: ProjectionDevice
-                    if placement.gpu.contains(step.name), let metal {
-                        device = .gpu(metal)
-                    } else {
-                        device = .cpu
-                    }
-                    let parameter = weights[name]!
-                    y =
-                        try placement.pointwise
-                        ? device.pointwise(args[0].transpose(), weights: parameter).transpose()
-                        : device.project(args[0], weights: parameter)
-                case .bias(let name): y = try args[0].adding(weights[name]!.elements)
-                case .identity: y = args[0]
-                case .relu: y = try args[0].map { max(0, $0) }
-                case .sigmoid:
-                    y = try args[0].map { x in
-                        let e = expf(-abs(x))
-                        return x >= 0 ? 1 / (1 + e) : e / (1 + e)
-                    }
-                case .softmax: y = try args[0].rowSoftmax()
-                case .multiply: y = try args[0].combine(args[1], *)
-                case .silu: y = try args[0].silu()
-                case .add: y = try args[0].combine(args[1], +)
-                case .attention(let geometry, let causal):
-                    y = try geometry.evaluate(
-                        query: args[0], key: args[1], value: args[2], causalOffset: causal ? 0 : nil,
-                        strategy: placement.attention.strategy(
-                            rows: args[0].rows, heads: geometry.heads,
-                            limit: maxScoreElements))
+                let device: ProjectionDevice
+                if placement.gpu.contains(step.name), let metal { device = .gpu(metal) }
+                else { device = .cpu }
+                let strategy: Attention.Strategy
+                if case .attention(let geometry, _, _) = step.kernel {
+                    strategy = placement.attention.strategy(
+                        rows: input.rows, heads: geometry.heads, limit: maxScoreElements)
+                } else {
+                    strategy = .init()
                 }
+                let y = try step.kernel.evaluate(
+                    args, weights: weights, device: device, pointwise: placement.pointwise, strategy: strategy)
                 if let tick { times[step.name] = milliseconds(.now - tick) }
-                values[step.name] = y
+                if case .gpu = device, case .projection = step.kernel {
+                    values.recordHostBoundary(args[0], outputElements: y.elements.count)
+                }
+                values.store(step.name, y)
                 if remaining[expression, default: 0] > 0 { memo[expression] = y }
             }
-            for arg in step.inputs where graph.lastUse[arg] == index + 1 { values.removeValue(forKey: arg) }
+            for arg in step.inputs where graph.lastUse[arg] == index + 1 { values.release(arg) }
         }
-        guard let result = values[graph.outputs[0]] else { throw AdaptiveError("missing graph output") }
-        let output = Output(tensor: result, reused: reused, fusedGroups: fusedGroups, boundaries: placement.cuts)
+        let result = try values.host(graph.outputs[0])
+        let output = Output(
+            tensor: result, reused: reused, fusedGroups: fusedGroups, boundaries: placement.cuts,
+            residency: values.traffic)
         return (output, times)
     }
 }

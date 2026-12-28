@@ -72,3 +72,23 @@ func naive(_ input: Matrix, _ weight: Matrix) throws -> Matrix {
     #expect(throws: AdaptiveError.self) { try x.addingHalfResidual(x, scale: 1) }
     #expect(throws: AdaptiveError.self) { try Matrix(rows: Int.max, columns: 2, []) }
 }
+
+@Test func oneTokenMatrixVectorProductUsesOutputHeight() throws {
+    for (inputWidth, outputWidth) in [(7, 3), (2, 11), (8, 1), (1, 5)] {
+        let input = try fixture(1, inputWidth, seed: 54)
+        let weight = try fixture(outputWidth, inputWidth, seed: 23)
+        let expected = try naive(input, weight)
+        let result = try ProjectionDevice.cpu.project(input, weights: weight)
+        #expect(result.rows == 1 && result.columns == outputWidth)
+        #expect(try result.relativeError(to: expected) < 1e-5)
+    }
+}
+
+@Test func projectionShortTilesAvoidASecondFullWeightMatrix() throws {
+    for (rows, width, channels) in [(2, 127, 11), (3, 13, 61), (4, 8, 8), (17, 7, 11)] {
+        let input = try fixture(rows, width, seed: 33)
+        let weight = try fixture(channels, width, seed: 73)
+        let result = try ProjectionDevice.cpu.project(input, weights: weight)
+        #expect(try result.worstRowError(to: naive(input, weight)) < 0.00001)
+    }
+}

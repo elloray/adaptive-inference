@@ -160,6 +160,7 @@ private struct SequenceSignature: Encodable {
     let id, asset, prefill, decode: String
     let links, retained: [String: String]
     let native: [String]
+    let zeroed: [String]?
     let limit: Int
     init(_ id: String, _ asset: String, _ contract: SequenceSession.Contract) {
         self.id = id
@@ -170,5 +171,6 @@ private struct SequenceSignature: Encodable {
         links = contract.links
         retained = contract.retained
         native = contract.native.sorted()
+        zeroed = contract.zeroed.isEmpty ? nil : contract.zeroed.sorted()
     }
 }

@@ -13,14 +13,15 @@ public struct TextProgram: Sendable {
     public let half: Bool
     public let identity: String
     public let stateBytes: Int
-    private let model: Qwen2
+    private let model: DenseDecoder
     private let kvShape: [Int]
 
-    public init(at directory: URL, model: Qwen2, preference: Preference) async throws {
+    public init(at directory: URL, model: DenseDecoder, preference: Preference) async throws {
         let manifest = try Evidence.read(
             Manifest.self, at: AssetInventory.checkedURL(directory, "program.json"))
         try require(
-            manifest.version == 1 && manifest.prompt > 0 && manifest.capacity >= manifest.prompt
+            model.family == .qwen2 && model.windows.allSatisfy { $0 == nil }
+                && manifest.version == 1 && manifest.prompt > 0 && manifest.capacity >= manifest.prompt
                 && manifest.capacity <= model.context && manifest.weights == model.identity
                 && ["float32", "float16"].contains(manifest.precision), "incompatible text graph")
         let asset = try Artifact.open(

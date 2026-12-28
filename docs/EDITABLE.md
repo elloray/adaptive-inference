@@ -1,4 +1,4 @@
-# A small editable tensor model
+# Importing visible tensor graphs
 
 This draft describes a Swift importer and tests that have **not yet been built or run**.
 The format is intended for teaching and small graphs where the scheduler can see
@@ -6,7 +6,7 @@ every operation. For existing Core AI assets, use the separate `.aimodel` import
 
 ## Import a model
 
-An ONNX file and an editable JSON directory both enter through
+ONNX, editable JSON and graph-bearing Safetensors enter through
 `Adaptive.load(model:goal:)`. They share the same [tensor IR](../Sources/AdaptiveInference/Graph/TensorProgram.swift),
 CPU interpreter and candidate generator. The Swift package uses only system
 frameworks. No model-specific converter, Python environment or hand-authored
@@ -17,8 +17,9 @@ adaptive-inference inspect example.onnx
 adaptive-inference run example.onnx call.json --goal performance --report receipt.json
 ```
 
-Use the external name in `editable.input` and the shape described by
-`editable.batched`, `editable.rows` and `editable.inputWidth`. For example, a
+Use the names and widths in `editable.inputs` and the shape described by
+`editable.batched`, `editable.channelsFirst` and `editable.rows`. The output
+order is recorded separately in `editable.outputChannelsFirst`. For example, a
 single-batch, two-channel model named `example.onnx` with input `X` could take
 the following `call.json` for three positions.
 
@@ -28,28 +29,61 @@ the following `call.json` for three positions.
 
 ### Supported ONNX contract
 
-The native decoder reads the [ONNX wire format](https://github.com/onnx/onnx/blob/v1.19.1/onnx/onnx.proto3).
-It accepts standard-domain IR versions 7–12 and opsets 13–24 with one
-Float32 input and one output. Ranks are `[S,C]` or `[1,S,C]`. A unit batch
-dimension is restored on output. Channels must be static. All operations
-preserve the same sequence length, which can be fixed or dynamic. The
-request class uses the internal `[S,C]`. The model fingerprint distinguishes
-the two external interfaces.
+The Swift decoder reads the [ONNX wire format](https://github.com/onnx/onnx/blob/v1.20.0/onnx/onnx.proto3).
+It accepts standard-domain IR versions 7–13, opsets 13–25, up to 32 synchronized
+Float32 data inputs and one data output. Supported layouts are `[S,C]`,
+`[1,S,C]` and `[1,C,S]` with static channels and a fixed or dynamic sequence
+length. Axis order is constrained by operators, explicit transposes and
+symbolic time dimensions. Ambiguous pointwise graphs default to channels
+last. Inputs share the same order and length. Every lowered step preserves
+the row count. The internal request shape is `[S,sum(input widths)]`.
 
-| Operator | Contract |
+| Operator | Supported semantics |
 | --- | --- |
-| MatMul | Constant rank-two right operand. Transposed once into output-major storage. |
-| Gemm | Rank two, unit alpha and beta, no left transpose. Supports transposed right weights and optional channel bias. |
-| Add, Mul | Equal shapes. Add also accepts a constant channel vector or a single-row bias. |
-| Relu, Sigmoid, Identity, Softmax | Softmax uses the final dimension. A single-use `Sigmoid(x) * x` becomes SiLU. |
-| [Attention](https://onnx.ai/onnx/operators/onnx__Attention.html) | Opset 23 or 24, exactly Q, K, V in rank three, one result, explicit `q_num_heads` and `kv_num_heads`, equal head width, default scale and optional `is_causal`. No extra mask or KV state. |
+| Constant, MatMul, Gemm | Inline dense Float32, bounded integer shape/axis constants, matrix on the right. Rank-two Gemm with unit scaling, optional right transpose and channel bias. |
+| [Cast](https://onnx.ai/onnx/operators/onnx__Cast.html) | Constant Float16, BFloat16 or Float32 to Float32. |
+| [DequantizeLinear](https://onnx.ai/onnx/operators/onnx__DequantizeLinear.html) | Constant Int8 or UInt8 to Float32 with positive Float32 scalar or per-axis scales. The optional zero point must have the source dtype and the scale shape. |
+| Add, Sub, Mul, Div, Pow, Min, Max | Two operands with aligned rows and equal or singleton channels. Constants may be scalars or broadcast only over the declared channel axis. Operand order is preserved. |
+| [BatchNormalization](https://onnx.ai/onnx/operators/onnx__BatchNormalization.html) | Inference only, one output, constant per-channel statistics and scale/bias. Channel axis 1. |
+| Clip, HardSigmoid, [HardSwish](https://onnx.ai/onnx/operators/onnx__HardSwish.html) | Scalar Clip bounds, fixed HardSigmoid coefficients and HardSwish from opset 14 |
+| Relu, LeakyRelu, Sigmoid, Swish, Tanh, Gelu, Erf, Identity | Swish from opset 24 with unit scale. Gelu from 20 with exact or tanh approximation. A private `Sigmoid(x) * x` becomes SiLU. |
+| Neg, Abs, Exp, Log, Sqrt, Reciprocal, Softmax, LogSoftmax | Finite outputs, softmax over channels |
+| [LayerNormalization](https://onnx.ai/onnx/operators/onnx__LayerNormalization.html), [RMSNormalization](https://onnx.ai/onnx/operators/onnx__RMSNormalization.html), ReduceMean | Final-axis norm from opset 17 or 23 respectively, constant gain and optional layer bias. Channel mean retains the reduced dimension. |
+| Concat, Split, Slice, Transpose | Concatenate or split channels, contiguous channel slices and rank-three time/channel swap. Unequal packed Q/K/V widths are allowed. |
+| Conv | Unit-stride 1D convolution in NCS order, length-preserving padding, groups, dilation and optional bias. A dense one-tap filter lowers to a projection. |
+| CumSum | Forward over time, inclusive or exclusive |
+| [RNN](https://onnx.ai/onnx/operators/onnx__RNN.html), [GRU](https://onnx.ai/onnx/operators/onnx__GRU.html), [LSTM](https://onnx.ai/onnx/operators/onnx__LSTM.html) | One forward direction, batch one, zero initial state, default activations, constant weights, optional bias and both GRU reset modes. Sequence output Y, with optional [session-managed feedback pairs](STREAMING.md#what-the-compiler-can-prove). Singleton direction and time-major adapters must be private and provable. |
+| [RotaryEmbedding](https://onnx.ai/onnx/operators/onnx__RotaryEmbedding.html) | Opset 23+, rank-three data, explicit heads, full or partial rotations, split or interleaved pairs. Constant rank-two tables with a single dedicated Int64 position input, or fixed rank-three tables without position IDs. |
+| [Attention](https://onnx.ai/onnx/operators/onnx__Attention.html) | Opset 23–25, rank-three Q/K/V, explicit query and KV head counts, equal head widths, default scale and optional causal visibility. Opset 25 can bound the left window. Supported [past/present ports](STREAMING.md#what-the-compiler-can-prove) become managed state. |
 
-The file must be at most 128 MiB with at most 64 MiB of inline dense Float32
-weights, subject to the caller's smaller budget. There are at most 128 nodes
-and 128 lowered steps, 256 initializers, 2,048 positions and 64 MiB of logical
-activations. External weights, sparse tensors, custom operations, control flow,
-unrecognized semantic fields and arbitrary broadcasting fail import. No
-untrusted executable code is loaded. Treat the model itself as a trusted asset.
+The importer also recognizes a closed set of attention views around a
+rank-four Attention operator, or a decomposition into
+[Reshape](https://onnx.ai/onnx/operators/onnx__Reshape.html), explicit
+head transposes, scaled Q × Kᵀ, key-axis Softmax and multiplication by V.
+The latter requires equal head counts or one broadcast KV head. It accepts
+a causal mask only when the graph adds a [Trilu](https://onnx.ai/onnx/operators/onnx__Trilu.html)
+upper triangle of negative infinity starting one diagonal above the main
+diagonal, with the shape derived from these scores. The matcher checks
+the scaling constant, projection widths, sequence constraints and absence
+of escaping views. An unmasked decomposition stays bidirectional. Arbitrary
+masks, hidden extra consumers and incompatible views fail import.
+
+Compact initializers require an explicit conversion in the model. The importer
+applies it once in the original axis order before transposing projection
+weights or flattening filters. It reads little-endian `raw_data` or bounded
+`int32_data` (up to 1,048,576 compact values per tensor). Runtime activations
+and expanded parameters use Float32. Blocked quantization and dynamic
+quantization graphs are unsupported.
+
+The file must be at most 128 MiB. The input inventory, converted tensors
+and retained parameters each have a 64 MiB limit measured as expanded
+Float32 values, subject to the caller's smaller budget. There are at most 128 nodes
+and 128 lowered steps before input packing, 256 initializers, 2,048 positions
+per `forward` call and 64 MiB of logical activations. Longer causal
+sequences use bounded chunks. External ONNX weights, sparse tensors,
+custom operations, control flow, arbitrary masks and unsupported
+broadcasting fail import. No model-supplied executable code is loaded.
+Treat the model itself as a trusted asset.
 
 ## JSON model and request
 
@@ -82,8 +116,9 @@ The first command reports the model digest, supported dimensions, operation
 counts, weight bytes and host-specific candidates. The `editable.values` list
 gives dependency order, reader counts and zero-based last-use indices. An
 output stays live through the end of the list. Multiply `peakLiveBytesPerRow`
-and each `boundaryBytesPerRow` by the request row count to obtain logical
-bytes. These exclude workspaces, host return bindings and physical driver
+and each `boundaryBytesPerRow` by the applicable row count to obtain logical
+bytes. On a two-phase route, use `decodeBoundaryBytesPerRow` for each
+continuation row and the default cost for the prompt. These exclude workspaces, host return bindings and physical driver
 traffic. A candidate still needs qualification before automatic selection.
 
 ```sh
@@ -108,29 +143,52 @@ print(output, result.receipt.decision)
 
 ## JSON operators and limits
 
-Every tensor has shape `[rows, channels]` with finite Float32 elements. All
-steps preserve the row count. The only external input is `input`, the entry is
-`forward`, and `output` names a single step. Each step has a unique name.
+Each input has shape `[rows, channels]` with finite Float32 elements. All
+steps preserve the row count. The default input is `input`. For several
+ports declare, for example, `"inputs":[{"name":"x","width":2},{"name":"y","width":1}]`
+with `"inputWidth":3` and use the external names in the steps. Each step
+has a unique name. `output` names one step. The ordinary entry is `forward`.
+[Streamable graphs](STREAMING.md) also accept `sequence`.
 
-| Operator | Inputs in order | Fields and semantics |
-| --- | --- | --- |
-| `projection` | `x` | `weight` names a row-major matrix W of shape [output channels, input channels]. Computes x × Wᵀ. |
-| `bias` | `x` | Add a named one-row channel `weight`. |
-| `silu`, `sigmoid`, `relu`, `identity` | `x` | Elementwise transform. |
-| `softmax` | `x` | Stable softmax across channels in each row. |
-| `multiply` | `x`, `y` | Elementwise product of identical shapes. |
-| `add` | `x`, `y` | Elementwise sum with identical shapes. |
-| `attention` | `q`, `k`, `v` | Requires `attention` with positive integer `heads`, `kvHeads`, `width` and a separate Boolean `causal`. Query heads must be a multiple of KV heads. Rows represent one sequence. |
+| Operator | Semantics and fields |
+| --- | --- |
+| `projection`, `bias` | One input. `weight` names a matrix with shape `[output,input]` or a one-row bias. A projection computes x × Wᵀ. |
+| `silu`, `sigmoid`, `relu`, `leakyRelu`, `identity`, `tanh`, `gelu`, `geluTanh`, `erf` | One input. Optional `slope` for `leakyRelu` defaults to 0.01. |
+| `negate`, `absolute`, `exp`, `log`, `sqrt`, `reciprocal` | One elementwise input |
+| `softmax`, `logSoftmax`, `mean` | Normalize across channels. Mean reduces to one channel. |
+| `add`, `subtract`, `multiply`, `divide`, `power`, `minimum`, `maximum` | Two inputs or one input with a scalar or channel `weight`. `left:true` puts the constant first. |
+| `concatenate`, `slice` | Join aligned inputs on channels or take `count` channels starting at zero-based `start`. |
+| `layerNorm`, `rmsNorm`, `headRMSNorm` | Gain `weight`, optional `epsilon` and optional LayerNorm `offset`. Head RMSNorm repeats a gain vector per head. |
+| `rotary` | Even head `width` and positive `theta`. Half-split pairs use the absolute position. |
+| `rotaryTable` | Per-head `width`, `cosine` and `sine` matrices shaped `[positions,rotatedWidth/2]`, optional even `rotatedWidth` and optional Boolean `interleaved`. |
+| `attention` | Inputs Q, K, V. Requires `attention` with positive `heads`, `kvHeads` and `width`, plus Boolean `causal`. Query heads must be a multiple of KV heads. A causal `window` includes the current key. |
+| `cumulativeSum` | Running sum over time, optionally `exclusive:true` |
+| `conv1d` | `weight` with flattened `[out,in/groups,taps]`, required `taps`, optional `dilation`, `groups` and `paddingLeft`. Padding defaults to all on the left. |
+| `rnn`, `gru`, `lstm` | `hiddenSize` H, `weight` of shape `[G×H,C]`, `recurrentWeight` of shape `[G×H,H]` and optional one-row `bias` containing both halves. G is 1, 3 or 4 respectively. Gate orders are z/r/h and i/o/f/c. GRU also accepts `linearBeforeReset`. |
 
-Use an empty `weights` object when no parameters are used. All weights must
+For version 1 use an empty `weights` object when no parameters are used. All weights must
 be referenced. Version 1 accepts up to 128 steps and names of 1–128 UTF-8 bytes.
 Input and matrix dimensions are limited to 65,536 channels. The manifest must
 be a regular file of at most 8 MiB. Inline weights occupy at most 4 MiB of
-Float32 storage and obey a smaller application weight budget. Each request is
+Float32 storage and obey a smaller application weight budget. Each `forward` call is
 limited to 2,048 rows and 64 MiB of summed logical tensors, including the input.
-Check `editable.maxRows` in the inspection output. Attention also has a
+Inspect `editable.maxRows` for `forward` and [`maxCollectedRows` and
+`maxSessionRows`](STREAMING.md#admission-lifetime-and-qualification) for
+stateful requests. Attention also has a
 4,194,304-element score workspace limit. These limits do not bound total
 process memory or wall time.
+
+## External and embedded weights
+
+Version 2 omits `weights` and resolves each named parameter against an
+adjacent `weights.safetensors`. Alternatively put the same JSON manifest
+as a string in `__metadata__["adaptive.graph"]` in a single
+[Safetensors](https://github.com/huggingface/safetensors#format) file.
+The importer requires an exact tensor inventory, converts F32, F16 and BF16
+to Float32 and checks the expanded bytes against the weight budget.
+The default budget is the smaller of 256 MiB and half the available memory.
+The file alone cannot supply operator semantics without the embedded graph.
+Dense language model directories have their own [configuration importer](API.md#text).
 
 ## From operators to an executable route
 
@@ -147,8 +205,10 @@ process memory or wall time.
 3. CPU operations use Swift and Accelerate. Metal devices can run
    [MPSGraph](https://developer.apple.com/documentation/metalperformanceshadersgraph/mpsgraph)
    regions, including residuals and causal attention. A region has a single
-   feed and fetch. Cross-device edges currently materialize a Float32 matrix
-   in host memory. Packing, synchronization and readback are timed.
+   feed and fetch. Adjacent device regions use [shared activation
+   views](STREAMING.md#device-residence) when supported. A host consumer
+   triggers a readback. Layout changes and synchronization stay inside
+   the measured execution.
 4. On hosts exposing a Neural Engine, the [Core ML generator](../Sources/AdaptiveInference/Runtime/ANEGraph.swift)
    writes an in-memory [model specification](https://github.com/apple/coremltools/tree/a207b1a3452eafe02f2d870f486287834af2c82d/mlmodel/format)
    for [MLModelAsset](https://developer.apple.com/documentation/coreml/mlmodelasset).
@@ -174,8 +234,8 @@ assets continue to use their existing Core AI path.
 
 ## Calibration and trust
 
-The SHA-256 digest covers the exact ONNX or JSON bytes, including weights, steps,
-and output. Use `--digest` or `LoadOptions(digest:)` with a trusted value.
+The SHA-256 identity covers the ONNX or JSON bytes and the external weight
+file when present. A standalone Safetensors identity covers the whole file. Use `--digest` or `LoadOptions(digest:)` with a trusted value.
 The plan key also includes the implementation revision, route set and host
 profile. Formatting changes invalidate the digest. Request shapes are matched
 separately inside a plan.
@@ -195,7 +255,7 @@ adaptive-inference calibrate tiny sets.json --save plan.json
 adaptive-inference run tiny call.json --goal energy --plan plan.json
 ```
 
-For automatic enrollment, a model publisher may include `example.onnx.samples.json` or `tiny/adaptive-samples.json`
+For automatic enrollment, a model publisher may include `example.onnx.samples.json`, `example.safetensors.samples.json` or `tiny/adaptive-samples.json`
 containing `{"version":1,"model":"<model SHA-256>","batches":[...]}` where
 `batches` holds the array from `sets.json`. This optional sidecar identifies its
 target model. Authenticate the sidecar separately if its source is untrusted.
