@@ -42,6 +42,9 @@ public struct ContinuationDecision: Codable, Sendable {
     public let logicalBytes: Int
     public let estimatedMoveMS, estimatedSavingMS: Double
     public let amortizedCheckMS: Double
+    /// Positive excess of the first resumed step over the target's
+    /// ordinary step time. Included once in estimatedMoveMS.
+    public internal(set) var resumeOverheadMS: Double?
     public internal(set) var afterSteps: Int?
     public let reason: String
     public internal(set) var movedMS: Double?
@@ -57,6 +60,7 @@ struct TransitionRates: Sendable {
     let hostMS, deviceMS, uploadMS, downloadMS: Double
     let uploadBytes, downloadBytes: Int
     let qualificationMS: Double
+    var firstUploadStepMS = 0.0, firstDownloadStepMS = 0.0
 
     func offer(
         toDevice: Bool, host: String, recent: [Double], remaining: Int, bytes: Int,
@@ -75,13 +79,16 @@ struct TransitionRates: Sendable {
         guard size > 0, fixed > 0 else { return nil }
         // Never shrink below a measured fence. Scale up for longer prefixes.
         let migration = max(observedMS ?? 0, fixed * max(1, Double(bytes) / Double(size)))
+        let first = toDevice ? firstUploadStepMS : firstDownloadStepMS
+        guard first >= 0, first.isFinite else { return nil }
+        let resume = max(0, first - (toDevice ? deviceMS : hostMS))
         let saving = Double(remaining) * (current - 1.15 * next)
         let setup = toDevice ? qualificationMS / Double(uses) : 0
-        let cost = migration + setup
+        let cost = migration + resume + setup
         return ContinuationDecision(
             target: toDevice ? route : host, remaining: remaining, logicalBytes: bytes,
             estimatedMoveMS: cost, estimatedSavingMS: saving, amortizedCheckMS: setup,
-            reason: saving > 1.5 * cost ? "remaining work covers transfer and uncertainty"
+            resumeOverheadMS: resume, reason: saving > 1.5 * cost ? "remaining work covers transfer and uncertainty"
                 : "insufficient savings after state transfer")
     }
 }

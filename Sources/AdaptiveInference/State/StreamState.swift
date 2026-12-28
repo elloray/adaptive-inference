@@ -244,41 +244,74 @@ extension StreamState {
         let upload = target.placement.storage == .privateMetal
         let device = upload ? result.buffers : buffers
         let staging = try metal.buffer(layout.bytes)
-        for part in layout.planes {
-            guard let memory = device[part.name], memory.length / 2 >= part.stride,
-                memory.device === metal.device else { throw AdmissionFailure.unavailable }
-            if upload {
-                guard let page = pages[part.name] else { throw AdmissionFailure.unavailable }
-                try page.pack(into: staging, offset: part.offset, position: position)
-            }
+        let copies = try layout.segments.map { span -> (KVTransfer.Segment, any MTLBuffer) in
+            guard let memory = device[span.name], memory.device === metal.device,
+                span.device <= memory.length - span.bytes, span.shared <= staging.length - span.bytes
+            else { throw AdmissionFailure.unavailable }
+            return (span, memory)
         }
+        if upload { try pack(layout, into: staging) }
         try Task.checkCancellation()
         let command = try metal.commandBuffer()
         guard let blit = command.makeBlitCommandEncoder() else { throw AdmissionFailure.unavailable }
-        for part in layout.planes {
-            let memory = device[part.name]!
-            for plane in 0..<2 {
-                let shared = part.offset + plane * part.bytes
-                let local = plane * part.stride
-                blit.copy(
-                    from: upload ? staging : memory, sourceOffset: upload ? shared : local,
-                    to: upload ? memory : staging, destinationOffset: upload ? local : shared, size: part.bytes)
-            }
+        for (span, memory) in copies {
+            blit.copy(
+                from: upload ? staging : memory, sourceOffset: upload ? span.shared : span.device,
+                to: upload ? memory : staging, destinationOffset: upload ? span.device : span.shared, size: span.bytes)
         }
         blit.endEncoding()
         try metal.finish(command)
         try Task.checkCancellation()
-        if !upload {
-            for part in layout.planes {
-                guard let page = result.pages[part.name] else { throw AdmissionFailure.unavailable }
-                try page.unpack(from: staging, offset: part.offset, position: position)
-            }
-        }
+        if !upload { try result.restore(layout, from: staging, at: position) }
         result.position = position
         result.growths = growths
         result.stateCopyBytes = stateCopyBytes
         result.traffic = traffic
         result.traffic.sequenceSubmissions += 1
         return result
+    }
+
+    private func pack(_ layout: KVTransfer, into staging: any MTLBuffer) throws {
+        for part in layout.parts {
+            try Task.checkCancellation()
+            let data: [Float]?
+            switch part.content {
+            case .kv:
+                guard let page = pages[part.name] else { throw AdmissionFailure.unavailable }
+                try page.pack(into: staging, offset: part.offset, position: position)
+                continue
+            case .vector: data = vectors[part.name]
+            case .history(let rows, let columns):
+                guard let history = histories[part.name], history.rows == rows, history.columns == columns else {
+                    throw AdmissionFailure.unavailable
+                }
+                data = history.elements
+            }
+            guard let data, data.count == part.bytes / MemoryLayout<Float>.stride else {
+                throw AdmissionFailure.unavailable
+            }
+            _ = data.withUnsafeBytes {
+                memcpy(staging.contents().advanced(by: part.offset), $0.baseAddress!, part.bytes)
+            }
+        }
+    }
+
+    private mutating func restore(_ layout: KVTransfer, from staging: any MTLBuffer, at cursor: Int) throws {
+        for part in layout.parts {
+            try Task.checkCancellation()
+            let count = part.bytes / MemoryLayout<Float>.stride
+            let pointer = staging.contents().advanced(by: part.offset).assumingMemoryBound(to: Float.self)
+            switch part.content {
+            case .kv:
+                guard let page = pages[part.name] else { throw AdmissionFailure.unavailable }
+                try page.unpack(from: staging, offset: part.offset, position: cursor)
+            case .vector:
+                guard vectors[part.name]?.count == count else { throw AdmissionFailure.unavailable }
+                _ = vectors[part.name]?.withUnsafeMutableBytes { memcpy($0.baseAddress!, pointer, part.bytes) }
+            case .history(let rows, let columns):
+                histories[part.name] = try Matrix(
+                    rows: rows, columns: columns, Array(UnsafeBufferPointer(start: pointer, count: count)))
+            }
+        }
     }
 }

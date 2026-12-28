@@ -1,35 +1,78 @@
 import Foundation
 
-/// Transfer only the shared, batch-one FP32 ring ABI. Position is an
-/// absolute cursor. A wrapped destination must use the same physical span.
+/// A snapshot spans *all* live layers at one completed row. Paged KV and
+/// Metal use the same physical ring slots. The CPU convolution suffix is
+/// chronological, so its staging view may need two blits across the wrap.
 struct KVTransfer: Sendable {
-    struct Plane: Sendable {
-        let name: String
-        let offset, bytes, stride: Int
+    enum Content: Sendable {
+        case kv
+        case vector
+        case history(rows: Int, columns: Int)
     }
-    let planes: [Plane]
+
+    struct Part: Sendable {
+        let name: String
+        let content: Content
+        let offset, bytes: Int
+    }
+
+    struct Segment: Sendable {
+        let name: String
+        let shared, device, bytes: Int
+    }
+
+    let parts: [Part]
+    let segments: [Segment]
     let bytes: Int
 
     static func supports(_ schema: GraphStateSchema) -> Bool {
-        schema.cacheCount > 0 && schema.slots.allSatisfy { $0.kind == .position || $0.kind == .keyValue }
+        schema.slots.contains { $0.kind != .position }
     }
 
     init(schema: GraphStateSchema, position: Int, capacity: Int) throws {
-        guard Self.supports(schema), position > 0, position <= capacity else {
-            throw AdmissionFailure.unavailable
-        }
-        var result = [Plane]()
+        guard Self.supports(schema), position > 0, position <= capacity,
+            capacity <= (schema.positionLimit ?? Int.max) else { throw AdmissionFailure.unavailable }
+        var result = [Part](), spans = [Segment]()
         var offset = 0
-        for slot in schema.slots where slot.kind == .keyValue {
-            let span = min(slot.window ?? capacity, capacity)
-            let stride = try product([span, slot.channels, 4])
-            let size = try product([min(position, span), slot.channels, 4])
-            guard size <= (Int.max - offset) / 2 else { throw AdmissionFailure.insufficientMemory }
-            result.append(Plane(name: slot.node, offset: offset, bytes: size, stride: stride))
-            offset += size * 2
+        for slot in schema.slots {
+            let origin = offset
+            func append(_ count: Int, at device: Int = 0) throws {
+                guard count > 0, count <= Int.max - offset, device >= 0, count <= Int.max - device else {
+                    throw AdmissionFailure.insufficientMemory
+                }
+                spans.append(Segment(name: slot.node, shared: offset, device: device, bytes: count))
+                offset += count
+            }
+            let content: Content
+            let row = try product([slot.channels, MemoryLayout<Float>.stride])
+            switch slot.kind {
+            case .position: continue
+            case .keyValue:
+                let span = min(slot.window ?? capacity, capacity)
+                let size = try product([min(position, span), row])
+                try append(size)
+                try append(size, at: product([span, row]))
+                content = .kv
+            case .runningSum, .recurrent:
+                // The recurrent ABI stores hidden followed by cell for LSTM.
+                try append(row)
+                content = .vector
+            case .convolutionHistory:
+                let span = min(slot.historyRows, capacity)
+                guard span > 0 else { throw AdmissionFailure.unavailable }
+                let rows = min(position, span)
+                let first = (position - rows) % span
+                let head = min(rows, span - first)
+                _ = try product([span, row])
+                try append(head * row, at: first * row)
+                if head < rows { try append((rows - head) * row) }
+                content = .history(rows: rows, columns: slot.channels)
+            }
+            result.append(Part(name: slot.node, content: content, offset: origin, bytes: offset - origin))
         }
         bytes = offset
-        planes = result
+        parts = result
+        segments = spans
     }
 }
 

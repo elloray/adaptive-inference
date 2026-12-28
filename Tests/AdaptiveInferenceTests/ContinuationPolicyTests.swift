@@ -133,3 +133,73 @@ import Testing
     let fixed = try await pinned.call(call.materialize())
     #expect(fixed.receipt.decision.programTrial == nil && fixed.receipt.decision.route == "cpu")
 }
+
+@Test func hybridStateMovesWrappedHistoryRecurrentVectorsSumsAndKVAsOneUnit() async throws {
+    let g = try Attention(heads: 1, kvHeads: 1, width: 1)
+    let filter = try TemporalConvolution(taps: 5)
+    let cell = try RecurrentLayer(.lstm, hiddenSize: 1, inputWeight: "w", recurrentWeight: "r")
+    let program = try TensorProgram(
+        input: "x", inputWidth: 1,
+        steps: [
+            .init("f", .convolution(filter, "filter"), inputs: ["x"]),
+            .init("hidden", .recurrent(cell), inputs: ["f"]),
+            .init("memory", .cumulativeSum(exclusive: false), inputs: ["hidden"]),
+            .init("y", .attention(g, causal: true, window: 3), inputs: ["x", "f", "memory"]),
+        ], weights: [
+            "filter": Matrix(rows: 1, columns: 5, [0.125, -0.5, 0.125, 0.5, 0.25]),
+            "w": Matrix(rows: 4, columns: 1, [0.8, 0.7, 0.6, 0.5]),
+            "r": Matrix(rows: 4, columns: 1, [0.4, 0.3, 0.2, 0.1]),
+        ], output: "y")
+    let schema = try #require(program.stateSchema)
+    let transfer = try KVTransfer(schema: schema, position: 7, capacity: 16)
+    let ring = transfer.segments.filter { $0.name == "f" }
+    #expect(ring.map(\.device) == [12, 0])
+    #expect(ring.map(\.bytes) == [4, 12])
+    #expect(transfer.bytes == 16 + 8 + 4 + 24)
+    let short = try KVTransfer(schema: schema, position: 2, capacity: 16)
+    #expect(short.bytes == 8 + 8 + 4 + 16)
+    guard let metal = try? MetalExecutor() else { return }
+    let pool = try MemoryBudget(bytes: 1 << 20)
+    let compiler = try StreamCompiler(
+        program: program, schema: schema, maxRows: 16, budget: pool, metal: metal,
+        allowANE: false, chunkLimit: 3)
+    let device = try #require(compiler.continuationTarget)
+    let request = RequestClass(StreamCompiler.openPhase, shape: [7, 1])
+    let live = Resources.current()
+    let binding = try await compiler.bind(request, route: "host", capacity: 16, resources: live)
+    let x = try fixture(13, 1, seed: 33)
+    let truth = try await TensorGraph(program: program).execute(x, route: "host").tensor
+    var state = try binding.makeState()
+    _ = try await state.append(x.taking(0..<7))
+    for i in 7..<13 {
+        if i == 7 || i == 10 {
+            state = try await compiler.move(state, to: i == 7 ? device : "host", request: request, resources: live)
+            #expect(state.position == i && state.valid && pool.reserved == state.reservedBytes)
+        }
+        let y = try await state.append(x.taking(i..<(i + 1)))
+        #expect(try y.worstRowError(to: truth.taking(i..<(i + 1))) < 0.005)
+    }
+}
+
+@Test func resumeOverheadCanVetoAMoveAndIsChargedOnlyOnce() throws {
+    var rates = TransitionRates(
+        route: "target", hostMS: 2, deviceMS: 1, uploadMS: 1, downloadMS: 1,
+        uploadBytes: 64, downloadBytes: 64, qualificationMS: 0)
+    func offer(_ rates: TransitionRates, length: Int) throws -> ContinuationDecision {
+        try #require(rates.offer(
+            toDevice: true, host: "source", recent: [2, 2, 2], remaining: length, bytes: 64,
+            uses: 3, observedMS: nil))
+    }
+    #expect(try offer(rates, length: 4).profitable)
+    rates.firstUploadStepMS = 4
+    let short = try offer(rates, length: 4)
+    let long = try offer(rates, length: 20)
+    #expect(short.resumeOverheadMS == 3 && short.estimatedMoveMS == 4)
+    #expect(long.estimatedMoveMS == short.estimatedMoveMS)
+    #expect(!short.profitable && long.profitable)
+    rates.firstDownloadStepMS = 1
+    let back = try #require(rates.offer(
+        toDevice: false, host: "source", recent: [5, 5, 5], remaining: 5, bytes: 64,
+        uses: 3, observedMS: nil))
+    #expect(back.resumeOverheadMS == 0 && back.estimatedMoveMS == 1)
+}

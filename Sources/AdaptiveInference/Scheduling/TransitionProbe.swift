@@ -73,6 +73,7 @@ extension EditableModel: TransitionModel {
 /// directions and the row immediately following each copy are exercised.
 struct TransitionSamples: Sendable {
     private var host = [Double](), device = [Double](), upload = [Double](), download = [Double]()
+    private var firstUploadStepMS = 0.0, firstDownloadStepMS = 0.0
     static let steps = 10
 
     mutating func measure(
@@ -94,7 +95,13 @@ struct TransitionSamples: Sendable {
             let result = try await state.append(input)
             let ms = milliseconds(.now - tick)
             try verify(i, result)
-            if i >= 3 && i < 8 { device.append(ms) } else { host.append(ms) }
+            // Charge a cold resume once, never on every remaining row.
+            switch i {
+            case 3: firstUploadStepMS = max(firstUploadStepMS, ms)
+            case 8: firstDownloadStepMS = max(firstDownloadStepMS, ms)
+            case 4..<8: device.append(ms)
+            default: host.append(ms)
+            }
         }
     }
 
@@ -107,6 +114,7 @@ struct TransitionSamples: Sendable {
             route: route, hostMS: median(host), deviceMS: median(device),
             uploadMS: upload.max() ?? .infinity, downloadMS: download.max() ?? .infinity,
             uploadBytes: up.bytes, downloadBytes: down.bytes,
-            qualificationMS: milliseconds(.now - start))
+            qualificationMS: milliseconds(.now - start),
+            firstUploadStepMS: firstUploadStepMS, firstDownloadStepMS: firstDownloadStepMS)
     }
 }
