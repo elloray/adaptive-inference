@@ -112,7 +112,8 @@ private extension ONNXWire {
 
 private extension ONNXWire {
     static func translatedIndices(
-        type: Int = 6, cast: Int = 7, offset: Int = 5, useShift: Bool = true, extra: Data = Data()
+        type: Int = 6, cast: Int = 7, offset: Int = 5, useShift: Bool = true,
+        shared: Bool = false, extra: Data = Data()
     ) -> Data {
         var graph = text(2, "indirect")
         let shape = bytes(1, text(2, "length"))
@@ -125,7 +126,11 @@ private extension ONNXWire {
             graph.append(index("delta", [offset]))
             graph.append(node("Sub", ["wide", "delta"], "shift"))
         }
-        graph.append(node("Gather", ["T", useShift ? "shift" : "wide"], "y"))
+        graph.append(node("Gather", ["T", useShift ? "shift" : "wide"], shared ? "left" : "y"))
+        if shared {
+            graph.append(node("Gather", ["T", "wide"], "right"))
+            graph.append(node("Add", ["left", "right"], "y"))
+        }
         graph.append(bytes(12, port("y", nil, 2)))
         graph.append(extra)
         return int(1, 11) + bytes(7, graph) + bytes(8, int(2, 23))
@@ -157,12 +162,11 @@ private extension ONNXWire {
 
 @Test func lookupInferenceRejectsNarrowingAndEscapingAliases() throws {
     let extra = ONNXWire.node("Identity", ["wide"], "unused")
-    let mixed = ONNXWire.node("Gather", ["T", "wide"], "incompatible")
     for data in [
         ONNXWire.translatedIndices(type: 7, cast: 6, useShift: false),
         ONNXWire.translatedIndices(offset: Int.min),
         ONNXWire.translatedIndices(extra: extra),
-        ONNXWire.translatedIndices(extra: mixed),
+        ONNXWire.translatedIndices(offset: 6, shared: true),
     ] {
         #expect(throws: AdaptiveError.self) { try ONNX.decode(data, budget: 128) }
     }
@@ -186,4 +190,28 @@ private extension ONNXWire {
     let common = try IntegerDomain(-2, 1)
     #expect(p.indexRanges["id"] == common)
     #expect(!p.steps.contains(where: { $0.kernel == .identity }))
+}
+
+@Test func oneSharedIDKeepsDistinctOffsetsAndConstrainsTheOriginalDomain() async throws {
+    let program = try ONNX.decode(ONNXWire.translatedIndices(offset: 2, shared: true), budget: 128)
+    let common = try IntegerDomain(-1, 2)
+    #expect(program.indexRanges == ["z": common])
+    #expect(program.inputs == [.init("z", indices: .int32)])
+    #expect(program.inputWidth == 2)
+    let raw = try NDArray([Int32(-1), 0, 1, 2], [4])
+    #expect(try program.matrix(["z": raw], limit: 4).elements == [-3, -1, -2, 0, -1, 1, 0, 2])
+    #expect(try program.probe(rows: 1, pass: 0).elements == [-3, -1])
+    #expect(try program.probe(rows: 1, pass: 1).elements == [0, 2])
+    for id in [Int32(-2), 3] {
+        let outside = try NDArray([id], [1])
+        #expect(throws: AdaptiveError.self) { try program.matrix(["z": outside], limit: 1) }
+    }
+    let engine = try Adaptive.load(model: program)
+    let result = try await engine.run(FunctionInput("forward", ["z": raw]))
+    #expect(try result.output.tensor("y").values(Float.self) == [6, 8, 4, 6, 8, 10, 6, 8])
+    let same = try ONNX.decode(ONNXWire.translatedIndices(offset: 0, shared: true), budget: 128)
+    #expect(same.inputWidth == 1 && same.digest != program.digest)
+    let singleton = try ONNX.decode(ONNXWire.translatedIndices(offset: 5, shared: true), budget: 128)
+    let one = try IntegerDomain(2, 2)
+    #expect(singleton.indexRanges["z"] == one)
 }

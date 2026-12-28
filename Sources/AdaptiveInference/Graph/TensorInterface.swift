@@ -66,14 +66,15 @@ extension TensorProgram {
             !names.contains(""), !steps.isEmpty, !steps.contains(where: { names.contains($0.name) }),
             ports.allSatisfy({ (1...65536).contains($0.width) })
         else { throw AdaptiveError("invalid input port declarations") }
-        let total = ports.reduce(0) { $0 + $1.width }
-        try require(total <= 65536, "combined input is too wide")
         let lookup = try Self.gatherInputs(
             ports, steps: steps, weights: weights, output: output, translations: translations)
         let bounds = lookup.bounds
         try require(bounds.isEmpty || !channelsFirst, "index inputs require time-major rows")
+        let source = ports.count == 1 ? first.name : "input"
+        let total = ports.reduce(0) { $0 + (lookup.mappings[$1.name]?.offsets.count ?? $1.width) }
+        try require(total <= 65536, "combined input is too wide")
         var lowered = lookup.steps
-        if ports.count > 1 {
+        if ports.count > 1 || total > first.width {
             var reserved = Set(steps.map(\.name)).union(names)
             reserved.formUnion(steps.flatMap(\.inputs))
             // A reference to the canonical input must not bypass the public
@@ -81,27 +82,37 @@ extension TensorProgram {
             try require(
                 names.contains("input") || !steps.contains { $0.inputs.contains("input") },
                 "undeclared packed input")
-            var slices = [Step](), aliases = [String: String]()
+            var slices = [Step](), aliases = [String: [String]]()
             var offset = 0, serial = 0
             for port in ports {
-                var id: String
-                repeat {
-                    id = "port_\(serial)"
-                    serial += 1
-                } while !reserved.insert(id).inserted
-                aliases[port.name] = id
-                slices.append(Step(id, .slice(start: offset, count: port.width), inputs: ["input"]))
-                offset += port.width
+                let count = lookup.mappings[port.name]?.offsets.count ?? 1
+                for _ in 0..<count {
+                    var id: String
+                    repeat {
+                        id = "port_\(serial)"
+                        serial += 1
+                    } while !reserved.insert(id).inserted
+                    aliases[port.name, default: []].append(id)
+                    slices.append(Step(id, .slice(start: offset, count: port.width), inputs: [source]))
+                    offset += port.width
+                }
             }
-            lowered = slices + lookup.steps.map { step in
-                Step(step.name, step.kernel, inputs: step.inputs.map { aliases[$0] ?? $0 })
+            lowered = try slices + lookup.steps.map { step in
+                let inputs = try step.inputs.map { name -> String in
+                    guard let ports = aliases[name] else { return name }
+                    let index = lookup.columns[step.name] ?? 0
+                    guard ports.indices.contains(index) else { throw AdaptiveError("unknown packed column") }
+                    return ports[index]
+                }
+                return Step(step.name, step.kernel, inputs: inputs)
             }
         }
         try self.init(
-            input: ports.count == 1 ? first.name : "input", inputWidth: total, rows: rows, batched: batched,
+            input: source, inputWidth: total, rows: rows, batched: batched,
             channelsFirst: channelsFirst, outputChannelsFirst: outputChannelsFirst,
             steps: lowered, weights: weights, output: output, preserveOrder: false,
-            ports: ports, indexBounds: bounds, indexMappings: lookup.mappings, cachePorts: cachePorts, recurrentPorts: recurrentPorts, image: image)
+            ports: ports, indexBounds: bounds, indexMappings: lookup.mappings,
+            cachePorts: cachePorts, recurrentPorts: recurrentPorts, image: image)
     }
 
     func checkedRows(_ tensors: [String: NDArray], limit: Int) throws -> Int {

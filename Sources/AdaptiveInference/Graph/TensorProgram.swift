@@ -92,10 +92,10 @@ public struct TensorProgram: Sendable {
     /// The external input name is canonicalized to "input" in steps and graph.
     public let input, output: String
     public let inputs: [Input]
-    /// The packed row index must be in [-bound, bound). An imported
-    /// integer shift can translate the external interval before packing.
+    /// Minimum table size per public ID. With per-reader translations,
+    /// use indexRanges for the legal interval before any translation.
     public let indexBounds: [String: Int]
-    let indexMappings: [String: IndexTranslation]
+    let indexMappings: [String: IndexPacking]
     public var indexRanges: [String: IntegerDomain] { indexMappings.mapValues(\.domain) }
     public let cachePorts: [String: CachePorts]
     public let recurrentPorts: [String: RecurrentPorts]
@@ -132,7 +132,7 @@ public struct TensorProgram: Sendable {
         channelsFirst: Bool = false, outputChannelsFirst: Bool = false,
         steps declared: [Step], weights: [String: Matrix],
         output: String, preserveOrder: Bool, inventoryDigest: String? = nil,
-        ports: [Input]? = nil, indexBounds: [String: Int] = [:], indexMappings: [String: IndexTranslation] = [:],
+        ports: [Input]? = nil, indexBounds: [String: Int] = [:], indexMappings: [String: IndexPacking] = [:],
         cachePorts: [String: CachePorts] = [:],
         recurrentPorts: [String: RecurrentPorts] = [:], image: ImageShape? = nil
     ) throws {

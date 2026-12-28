@@ -54,22 +54,36 @@ struct IndexTranslation: Hashable, Encodable, Sendable {
         return try Self(domain: domain.intersecting(limit), offset: next.partialValue)
     }
 
-    func sharing(_ other: Self) throws -> Self {
-        guard offset == other.offset else { throw AdaptiveError("different offsets for a shared index input") }
-        return try Self(domain: domain.intersecting(other.domain), offset: offset)
-    }
-
     func lookingUp(rows: Int) throws -> Self {
         guard (1...(1 << 24)).contains(rows) else { throw AdaptiveError("invalid row lookup size") }
         let legal = try IntegerDomain(-Int64(rows), Int64(rows - 1)).translatedBack(by: offset)
         return try Self(domain: domain.intersecting(legal), offset: offset)
     }
+}
 
-    func packed(_ raw: Int64) throws -> Int64 {
-        let index = raw.addingReportingOverflow(offset)
-        guard domain.contains(raw), !index.overflow else {
+/// A single public ID can reach several tables via different offsets.
+/// Pack one column per distinct offset, ordered independently of the
+/// importer's traversal. No original or intermediate ID goes through FP32.
+struct IndexPacking: Encodable, Sendable {
+    let domain: IntegerDomain
+    let offsets: [Int64]
+
+    init(readers: [IndexTranslation]) throws {
+        guard let first = readers.first else { throw AdaptiveError("unused integer input") }
+        domain = try readers.dropFirst().reduce(first.domain) { try $0.intersecting($1.domain) }
+        offsets = Set(readers.map(\.offset)).sorted()
+    }
+
+    func write(_ raw: Int64, into data: inout [Float], at start: Int) throws {
+        guard domain.contains(raw), start >= 0, offsets.count <= data.count - start else {
             throw AdaptiveError("gather index outside the lookup table")
         }
-        return index.partialValue
+        for (i, offset) in offsets.enumerated() {
+            let value = raw.addingReportingOverflow(offset)
+            guard !value.overflow, let exact = Float(exactly: value.partialValue) else {
+                throw AdaptiveError("unrepresentable gather index")
+            }
+            data[start + i] = exact
+        }
     }
 }

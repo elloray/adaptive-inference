@@ -7,9 +7,8 @@ extension ONNX {
     }
 
     /// Follow the indices operand backwards, never the spelling of an input.
-    /// Keep a typed proof through every alias and constant shift. The row
-    /// interpreter packs one channel per public ID, so all its readers must
-    /// agree on that final translation.
+    /// Keep a typed proof through every alias and constant shift. Record
+    /// it per reader, since one input may reach several different rows.
     static func resolveIndices(
         _ nodes: [Node], inputs: [Port], outputs: [Port], hints: [Port],
         weights: [String: Weight], opset: Int
@@ -87,9 +86,7 @@ extension ONNX {
             }
             let path = try source(node.inputs[1])
             let port = path.input.name
-            if let previous = translations[port] {
-                translations[port] = try previous.sharing(path.mapping)
-            } else { translations[port] = path.mapping }
+            translations[node.output] = path.mapping
             rewritten.append(Node(index: port, on: node))
         }
         rewritten.removeAll { folded.contains($0.output) }

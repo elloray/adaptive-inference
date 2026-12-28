@@ -64,6 +64,12 @@ extension TensorProgram {
 
     private func intervals(gpu: Bool, ane: Bool, streaming: Bool) -> [Span] {
         var spans = [Span]()
+        // Packed IDs are exact Float32 integers. An ANE lowering could
+        // narrow a port slice to Float16 before the lookup checks it.
+        let indices = Set(steps.flatMap { step -> [String] in
+            if case .gather = step.kernel { return step.inputs }
+            return []
+        })
         for end in steps.indices {
             var needed: Set<String> = [steps[end].name]
             var canGPU = gpu, canANE = ane, bytes = 0
@@ -75,7 +81,7 @@ extension TensorProgram {
                 if streaming && step.kernel.requiresCursor { break }
                 needed.formUnion(step.inputs)
                 canGPU = canGPU && GPURegion.supports(step)
-                canANE = canANE && ANEGraph.supports(step)
+                canANE = canANE && !indices.contains(step.name) && ANEGraph.supports(step)
                 if !canGPU && !canANE { break }
                 // A lowerer may materialize a shared parameter at each use.
                 for key in step.kernel.parameters {
