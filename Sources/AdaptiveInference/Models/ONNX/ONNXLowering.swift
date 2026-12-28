@@ -5,7 +5,7 @@ extension ONNX {
     static func lower(
         _ nodes: [Node], inputs: [Port], output: Port, hints: [Port],
         weights original: [String: Weight], opset: Int, budget: Int, cachePorts: [String: ManagedCache],
-        recurrentPorts: [String: TensorProgram.RecurrentPorts]
+        recurrentPorts: [String: TensorProgram.RecurrentPorts], translations: [String: IndexTranslation] = [:]
     ) throws -> TensorProgram {
         guard let input = inputs.first else { throw AdaptiveError("missing ONNX inputs") }
         var symbols = Set(original.keys)
@@ -99,7 +99,8 @@ extension ONNX {
         let program = try TensorProgram(
             ports: ports, rows: shape.rows, batched: input.batched, channelsFirst: channelsFirst,
             outputChannelsFirst: order.channels.contains(output.name), steps: steps, weights: matrices,
-            output: output.name, cachePorts: folded.caches.mapValues(\.names), recurrentPorts: recurrentPorts, image: image)
+            output: output.name, cachePorts: folded.caches.mapValues(\.names), recurrentPorts: recurrentPorts, image: image,
+            translations: translations)
         try verifyCaches(folded.caches, program: program)
         let analysis = try program.analyze(rows: shape.rows ?? 1)
         let activationLimit = image == nil ? 64 << 20 : 512 << 20

@@ -76,12 +76,14 @@ enum ONNX {
             }
         }
         try require(named && !nodes.isEmpty, "empty ONNX graph")
+        let lookup = try resolveIndices(
+            nodes, inputs: inputs, outputs: outputs, hints: hints, weights: weights, opset: opset)
         let graphInputs = try sequenceInterface(
-            nodes, inputs: inputs, outputs: outputs, weights: weights, hints: hints, opset: opset)
+            lookup.nodes, inputs: inputs, outputs: outputs, weights: lookup.weights, hints: lookup.hints, opset: opset)
         let program = try lower(
-            graphInputs.nodes, inputs: graphInputs.inputs, output: graphInputs.output, hints: hints,
-            weights: weights, opset: opset, budget: budget, cachePorts: graphInputs.caches,
-            recurrentPorts: graphInputs.recurrences)
+            graphInputs.nodes, inputs: graphInputs.inputs, output: graphInputs.output, hints: lookup.hints,
+            weights: lookup.weights, opset: opset, budget: budget, cachePorts: graphInputs.caches,
+            recurrentPorts: graphInputs.recurrences, translations: lookup.translations)
         let managed = graphInputs.position.map { [$0] } ?? []
         try require(program.managedPositions == managed, "unowned position input")
         return program
@@ -230,6 +232,14 @@ enum ONNX {
             outputs = [output]
             attributes = [:]
             position = nil
+        }
+
+        init(index: String, on node: Node) {
+            op = node.op
+            inputs = [node.inputs[0], index]
+            outputs = node.outputs
+            attributes = node.attributes
+            position = node.position
         }
 
         init(managing port: Port, on node: Node) {

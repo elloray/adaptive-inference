@@ -23,6 +23,7 @@ public struct EditableModel: Workload {
         public let input: String
         public let inputs: [TensorProgram.Input]
         public let indexBounds: [String: Int]
+        public let indexRanges: [String: IntegerDomain]
         public let rows: Int?
         public let batched: Bool
         public let image: ImageShape?
@@ -134,6 +135,7 @@ public struct EditableModel: Workload {
         let externalBytes = 4 * (program.inputWidth + width + program.inputs.filter { $0.indexType == .int64 }.count)
         summary = Summary(
             input: program.input, inputs: program.inputs, indexBounds: program.indexBounds,
+            indexRanges: program.indexRanges,
             rows: program.rows, batched: program.batched, image: program.image,
             channelsFirst: program.channelsFirst, outputChannelsFirst: program.outputChannelsFirst,
             inputWidth: program.inputWidth, maxRows: program.rows ?? maxRows,

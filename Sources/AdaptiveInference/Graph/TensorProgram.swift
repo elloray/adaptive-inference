@@ -92,8 +92,11 @@ public struct TensorProgram: Sendable {
     /// The external input name is canonicalized to "input" in steps and graph.
     public let input, output: String
     public let inputs: [Input]
-    /// Each external integer port accepts values in [-bound, bound).
+    /// The packed row index must be in [-bound, bound). An imported
+    /// integer shift can translate the external interval before packing.
     public let indexBounds: [String: Int]
+    let indexMappings: [String: IndexTranslation]
+    public var indexRanges: [String: IntegerDomain] { indexMappings.mapValues(\.domain) }
     public let cachePorts: [String: CachePorts]
     public let recurrentPorts: [String: RecurrentPorts]
     public let inputWidth: Int
@@ -129,7 +132,8 @@ public struct TensorProgram: Sendable {
         channelsFirst: Bool = false, outputChannelsFirst: Bool = false,
         steps declared: [Step], weights: [String: Matrix],
         output: String, preserveOrder: Bool, inventoryDigest: String? = nil,
-        ports: [Input]? = nil, indexBounds: [String: Int] = [:], cachePorts: [String: CachePorts] = [:],
+        ports: [Input]? = nil, indexBounds: [String: Int] = [:], indexMappings: [String: IndexTranslation] = [:],
+        cachePorts: [String: CachePorts] = [:],
         recurrentPorts: [String: RecurrentPorts] = [:], image: ImageShape? = nil
     ) throws {
         try require(
@@ -195,6 +199,7 @@ public struct TensorProgram: Sendable {
         self.input = input
         self.inputs = ports ?? [Input(input, width: inputWidth)]
         self.indexBounds = indexBounds
+        self.indexMappings = indexMappings
         self.cachePorts = cachePorts
         self.recurrentPorts = recurrentPorts
         self.output = output
@@ -230,7 +235,8 @@ public struct TensorProgram: Sendable {
         ]
             + ordered.flatMap { tokens[$0.name]! }
         let geometry = image.map { ["nchw", String($0.height), String($0.width)] } ?? []
-        digest = try Evidence.digest(Evidence.data(signature + geometry))
+        let indices = indexMappings.isEmpty ? [] : ["indices", try Evidence.digest(Evidence.data(indexMappings))]
+        digest = try Evidence.digest(Evidence.data(signature + geometry + indices))
     }
 
     public func analyze(rows count: Int) throws -> Dataflow.Analysis {

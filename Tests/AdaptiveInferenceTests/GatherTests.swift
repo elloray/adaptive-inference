@@ -109,3 +109,81 @@ private extension ONNXWire {
         try await model.run(FunctionInput("forward", ["bias": bias, "code": out]))
     }
 }
+
+private extension ONNXWire {
+    static func translatedIndices(
+        type: Int = 6, cast: Int = 7, offset: Int = 5, useShift: Bool = true, extra: Data = Data()
+    ) -> Data {
+        var graph = text(2, "indirect")
+        let shape = bytes(1, text(2, "length"))
+        let tensor = bytes(1, int(1, type) + bytes(2, shape))
+        graph.append(bytes(11, text(1, "z") + bytes(2, tensor)))
+        graph.append(node("Identity", ["z"], "first"))
+        graph.append(node("Cast", ["first"], "wide", attr("to", cast)))
+        graph.append(weight("T", [3, 2], [1, 2, 3, 4, 5, 6]))
+        if useShift {
+            graph.append(index("delta", [offset]))
+            graph.append(node("Sub", ["wide", "delta"], "shift"))
+        }
+        graph.append(node("Gather", ["T", useShift ? "shift" : "wide"], "y"))
+        graph.append(bytes(12, port("y", nil, 2)))
+        graph.append(extra)
+        return int(1, 11) + bytes(7, graph) + bytes(8, int(2, 23))
+    }
+}
+
+@Test func lookupTranslationIsProvedAndAppliedBeforeFloatPacking() async throws {
+    let a = try ONNX.decode(ONNXWire.translatedIndices(), budget: 128)
+    let b = try ONNX.decode(ONNXWire.translatedIndices(offset: 4), budget: 128)
+    #expect(a.digest != b.digest)
+    #expect(a.indexBounds == ["z": 3])
+    let accepted = try IntegerDomain(2, 7)
+    #expect(a.indexRanges["z"] == accepted)
+    let engine = try Adaptive.load(model: a)
+    let ids = try NDArray([Int32(2), 4, 5, 7], [4])
+    let actual = try await engine.run(FunctionInput("forward", ["z": ids]))
+    #expect(try actual.output.tensor("y").values(Float.self) == [1, 2, 5, 6, 1, 2, 5, 6])
+    for n in [Int32.min, 1, 8, Int32.max] {
+        let outside = try NDArray([n], [1])
+        #expect(throws: AdaptiveError.self) { try a.matrix(["z": outside], limit: 1) }
+    }
+    let large = 1 << 54
+    let extended = try ONNX.decode(ONNXWire.translatedIndices(type: 7, offset: large), budget: 128)
+    let exact = try NDArray([Int64(large + 1)], [1])
+    #expect(try extended.matrix(["z": exact], limit: 1).elements == [1])
+    #expect(try extended.probe(rows: 1, pass: 0).elements == [-3])
+    #expect(try extended.probe(rows: 1, pass: 1).elements == [2])
+}
+
+@Test func lookupInferenceRejectsNarrowingAndEscapingAliases() throws {
+    let extra = ONNXWire.node("Identity", ["wide"], "unused")
+    let mixed = ONNXWire.node("Gather", ["T", "wide"], "incompatible")
+    for data in [
+        ONNXWire.translatedIndices(type: 7, cast: 6, useShift: false),
+        ONNXWire.translatedIndices(offset: Int.min),
+        ONNXWire.translatedIndices(extra: extra),
+        ONNXWire.translatedIndices(extra: mixed),
+    ] {
+        #expect(throws: AdaptiveError.self) { try ONNX.decode(data, budget: 128) }
+    }
+    let shifted = try IntegerDomain(-3, 2).translatedBack(by: .min)
+    #expect(shifted.lower == Int64.max - 2 && shifted.upper == Int64.max)
+    #expect(throws: AdaptiveError.self) { try IntegerDomain(0, 3).translatedBack(by: .min) }
+}
+
+@Test func typedIdentityChainsIntersectEveryReaderWithoutFloatingRegions() throws {
+    let p = try TensorProgram(
+        inputs: [.init("id", indices: .int64)], steps: [
+            .init("alias", .identity, inputs: ["id"]),
+            .init("alias2", .identity, inputs: ["alias"]),
+            .init("first", .gather("A"), inputs: ["alias"]),
+            .init("second", .gather("B"), inputs: ["alias2"]),
+            .init("sum", .add, inputs: ["first", "second"]),
+        ], weights: [
+            "A": try Matrix(rows: 2, columns: 1, [1, 2]),
+            "B": try Matrix(rows: 4, columns: 1, [3, 4, 5, 6]),
+        ], output: "sum")
+    let common = try IntegerDomain(-2, 1)
+    #expect(p.indexRanges["id"] == common)
+    #expect(!p.steps.contains(where: { $0.kernel == .identity }))
+}

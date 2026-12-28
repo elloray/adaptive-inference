@@ -377,8 +377,14 @@ extension TensorProgram {
             for port in inputs {
                 for _ in 0..<port.width {
                     rng = rng &* 6_364_136_223_846_793_005 &+ 1
-                    if let bound = indexBounds[port.name] {
-                        data[i] = Float((rng >> 32) % UInt64(bound))
+                    if let mapping = indexMappings[port.name] {
+                        let domain = mapping.domain
+                        // The intersection is no wider than twice the
+                        // smallest table. Include both signed endpoints.
+                        let span = UInt64(domain.upper - domain.lower + 1)
+                        let raw = row == 0 ? (pass.isMultiple(of: 2) ? domain.lower : domain.upper)
+                            : domain.lower + Int64((rng >> 32) % span)
+                        data[i] = try Float(mapping.packed(raw))
                     } else {
                         let u = Float(rng >> 40) / 16_777_216
                         data[i] = pass == 0 ? u * 2 - 1 : (u + 0.125) * 0.25

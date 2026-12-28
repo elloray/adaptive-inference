@@ -58,7 +58,8 @@ extension TensorProgram {
     init(
         ports: [Input], rows: Int?, batched: Bool, channelsFirst: Bool, outputChannelsFirst: Bool,
         steps: [Step], weights: [String: Matrix], output: String, cachePorts: [String: CachePorts],
-        recurrentPorts: [String: RecurrentPorts] = [:], image: ImageShape? = nil
+        recurrentPorts: [String: RecurrentPorts] = [:], image: ImageShape? = nil,
+        translations: [String: IndexTranslation] = [:]
     ) throws {
         let names = Set(ports.map(\.name))
         guard let first = ports.first, names.count == ports.count, ports.count <= 32,
@@ -67,9 +68,11 @@ extension TensorProgram {
         else { throw AdaptiveError("invalid input port declarations") }
         let total = ports.reduce(0) { $0 + $1.width }
         try require(total <= 65536, "combined input is too wide")
-        let bounds = try Self.gatherBounds(ports, steps: steps, weights: weights)
+        let lookup = try Self.gatherInputs(
+            ports, steps: steps, weights: weights, output: output, translations: translations)
+        let bounds = lookup.bounds
         try require(bounds.isEmpty || !channelsFirst, "index inputs require time-major rows")
-        var lowered = steps
+        var lowered = lookup.steps
         if ports.count > 1 {
             var reserved = Set(steps.map(\.name)).union(names)
             reserved.formUnion(steps.flatMap(\.inputs))
@@ -90,7 +93,7 @@ extension TensorProgram {
                 slices.append(Step(id, .slice(start: offset, count: port.width), inputs: ["input"]))
                 offset += port.width
             }
-            lowered = slices + steps.map { step in
+            lowered = slices + lookup.steps.map { step in
                 Step(step.name, step.kernel, inputs: step.inputs.map { aliases[$0] ?? $0 })
             }
         }
@@ -98,7 +101,7 @@ extension TensorProgram {
             input: ports.count == 1 ? first.name : "input", inputWidth: total, rows: rows, batched: batched,
             channelsFirst: channelsFirst, outputChannelsFirst: outputChannelsFirst,
             steps: lowered, weights: weights, output: output, preserveOrder: false,
-            ports: ports, indexBounds: bounds, cachePorts: cachePorts, recurrentPorts: recurrentPorts, image: image)
+            ports: ports, indexBounds: bounds, indexMappings: lookup.mappings, cachePorts: cachePorts, recurrentPorts: recurrentPorts, image: image)
     }
 
     func checkedRows(_ tensors: [String: NDArray], limit: Int) throws -> Int {
@@ -132,8 +135,8 @@ extension TensorProgram {
         let values = try inputs.map { port -> Matrix in
             let x = try tensors.tensor(port.name)
             if let type = port.indexType {
-                guard let bound = indexBounds[port.name] else { throw AdaptiveError("missing gather bound") }
-                return try Matrix.indices(x, type: type, bound: bound)
+                guard let mapping = indexMappings[port.name] else { throw AdaptiveError("missing gather bound") }
+                return try Matrix.indices(x, type: type, mapping: mapping)
             }
             let data = try x.values(Float.self)
             if channelsFirst { return try Matrix(rows: port.width, columns: n, data).transpose() }
