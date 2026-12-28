@@ -6,7 +6,11 @@ extension CoreWorkload {
     /// name such as "main" or "predict" that has no Core AI semantics.
     func singleCall(_ tensors: [String: NDArray]) throws -> FunctionInput {
         if let composedEntry { return FunctionInput(composedEntry, tensors) }
-        let matches = summary.entries.filter { Set($0.inputs) == Set(tensors.keys) }
+        var matches = summary.entries.filter { Set($0.inputs) == Set(tensors.keys) }
+        if matches.count > 1 {
+            let program = try stateOwner()
+            matches = matches.filter { (try? program.validateInputs($0.name, inputs: tensors)) != nil }
+        }
         guard matches.count == 1, let match = matches.first else {
             throw AdaptiveError("specify a Core AI function for ambiguous or unmatched inputs")
         }
@@ -65,6 +69,7 @@ public struct TensorStream: Sendable {
     private enum Owner: Sendable {
         case editable(GraphSession, output: String)
         case program(SequenceSession)
+        case native(NativeTensorStream)
         case coreML(CoreMLSession)
     }
     private let owner: Owner
@@ -73,14 +78,19 @@ public struct TensorStream: Sendable {
         switch model {
         case .editable(let engine):
             owner = .editable(try engine.session(), output: engine.model.summary.output)
-        case .graph: owner = .program(try model.sequenceSession())
+        case .graph(let engine):
+            if let contract = model.sequenceContract {
+                owner = .program(try model.sequenceSession(contract))
+            } else {
+                owner = .native(try NativeTensorStream(engine))
+            }
         case .coreML: owner = .coreML(try model.coreMLSession())
         default: throw AdaptiveError("model has no automatic tensor stream")
         }
     }
 
     /// Editable graph sessions report measured decisions and logical
-    /// residency. Opaque native sessions expose a pinned preference instead.
+    /// residency. Core AI sessions report preference changes in programStatus.
     public var graphStatus: GraphSession.Status? {
         get async {
             guard case .editable(let stream, _) = owner else { return nil }
@@ -88,12 +98,25 @@ public struct TensorStream: Sendable {
         }
     }
 
-    /// Fixed descriptor minimum for opaque Core AI. Editable streams expose
-    /// the live, potentially growing reservation through graphStatus instead.
+    /// Decisions for automatically managed Core AI sessions. Fixed programs,
+    /// installed plans and disabled learning do not enter the cold policy.
+    public var programStatus: ProgramSessionStatus? {
+        get async {
+            switch owner {
+            case .program(let stream): return await stream.status
+            case .native(let stream): return await stream.status
+            default: return nil
+            }
+        }
+    }
+
+    /// Core AI reports the current owner's descriptor minimum. Multi-entry
+    /// streams resolved from inputs have no state estimate until prefill.
     public var stateCost: ColdStartEstimate.StateCost? {
         get async {
             switch owner {
             case .program(let stream): return stream.stateCost
+            case .native(let stream): return stream.stateCost
             case .editable(let stream):
                 guard let status = await stream.status else { return nil }
                 if status.migrations == 0, let forecast = status.decision.coldStart {
@@ -119,6 +142,7 @@ public struct TensorStream: Sendable {
         switch owner {
         case .editable: return nil
         case .program(let stream): return stream.preference
+        case .native(let stream): return stream.preference
         case .coreML(let stream): return stream.preference
         }
     }
@@ -127,6 +151,7 @@ public struct TensorStream: Sendable {
         switch owner {
         case .editable(let stream, let name): return [name: try await stream.prefill(inputs)]
         case .program(let stream): return try await stream.prefill(inputs)
+        case .native(let stream): return try await stream.submit(inputs, replacing: true)
         case .coreML(let stream): return try await stream.prefill(inputs)
         }
     }
@@ -135,6 +160,7 @@ public struct TensorStream: Sendable {
         switch owner {
         case .editable(let stream, let name): return [name: try await stream.decode(inputs)]
         case .program(let stream): return try await stream.decode(inputs)
+        case .native(let stream): return try await stream.submit(inputs, replacing: false)
         case .coreML(let stream): return try await stream.decode(inputs)
         }
     }
@@ -143,6 +169,7 @@ public struct TensorStream: Sendable {
         switch owner {
         case .editable(let stream, _): try await stream.reset()
         case .program(let stream): try await stream.reset()
+        case .native(let stream): try await stream.reset()
         case .coreML(let stream): try await stream.reset()
         }
     }

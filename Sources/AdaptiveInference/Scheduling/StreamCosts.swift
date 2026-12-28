@@ -19,6 +19,7 @@ extension StreamCompiler {
         var pricedSteps = steps
         let capacity: Int, interface: Interface, growing: Bool
         switch scope {
+        case .program: throw AdmissionFailure.unavailable
         case .request:
             guard key.phase == Self.phase else { throw AdmissionFailure.unavailable }
             capacity = prompt + steps

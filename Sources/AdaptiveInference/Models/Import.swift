@@ -5,6 +5,8 @@ public struct LoadOptions: Sendable {
     public var digest: String?
     public var programIndexDigest: String?
     public var programStore: ProgramStore?
+    /// Synthetic data rules for a Core AI asset or a family's reference asset. Overrides adaptive.probes.
+    public var programProbes: ProgramProbes?
     public var plan: URL?
     public var plans: PlanDirectory
     public var mode: ExecutionMode
@@ -22,11 +24,12 @@ public struct LoadOptions: Sendable {
         mode: ExecutionMode = .dynamic, preference: Preference? = nil, budget: Int? = nil,
         stateBudget: MemoryBudget? = nil, meter: CumulativeEnergyMeter? = nil,
         learning: LearningPolicy = .bundled, calibrationPower: Calibrator.Meter? = nil,
-        sharedPower: Calibrator.Meter? = nil
+        sharedPower: Calibrator.Meter? = nil, programProbes: ProgramProbes? = nil
     ) {
         self.digest = digest
         self.programIndexDigest = programIndexDigest
         self.programStore = programStore
+        self.programProbes = programProbes
         self.plan = plan
         self.plans = plans
         self.mode = mode
@@ -74,6 +77,7 @@ public struct CoreWorkload: Workload {
     public let sequenceContract: SequenceSession.Contract?
     let declared: NativeSequence?
     let exploration: ProgramSearch?
+    let probeRules: ProgramProbes
     private let handles: [String: Program]
     let composedEntry: String?
     private let paths: [String: GraphPipeline]
@@ -99,7 +103,8 @@ public struct CoreWorkload: Workload {
     init(
         _ asset: Artifact, topology: ProgramTopology,
         preferences: Set<Preference>, optional: Set<Preference>, store: ProgramStore?,
-        certified: [RequestClass: Set<String>]?, stateBudget: MemoryBudget? = nil, explore: Bool = false
+        certified: [RequestClass: Set<String>]?, stateBudget: MemoryBudget? = nil, explore: Bool = false,
+        probeRules: ProgramProbes? = nil
     ) async throws {
         try asset.verify()
         try require(!preferences.isEmpty, "no model preferences")
@@ -115,8 +120,13 @@ public struct CoreWorkload: Workload {
         var failures = [String: String]()
         var details = [String: ProgramLoading]()
         let pool = try store ?? ProgramStore()
-        exploration = explore && !asset.summary.hasMutableSliceUpdate
-            ? ProgramSearch(asset: asset, store: pool) : nil
+        if explore, let rules = try? ProgramProbes.resolve(asset, override: probeRules) {
+            self.probeRules = rules
+            exploration = ProgramSearch(asset: asset, store: pool)
+        } else {
+            self.probeRules = ProgramProbes(inputs: [:])
+            exploration = nil
+        }
         for unit in preferences.sorted(by: { $0.rawValue < $1.rawValue }) {
             do {
                 try asset.summary.checkRecurrent(on: unit)
@@ -148,8 +158,8 @@ public struct CoreWorkload: Workload {
         resident = Set(programs.keys).union(paths.keys)
     }
 
-    /// Stateless calibration cannot establish a safe handoff of mutable state.
-    /// Pin the default or explicitly loaded program for the entire session.
+    /// Return the original owner. Only a separate, stateful comparison
+    /// can admit another preference for an interactive session.
     func stateOwner() throws -> Program {
         if let program = handles[baseline] { return program }
         guard handles.count == 1, let program = handles.values.first else {
@@ -335,7 +345,8 @@ extension Adaptive {
             }
             let model = try await CoreWorkload(
                 artifact, topology: topology, preferences: units, optional: optional,
-                store: store, certified: certified, stateBudget: options.stateBudget, explore: explore)
+                store: store, certified: certified, stateBudget: options.stateBudget, explore: explore,
+                probeRules: options.programProbes)
             return try .graph(
                 setup.start(model, goal: goal, mode: mode, options: options, sample: LearningSample.graph))
         }

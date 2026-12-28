@@ -4,7 +4,10 @@ import Testing
 @testable import AdaptiveInference
 
 @Test func transportBoundary() throws {
-    for dtype in [TensorValues.DType.float32, .float16, .uint16, .int32, .int64] {
+    let types: [TensorValues.DType] = [
+        .float32, .float16, .int8, .int16, .int32, .int64, .uint8, .uint16, .uint32, .uint64,
+    ]
+    for dtype in types {
         let data = try TensorValues(shape: [2, 2], dtype: dtype, values: [0, 1, 7, 9])
         let tensor = try data.materialize()
         #expect(try TensorValues(tensor).values == data.values)
@@ -24,6 +27,12 @@ import Testing
     #expect(throws: AdaptiveError.self) { try TensorValues(shape: [1], dtype: .float16, values: [.infinity]) }
     for v in [0.25, 9_007_199_254_740_992.0, -9_007_199_254_740_992.0] {
         #expect(throws: AdaptiveError.self) { try TensorValues(shape: [1], dtype: .int64, values: [v]) }
+    }
+    for v in [-1.0, 0.125, 9_007_199_254_740_992.0] {
+        #expect(throws: AdaptiveError.self) { try TensorValues(shape: [1], dtype: .uint64, values: [v]) }
+    }
+    #expect(throws: AdaptiveError.self) {
+        try TensorValues(shape: [1], dtype: .int8, values: [128]).materialize()
     }
     let empty = Data(#"{"dtype":"float16","shape":[9],"values":[]}"#.utf8)
     let bad = try JSONDecoder().decode(TensorValues.self, from: empty)

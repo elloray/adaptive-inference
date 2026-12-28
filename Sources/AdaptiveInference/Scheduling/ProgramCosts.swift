@@ -49,15 +49,26 @@ enum ProgramCosts {
                 guard zip(port.shape, dims).allSatisfy({ $1 > 0 && ($0 < 0 || $0 == $1) }) else {
                     throw AdmissionFailure.unavailable
                 }
-                let width: Int
-                switch port.scalarType {
-                case .float16, .uint16: width = 2
-                case .float32, .int32: width = 4
-                case .int64: width = 8
-                default: continue
-                }
+                guard let width = port.scalarType.probeWidth else { continue }
                 try add(product(dims + [width]), to: &result)
             }
+        }
+        return result
+    }
+
+    /// Input dimensions alone cannot resolve a data-dependent result. Price
+    /// only concrete public extents seen on a completed call of the same key.
+    private static func dynamicOutputs(
+        _ program: Program, entry: String, prefix: String, observed: ProgramResponse?, hidden: Set<String> = []
+    ) throws -> Int {
+        guard let observed, let descriptor = program.descriptors[entry] else { return 0 }
+        var result = 0
+        for name in descriptor.outputNames where !hidden.contains(name) {
+            guard case .ndArray(let d) = descriptor.outputDescriptor(of: name), d.hasDynamicShape else { continue }
+            guard let actual = observed.ports[prefix + name], actual.matches(d) else {
+                throw ProbeFailure.unknownOutput
+            }
+            try add(actual.bytes, to: &result)
         }
         return result
     }
@@ -78,13 +89,14 @@ enum ProgramCosts {
 
     static func function(
         _ program: Program, entry: String, route: String, shape: [Int]? = nil, names: [String]? = nil,
-        native: ColdStartEstimate.StateCost? = nil
+        native: ColdStartEstimate.StateCost? = nil, observed: ProgramResponse? = nil
     ) throws -> ColdCosts.Bill {
         guard let descriptor = program.descriptors[entry],
             descriptor.stateNames.isEmpty == (native == nil) else {
             throw AdmissionFailure.unavailable
         }
-        let io = try visible(program, entry: entry)
+        var io = try visible(program, entry: entry)
+        try add(dynamicOutputs(program, entry: entry, prefix: "", observed: observed), to: &io.outputs)
         var bill = ColdCosts.Bill(route: route, execution: .whole)
         bill.boundaryOnly = true
         bill.submissions = 1
@@ -109,9 +121,9 @@ enum ProgramCosts {
 
     static func sequence(
         _ program: Program, session: SequenceSession, route: String, steps: Int, collect: Bool,
-        shape: [Int]? = nil
+        shape: [Int]? = nil, observed: ProgramResponse? = nil
     ) throws -> ColdCosts.Bill {
-        let c = session.contract, s = session.stateCost
+        let c = session.contract, s = session.baseCost
         guard steps >= 0, steps <= c.limit, steps < Int.max,
             s.owner == .coreAI(program.preference) else { throw AdmissionFailure.unavailable }
         let updated = Set(c.links.values)
@@ -140,7 +152,8 @@ enum ProgramCosts {
         }
         // Carry stays on the owning program. Old and next feedback coexist
         // until publication. Retained prompt outputs have no second copy.
-        let seeds = try visibleSeedBytes(program, contract: c)
+        var seeds = 0
+        for port in session.base.zeroed.values { try add(port.minimumByteCount, to: &seeds) }
         let feedback = s.feedbackBytes ?? 0
         var peak = s.stateBytes
         try add(first.outputs, to: &peak)
@@ -155,23 +168,29 @@ enum ProgramCosts {
             try add(feedback, to: &peak)
         }
         bill.peak = max(peak, initial)
+        if let observed, collect {
+            var extra = try dynamicOutputs(
+                program, entry: c.prefill, prefix: "prefill/", observed: observed,
+                hidden: updated.union(c.retained.values))
+            for i in 0..<steps {
+                try add(dynamicOutputs(
+                    program, entry: c.decode, prefix: "decode/\(i)/", observed: observed, hidden: updated),
+                    to: &extra)
+            }
+            try add(extra, to: &bill.peak)
+            try add(extra, to: &bill.boundary)
+        }
         // Charge initialization and one output write per explicit update.
         // This is local work, not a transfer between compute preferences.
         bill.host = (Double(seeds) + Double(s.stateBytes) + Double(steps) * Double(feedback)) / 4
         return bill
     }
 
-    private static func visibleSeedBytes(_ program: Program, contract: SequenceSession.Contract) throws -> Int {
-        guard let d = program.descriptors[contract.prefill] else { throw AdmissionFailure.unavailable }
-        var result = 0
-        for name in contract.zeroed { try add(fixed(d.inputDescriptor(of: name)), to: &result) }
-        return result
-    }
-
     /// The declared part functions are visible in the reference program.
     /// Inspect them there, without opening speculative specializations.
     static func composition(
-        _ program: Program, entry: String, route: Route, whole: ColdCosts.Bill
+        _ program: Program, entry: String, route: Route, whole: ColdCosts.Bill,
+        observed: ProgramResponse? = nil
     ) throws -> ColdCosts.Bill {
         guard let reference = program.descriptors[entry] else { throw AdmissionFailure.unavailable }
         let inputs = Set(reference.inputNames), outputs = Set(reference.outputNames)
@@ -212,7 +231,9 @@ enum ProgramCosts {
             for name in d.outputNames {
                 let port = d.outputDescriptor(of: name)
                 if outputs.contains(name) { try GraphPipeline.checkPort(port, reference.outputDescriptor(of: name)) }
-                let n = try fixed(port)
+                var n = try fixed(port)
+                if n == 0, outputs.contains(name), case .ndArray(let d) = port,
+                    let actual = observed?.ports[name], actual.matches(d) { n = try actual.bytes }
                 guard n > 0 else { throw AdmissionFailure.unavailable }
                 ports[name] = port
                 sizes[name] = n
@@ -254,11 +275,16 @@ extension OpaqueColdSource {
     }
 }
 
-extension CoreWorkload: OpaqueColdSource {
+extension CoreWorkload {
     func coldSnapshot(
         _ request: RequestClass, scope: ColdScope, resources: Resources, cached: ColdCosts?
     ) async throws -> ColdSnapshot {
-        guard scope == .request else { throw AdmissionFailure.unavailable }
+        let observed: ProgramResponse?
+        switch scope {
+        case .request: observed = nil
+        case .program(let response): observed = response
+        default: throw AdmissionFailure.unavailable
+        }
         let program = try stateOwner()
         let id = program.preference.rawValue
         let bill: ColdCosts.Bill
@@ -267,16 +293,19 @@ extension CoreWorkload: OpaqueColdSource {
             let session = try SequenceSession(program: program, contract: contract)
             guard session.stateBytes <= stateBudget.remaining else { throw AdmissionFailure.insufficientMemory }
             bill = try ProgramCosts.sequence(
-                program, session: session, route: id, steps: request.expectedSteps, collect: true, shape: request.shape)
+                program, session: session, route: id, steps: request.expectedSteps, collect: true,
+                shape: request.shape, observed: observed)
         } else {
             guard request.phase.hasPrefix("function/") else { throw AdmissionFailure.unavailable }
             let entry = String(request.phase.dropFirst("function/".count))
             let inputs = summary.entries.first { $0.name == entry }?.inputs
             bill = try ProgramCosts.function(
-                program, entry: entry, route: id, shape: request.shape, names: entry == composedEntry ? nil : inputs)
+                program, entry: entry, route: id, shape: request.shape,
+                names: entry == composedEntry ? nil : inputs, observed: observed)
             if entry == composedEntry {
                 for route in identity.routes where route.stages.count > 1 {
-                    if let price = try? ProgramCosts.composition(program, entry: entry, route: route, whole: bill) {
+                    if let price = try? ProgramCosts.composition(
+                        program, entry: entry, route: route, whole: bill, observed: observed) {
                         alternatives.append(price)
                     }
                 }

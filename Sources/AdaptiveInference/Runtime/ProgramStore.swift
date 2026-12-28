@@ -210,7 +210,7 @@ public struct ProgramStore: Sendable {
                 guard let hit = try AIModelCache.default.model(for: asset.url, options: options) else {
                     return nil
                 }
-                return try Program(hit, preference: preference, required: required)
+                return try Program(hit, preference: preference, required: required, artifactDigest: asset.digest)
             }
             if let cached {
                 return LoadedProgram(
@@ -222,11 +222,14 @@ public struct ProgramStore: Sendable {
                 asset, preference: preference, wasCached: true,
                 failure: error, started: started
             ) {
-                try await Program(asset: asset.url, preference: preference, required: Set(asset.entries))
+                try asset.verify()
+                let restored = try await AIModel(contentsOf: asset.url, options: preference.options)
+                return try Program(
+                    restored, preference: preference, required: Set(asset.entries), artifactDigest: asset.digest)
             }
         }
         let model = try await AIModel.specialize(contentsOf: asset.url, options: options)
-        let instance = try Program(model, preference: preference, required: required)
+        let instance = try Program(model, preference: preference, required: required, artifactDigest: asset.digest)
         return LoadedProgram(
             program: instance, specialization: .specialized,
             loadMS: milliseconds(.now - started), originalFailure: nil)

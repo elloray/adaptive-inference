@@ -68,6 +68,9 @@ public struct GraphFamily: Sendable {
 public struct FamilyWorkload: Workload {
     private let family: GraphFamily
     private let targets: [String: GraphPipeline]
+    let exploration: ProgramSearch?
+    private let probeRules: ProgramProbes
+    var composedEntry: String? { entry }
     public var identity: PlanIdentity { family.identity }
     public var baseline: String { family.baseline }
     var entry: String { family.function }
@@ -81,7 +84,7 @@ public struct FamilyWorkload: Workload {
 
     init(
         _ family: GraphFamily, selected: Set<String>, required: String,
-        store: ProgramStore?
+        store: ProgramStore?, explore: Bool = false, probeRules: ProgramProbes? = nil
     ) async throws {
         let pool = try store ?? ProgramStore()
         var live = [String: GraphPipeline](), failures = [String: String](),
@@ -97,6 +100,16 @@ public struct FamilyWorkload: Workload {
             }
         }
         try require(live[required] != nil, "requested family variant unavailable")
+        if explore, required == family.baseline,
+            let original = family.variants.first(where: { $0.id == required })?.steps.first,
+            let asset = family.assets[original.asset],
+            let rules = try? ProgramProbes.resolve(asset, override: probeRules) {
+            self.probeRules = rules
+            exploration = ProgramSearch(asset: asset, store: pool)
+        } else {
+            self.probeRules = ProgramProbes(inputs: [:])
+            exploration = nil
+        }
         self.family = family
         self.targets = live
         self.resident = Set(live.keys)
@@ -113,6 +126,19 @@ public struct FamilyWorkload: Workload {
 
     public func available(for request: RequestClass) async -> Set<String> {
         resident.filter { targets[$0]?.accepts(request.shape) == true }
+    }
+
+    public func bind(_ request: RequestClass, route: String, resources: Resources) async throws
+        -> BoundRoute<FunctionInput, [String: NDArray]>
+    {
+        if let exploration, !resident.contains(route) {
+            guard let target = await exploration.target(route, for: request) else {
+                throw AdmissionFailure.unavailable
+            }
+            return try target.bind(model: self, request: request, resources: resources)
+        }
+        guard let path = targets[route], path.accepts(request.shape) else { throw AdmissionFailure.unavailable }
+        return try ProgramSearch.Target.path(path).bind(model: self, request: request, resources: resources)
     }
 
     public func execute(_ input: FunctionInput, route: String) async throws -> [String: NDArray] {
@@ -141,22 +167,102 @@ extension Adaptive {
             required = family.baseline
             selected = setup.plan?.qualified ?? [required]
         }
+        let explore: Bool
+        if case .dynamic = options.mode, setup.source == .baseline, case .bundled = options.learning {
+            explore = true
+        } else { explore = false }
         let workload = try await FamilyWorkload(
-            family, selected: selected, required: required, store: store)
+            family, selected: selected, required: required, store: store,
+            explore: explore, probeRules: options.programProbes)
         return try .family(
             setup.start(
                 workload, goal: goal, mode: options.mode, options: options, sample: LearningSample.graph))
     }
 }
 
-extension FamilyWorkload: OpaqueColdSource {
+extension FamilyWorkload: ProgramSource {
+    func makeProbe(_ key: RequestClass, observed: ProgramResponse?) throws -> ProgramProbe {
+        guard let call = targets[baseline]?.singleFunction,
+            let spec = family.variants.first(where: { $0.id == baseline })?.steps.first,
+            let asset = family.assets[spec.asset] else { throw AdmissionFailure.unavailable }
+        return try ProgramProbe(
+            program: call.program, key: key, observed: observed, sequence: nil,
+            function: call.entry, names: family.inputs, probes: probeRules, operations: asset.summary.operations)
+    }
+
+    private struct Specialization: Hashable {
+        let asset: String
+        let preference: Preference
+        init(_ step: GraphFamily.Step) {
+            asset = step.asset
+            preference = step.unit
+        }
+    }
+
+    /// Keep a strict preparation budget. If all controls cannot be opened
+    /// in this pass, only compare intact alternatives to the reference.
+    func probeTargets(
+        _ key: RequestClass, output: ProgramResponse, pool: ProgramStore, check: @Sendable () throws -> Void
+    ) async throws -> ([String: ProgramSearch.Target], [String: String]) {
+        guard let original = targets[baseline], original.accepts(key.shape) else {
+            throw AdmissionFailure.unavailable
+        }
+        var result: [String: ProgramSearch.Target] = [baseline: .path(original)]
+        var issues = [String: String]()
+        let menu = family.variants.filter { $0.id != baseline }
+        let distinct = Set(menu.flatMap { $0.steps.map(Specialization.init) })
+        let limited = menu.count > 7 || distinct.count > 7 || menu.contains { $0.steps.count > 8 }
+        var attempted = Set<Specialization>()
+        var opened = [Specialization: GraphPipeline]()
+        for spec in menu {
+            try check()
+            guard result.count < 8, let first = spec.steps.first, !limited || spec.steps.count == 1 else {
+                issues[spec.id] = "outside bounded family comparison"
+                continue
+            }
+            do {
+                let path: GraphPipeline
+                if spec.steps.count == 1 {
+                    let unit = Specialization(first)
+                    guard attempted.contains(unit) || attempted.count < 7 else {
+                        issues[spec.id] = "outside family specialization budget"
+                        continue
+                    }
+                    if let peer = opened[unit] {
+                        path = try peer.sibling(first, in: family)
+                    } else {
+                        attempted.insert(unit)
+                        path = try await GraphPipeline(family: family, spec: spec, pool: pool)
+                        opened[unit] = path
+                    }
+                } else {
+                    path = try await GraphPipeline(family: family, spec: spec, pool: pool)
+                }
+                guard path.accepts(key.shape), path.acceptsFamilyOutput(output) else {
+                    issues[spec.id] = "different concrete input or output signature"
+                    continue
+                }
+                result[spec.id] = .path(path)
+            } catch is CancellationError { throw CancellationError() }
+            catch { issues[spec.id] = "family entry unavailable" }
+        }
+        return (result, issues)
+    }
+
     func coldSnapshot(
         _ request: RequestClass, scope: ColdScope, resources: Resources, cached: ColdCosts?
     ) async throws -> ColdSnapshot {
-        guard scope == .request, request.phase == "function/" + family.function,
+        let observed: ProgramResponse?
+        switch scope {
+        case .request: observed = nil
+        case .program(let response): observed = response
+        default: throw AdmissionFailure.unavailable
+        }
+        guard request.phase == "function/" + family.function,
             let original = targets[baseline], original.accepts(request.shape)
         else { throw AdmissionFailure.unavailable }
         return try ProgramCosts.snapshot(
-            original.singleFunctionBill(baseline, shape: request.shape), hardware: identity.hardware, resources: resources)
+            original.singleFunctionBill(baseline, shape: request.shape, observed: observed),
+            hardware: identity.hardware, resources: resources)
     }
 }

@@ -10,6 +10,7 @@ enum ColdScope: Hashable, Sendable {
     case request
     case session(capacity: Int?)
     case generation(predicted: Int)
+    case program(ProgramResponse)
 }
 
 struct ColdSnapshot: Sendable {
@@ -124,6 +125,8 @@ actor ColdStartRouter {
         var lengths = ContinuationHistory()
         var normalization: Int?
         var programTrial: ProgramTrial?
+        var response: ProgramResponse?
+        var reason: String?
     }
     private var entries = [Key: Entry]()
     private var order = [Key]()
@@ -144,7 +147,9 @@ actor ColdStartRouter {
         // Cache structural work only. The source refreshes the admission
         // footprint and warm components before every decision.
         let planning: ColdScope
-        if source is TextWorkload, let expected = entries[key]?.lengths.remaining(after: 0) {
+        if let observed = entries[key]?.response {
+            planning = .program(observed)
+        } else if source is TextWorkload, let expected = entries[key]?.lengths.remaining(after: 0) {
             planning = .generation(predicted: min(expected, request.expectedSteps))
         } else {
             planning = scope
@@ -187,6 +192,7 @@ actor ColdStartRouter {
             return result
         }
         if let status = history.declined {
+            if let reason = entries[key]?.reason { return decision(status, reason) }
             return decision(status, status == .regressed
                 ? "analytical route did not improve recent service times" : "analytical route unavailable")
         }
@@ -196,7 +202,7 @@ actor ColdStartRouter {
         {
             return decision(.constrained, "resource limits or power conditions preclude speculation")
         }
-        if let model = source as? CoreWorkload, let search = model.exploration {
+        if let model = source as? any ProgramSource, let search = model.exploration {
             if programTrial == nil {
                 guard history.reference.count >= 3, history.completed >= 3 else {
                     return decision(.awaitingReuse, "reference until repeated requests warrant a program comparison")
@@ -204,16 +210,29 @@ actor ColdStartRouter {
                 guard pending == nil else { return decision(.checking, "another comparison is in progress") }
                 guard checks < 8 else { return decision(.constrained, "automatic comparison budget exhausted") }
                 pending = key
-                checks += 1
                 defer { pending = nil }
                 do {
+                    let probe = try model.makeProbe(request, observed: entries[key]?.response)
+                    checks += 1
                     let result = try await search.compare(
-                        model, key: request, forecast: estimate, resources: resources, current: readResources)
+                        model, key: request, probe: probe, forecast: estimate, resources: resources,
+                        current: readResources)
                     try Task.checkCancellation()
+                    guard entries[key]?.history.declined == nil else {
+                        return decision(.declined, "response changed during comparison")
+                    }
                     entries[key]?.programTrial = result
                     programTrial = result
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch ProbeFailure.unavailable {
+                    checks -= 1
+                    return decision(.constrained, ProbeFailure.unavailable.rawValue)
+                } catch let failure as ProbeFailure {
+                    try Task.checkCancellation()
+                    entries[key]?.history.decline(.declined)
+                    entries[key]?.reason = failure.rawValue
+                    return decision(.declined, failure.rawValue)
                 } catch {
                     try Task.checkCancellation()
                     entries[key]?.history.decline(.declined)
@@ -282,11 +301,22 @@ actor ColdStartRouter {
 
     func observe(
         _ decision: Decision, for request: RequestClass, ms: Double, scope: ColdScope = .request,
-        work: VariableWork? = nil, routingMS: Double = 0
+        work: VariableWork? = nil, routingMS: Double = 0, response: ProgramResponse? = nil
     ) {
         guard let status = decision.coldStatus, request.phase != StreamCompiler.openPhase else { return }
         let key = Key(request: request, scope: scope)
         let comparable = status == .admitted || status == .reference || status == .awaitingReuse
+        if let model = source as? any ProgramSource, model.exploration != nil,
+            var entry = entries[key], entry.history.declined == nil {
+            guard let response, entry.response == nil || entry.response == response else {
+                entry.history.decline(.declined)
+                entry.reason = ProbeFailure.unknownOutput.rawValue
+                entries[key] = entry
+                return
+            }
+            entry.response = response
+            entries[key] = entry
+        }
         var service = ms
         if source is TextWorkload, request.expectedSteps > 0 {
             guard comparable, var entry = entries[key] else { return }

@@ -5,7 +5,7 @@ import Foundation
 /// links carry explicit state directly as NDArrays. Native state is private
 /// to the program and is never exported as part of the returned outputs.
 public actor SequenceSession {
-    public struct Contract: Sendable, Encodable, Equatable {
+    public struct Contract: Sendable, Encodable, Hashable {
         public let prefill: String
         public let decode: String
         public let limit: Int
@@ -16,11 +16,14 @@ public actor SequenceSession {
         public let native: Set<String>
         /// Explicit feedback inputs initialized to zero by the session.
         public let zeroed: Set<String>
+        /// Concrete per-session shapes keyed by native buffer name or
+        /// feedback/retained decode input. Omit for resolvable descriptors.
+        public let stateShapes: [String: [Int]]
 
         public init(
             prefill: String = "prefill", decode: String = "decode", limit: Int,
             links: [String: String] = [:], retained: [String: String] = [:], native: Set<String> = [],
-            zeroed: Set<String> = []
+            zeroed: Set<String> = [], stateShapes: [String: [Int]] = [:]
         ) {
             self.prefill = prefill
             self.decode = decode
@@ -29,20 +32,24 @@ public actor SequenceSession {
             self.retained = retained
             self.native = native
             self.zeroed = zeroed
+            self.stateShapes = stateShapes
         }
     }
 
     private let program: Program
     private let meteredOwner: Engine<CoreWorkload>?
     private let stateBudget: MemoryBudget?
-    private let zeroInputs: [String: NDArrayDescriptor]
-    public nonisolated let stateBytes: Int
-    public nonisolated let stateCost: ColdStartEstimate.StateCost
-    public nonisolated let preference: Preference
-    private var reservation: MemoryBudget.Reservation?
+    nonisolated let base: ProgramPlacement
+    nonisolated var baseCost: ColdStartEstimate.StateCost { base.cost }
+    private nonisolated let published: PublishedProgram
+    public nonisolated var preference: Preference { published.current.preference }
+    public nonisolated var stateCost: ColdStartEstimate.StateCost { published.current.cost }
+    public nonisolated var stateBytes: Int { stateCost.stateBytes }
     public nonisolated let contract: Contract
-    private var native: ProgramState?
-    private var carry = [String: NDArray]()
+    private let routing: ProgramRouting?
+    private var trace: ProgramTrace?
+    private var frame: ProgramFrame?
+    public var status: ProgramSessionStatus? { trace?.report(owner: preference) }
     private var busy = false
     public private(set) var steps: Int?
 
@@ -51,95 +58,40 @@ public actor SequenceSession {
     }
 
     init(
-        program: Program, contract: Contract, stateBudget: MemoryBudget?, meteredOwner: Engine<CoreWorkload>?
+        program: Program, contract: Contract, stateBudget: MemoryBudget?, meteredOwner: Engine<CoreWorkload>?,
+        routing: ProgramRouting? = nil
     ) throws {
         self.meteredOwner = meteredOwner
-        guard let a = program.descriptors[contract.prefill], let b = program.descriptors[contract.decode],
-            contract.limit > 0, Set(a.stateNames) == contract.native,
-            Set(b.stateNames) == contract.native,
-            Set(contract.links.values).union(contract.retained.values).count == contract.links.count
-                + contract.retained.count,
-            contract.zeroed.isSubset(of: contract.links.keys),
-            Set(contract.links.keys).isDisjoint(with: contract.retained.keys),
-            contract.native.isDisjoint(with: contract.links.keys),
-            contract.native.isDisjoint(with: contract.retained.keys)
-        else {
-            throw AdaptiveError("incompatible session contract")
-        }
-        let nativeBytes = try program.stateBytes(for: contract.prefill)
-        var extent = nativeBytes
-        func account(_ ports: [NDArrayDescriptor]) throws {
-            let maximum = ports.map(\.minimumByteCount).max() ?? 0
-            try require(
-                ports.allSatisfy { !$0.hasDynamicShape && $0.minimumByteCount > 0 }
-                    && extent <= Int.max - maximum, "expected bounded recurrent buffers")
-            extent += maximum
-        }
-        for state in contract.native {
-            guard case .ndArray(let x) = a.stateDescriptor(of: state),
-                case .ndArray(let y) = b.stateDescriptor(of: state), x == y
-            else {
-                throw AdaptiveError("incompatible native state")
-            }
-        }
-        var zeroInputs = [String: NDArrayDescriptor]()
-        for (input, output) in contract.links {
-            guard b.inputNames.contains(input), a.outputNames.contains(output),
-                b.outputNames.contains(output), case .ndArray(let target) = b.inputDescriptor(of: input)
-            else {
-                throw AdaptiveError("invalid recurrent port")
-            }
-            var ports = [target]
-            if contract.zeroed.contains(input) {
-                guard a.inputNames.contains(input), case .ndArray(let seed) = a.inputDescriptor(of: input),
-                    seed.shape == target.shape, seed.scalarType == target.scalarType
-                else { throw AdaptiveError("invalid initial feedback descriptor") }
-                zeroInputs[input] = seed
-                ports.append(seed)
-            }
-            for d in [a, b] {
-                guard case .ndArray(let source) = d.outputDescriptor(of: output),
-                    source.shape == target.shape, source.scalarType == target.scalarType
-                else {
-                    throw AdaptiveError("incompatible recurrent port")
-                }
-                ports.append(source)
-            }
-            try account(ports)
-        }
-        let feedback = extent - nativeBytes
-        for (input, output) in contract.retained {
-            guard b.inputNames.contains(input), a.outputNames.contains(output),
-                case .ndArray(let target) = b.inputDescriptor(of: input),
-                case .ndArray(let source) = a.outputDescriptor(of: output),
-                source.shape == target.shape, source.scalarType == target.scalarType
-            else {
-                throw AdaptiveError("incompatible retained port")
-            }
-            try account([source, target])
-        }
-        self.zeroInputs = zeroInputs
-        self.stateBytes = extent
-        stateCost = .init(
-            owner: .coreAI(program.preference), capacity: nil, stateBytes: extent, kvBytes: nil,
-            kvReadBytes: nil, kvWriteBytes: nil, nativeBytes: nativeBytes,
-            feedbackBytes: feedback, retainedBytes: extent - nativeBytes - feedback, decodeSteps: nil)
+        self.routing = routing
+        let placement = try ProgramPlacement(owner: program, contract: contract)
         self.program = program
-        self.preference = program.preference
+        base = placement
+        published = PublishedProgram(placement)
         self.stateBudget = stateBudget
         self.contract = contract
     }
 
+    deinit {
+        if let trace { routing?.history.finish(trace, reference: program.preference) }
+    }
+
+    private func finish() {
+        guard let trace, !trace.recorded else { return }
+        routing?.history.finish(trace, reference: program.preference)
+        self.trace?.recorded = true
+    }
+
     public func reset() throws {
         guard !busy else { throw AdmissionFailure.busy }
+        finish()
         clear()
     }
 
     private func clear() {
-        native = nil
-        carry = [:]
-        reservation = nil
+        frame = nil
+        trace = nil
         steps = nil
+        published.publish(base)
     }
 
     @discardableResult
@@ -157,74 +109,133 @@ public actor SequenceSession {
     }
 
     private func replace(_ inputs: [String: NDArray]) async throws -> [String: NDArray] {
-        // A replacement prompt does not invalidate a working session if it
-        // fails before publishing its own new state.
-        let space = try stateBudget?.reserve(stateBytes)
-        let state = contract.native.isEmpty ? nil : try program.makeState(for: contract.prefill)
+        // Keep the old owner and its reservation until every new output
+        // and state port has been bound successfully.
+        let opening = try await routing?.start(
+            reference: base, contract: contract, input: inputs)
+        var nextTrace = opening?.trace
+        try Task.checkCancellation()
+        let start = ContinuousClock.now
+        var replacement = try ProgramRouting.allocate(
+            opening?.placement, reference: base, first: contract.prefill, budget: stateBudget, trace: &nextTrace)
+        let owner = replacement.owner
         var prompt = inputs
-        for (name, spec) in zeroInputs { prompt[name] = try ProgramState.zeroed(spec) }
-        let result = try await program.run(contract.prefill, inputs: prompt, state: state)
-        var (output, next) = try split(result)
-        for (input, name) in contract.retained {
-            guard let value = output.removeValue(forKey: name) else {
-                throw AdaptiveError("missing retained output")
-            }
-            next[input] = value
+        for (name, spec) in replacement.placement.zeroed {
+            prompt[name] = try ProgramState.zeroed(spec)
         }
-        carry = next
-        native = state
-        reservation = space
+        let output: [String: NDArray]
+        do {
+            let result = try await owner.run(contract.prefill, inputs: prompt, state: replacement.native)
+            var (visible, next) = try split(result, on: replacement.placement)
+            for (input, name) in contract.retained {
+                guard let value = visible.removeValue(forKey: name) else {
+                    throw AdaptiveError("missing retained output")
+                }
+                try replacement.placement.validate(value, for: input)
+                next[input] = value
+            }
+            replacement.carry = next
+            output = visible
+            try Task.checkCancellation()
+        } catch {
+            routing?.failed(nextTrace, error: error)
+            throw error
+        }
+        nextTrace?.record(
+            input: ProgramStepShape.dimensions(inputs), output: output, ms: milliseconds(.now - start))
+        finish()
+        frame = replacement
+        trace = nextTrace
+        published.publish(replacement.placement)
         steps = 0
         return output
     }
 
     public func decode(_ inputs: [String: NDArray]) async throws -> [String: NDArray] {
         guard !busy else { throw AdmissionFailure.busy }
-        guard let n = steps, n < contract.limit else {
+        guard let n = steps, n < contract.limit, let frame else {
             throw AdaptiveError("prompt required or generation limit reached")
         }
-        try require(Set(carry.keys).isDisjoint(with: inputs.keys), "explicit state owned by the session")
-        let token = inputs.merging(carry) { _, v in v }
         try Task.checkCancellation()
-        try program.validate(contract.decode, inputs: token, state: native)
+        try frame.owner.validateInputs(
+            contract.decode, inputs: inputs, suppliedBySession: Set(frame.carry.keys))
         busy = true
         defer { busy = false }
         if let meteredOwner {
-            return try await meteredOwner.duringInteractiveStep { try await self.advance(token, after: n) }
+            return try await meteredOwner.duringInteractiveStep { try await self.advance(inputs, after: n) }
         }
-        return try await advance(token, after: n)
+        return try await advance(inputs, after: n)
     }
 
-    private func advance(_ token: [String: NDArray], after n: Int) async throws -> [String: NDArray] {
+    private func advance(_ inputs: [String: NDArray], after n: Int) async throws -> [String: NDArray] {
+        guard var current = frame else { throw AdmissionFailure.unavailable }
+        var nextTrace = trace
+        let shape = nextTrace == nil ? nil : ProgramStepShape.dimensions(inputs)
+        if let routing, var active = nextTrace {
+            current = try routing.reconsider(current, trace: &active, entry: contract.decode, shape: shape)
+            nextTrace = active
+        }
+        let token = inputs.merging(current.carry) { _, value in value }
+        try current.owner.validate(contract.decode, inputs: token, state: current.native)
         try Task.checkCancellation()
+        let start = ContinuousClock.now
         do {
-            let result = try await program.run(contract.decode, inputs: token, state: native)
-            let (output, next) = try split(result)
-            for (key, value) in next { carry[key] = value }
+            let result = try await current.owner.run(contract.decode, inputs: token, state: current.native)
+            let (output, next) = try split(result, on: current.placement)
+            for (key, value) in next { current.carry[key] = value }
+            nextTrace?.record(input: shape, output: output, ms: milliseconds(.now - start))
+            trace = nextTrace
+            frame = current
+            if preference != current.owner.preference { published.publish(current.placement) }
             steps = n + 1
+            if n + 1 == contract.limit { finish() }
             return output
         } catch {
-            // An error after submission can leave a partially updated state.
-            // Never replay, replace or migrate it automatically.
+            // Once submitted, a failure may have modified any state port.
+            // Never replay it, even if an old owner is still retained.
+            routing?.failed(nextTrace, error: error)
             clear()
             throw error
         }
     }
 
-    private func split(_ values: [String: NDArray]) throws -> ([String: NDArray], [String: NDArray]) {
+    private func split(
+        _ values: [String: NDArray], on placement: ProgramPlacement
+    ) throws -> ([String: NDArray], [String: NDArray]) {
         var output = values
         var next = [String: NDArray]()
         for (input, name) in contract.links {
             guard let value = output.removeValue(forKey: name) else {
                 throw AdaptiveError("missing recurrent output")
             }
+            try placement.validate(value, for: input)
             next[input] = value
         }
         return (output, next)
     }
 
-    // Only the test target inspects explicit state to check hidden tails.
-    var explicitState: [String: NDArray] { carry }
+    var explicitState: [String: NDArray] { frame?.carry ?? [:] }
+
+    // Only private synthetic sessions can be driven by the comparison harness.
+    func transferForProbe(_ transfer: ProgramTransfer, resources: Resources) throws {
+        guard routing == nil, !busy, transfer.contract == contract, let frame else {
+            throw AdmissionFailure.unavailable
+        }
+        let next = try transfer.move(frame, resources: resources)
+        self.frame = next
+        published.publish(next.placement)
+    }
+
+    private func snapshotForProbe() throws -> ProgramFrame {
+        guard routing == nil, !busy, let frame else { throw AdmissionFailure.unavailable }
+        return frame
+    }
+
+    func verifyState(against other: SequenceSession) async throws {
+        let local = try snapshotForProbe()
+        let control = try await other.snapshotForProbe()
+        guard try local.agrees(with: control) else { throw AdaptiveError("state comparison failed") }
+    }
 }
 
 public extension SequenceSession {
@@ -233,9 +244,9 @@ public extension SequenceSession {
     nonisolated func estimatePlacement(
         expectedSteps: Int, resources: Resources = .current()
     ) throws -> ColdStartEstimate {
-        if let stateBudget, stateBytes > stateBudget.remaining { throw AdmissionFailure.insufficientMemory }
+        if let stateBudget, base.bytes > stateBudget.remaining { throw AdmissionFailure.insufficientMemory }
         let bill = try ProgramCosts.sequence(
-            program, session: self, route: preference.rawValue, steps: expectedSteps, collect: false)
+            program, session: self, route: program.preference.rawValue, steps: expectedSteps, collect: false)
         return try ProgramCosts.snapshot(bill, hardware: .current(), resources: resources)
             .rank(resources: resources, uses: 1)
     }

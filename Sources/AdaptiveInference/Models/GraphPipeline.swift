@@ -167,7 +167,9 @@ struct GraphPipeline: Sendable {
     init(
         entry: String, route: Route, programs: [String: Program], loading: [String: ProgramLoading]
     ) throws {
-        guard let reference = programs[Preference.system.rawValue]?.descriptors[entry],
+        // A guarded mutable asset omits the system preference entirely.
+        let original = programs[Preference.system.rawValue] ?? programs[Preference.cpu.rawValue]
+        guard let reference = original?.descriptors[entry],
             reference.stateNames.isEmpty
         else { throw AdmissionFailure.unavailable }
         let inputs = Set(reference.inputNames)
@@ -279,9 +281,39 @@ struct GraphPipeline: Sendable {
 
     /// Family references are single functions. Separate assets may have
     /// unrelated hidden schedules even when their tensor contracts agree.
-    func singleFunctionBill(_ id: String, shape: [Int]) throws -> ColdCosts.Bill {
-        guard calls.count == 1, let call = calls.first else { throw AdmissionFailure.unavailable }
-        return try ProgramCosts.function(call.program, entry: call.entry, route: id, shape: shape)
+    var singleFunction: (program: Program, entry: String)? {
+        guard calls.count == 1, let call = calls.first else { return nil }
+        return (call.program, call.entry)
+    }
+
+    /// Static length variants often share one specialization. Keep its
+    /// verified program alive while checking sibling entry descriptors.
+    func sibling(_ step: GraphFamily.Step, in family: GraphFamily) throws -> GraphPipeline {
+        guard let call = singleFunction, call.program.artifactDigest == step.digest,
+            call.program.preference == step.unit, let asset = family.assets[step.asset],
+            step.bindings.isEmpty else { throw AdmissionFailure.unavailable }
+        try asset.summary.checkStateless(entry: step.entry)
+        return try GraphPipeline(
+            [Call(program: call.program, entry: step.entry, bindings: [:])],
+            loading: loading, inputs: family.inputs, outputs: family.outputs)
+    }
+
+    /// The last function in a declared family must expose the full response.
+    func acceptsFamilyOutput(_ observed: ProgramResponse) -> Bool {
+        guard let last = calls.last, let d = last.program.descriptors[last.entry],
+            Set(d.outputNames) == Set(observed.ports.keys) else { return false }
+        return observed.ports.allSatisfy { name, value in
+            guard case .ndArray(let port) = d.outputDescriptor(of: name) else { return false }
+            return value.matches(port)
+        }
+    }
+
+    func singleFunctionBill(
+        _ id: String, shape: [Int], observed: ProgramResponse? = nil
+    ) throws -> ColdCosts.Bill {
+        guard let call = singleFunction else { throw AdmissionFailure.unavailable }
+        return try ProgramCosts.function(
+            call.program, entry: call.entry, route: id, shape: shape, observed: observed)
     }
 
     func accepts(_ dimensions: [Int]) -> Bool {

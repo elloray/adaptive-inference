@@ -23,12 +23,15 @@ extension SequenceSession.Contract {
         let prefill, decode: String
         let links, retained: [String: String]?
         let zeroed: [String]?
+        let stateShapes: [String: [Int]]?
     }
 
     static func parse(_ json: String, entries: [ProgramSummary.Entry]) throws -> Self {
         guard json.utf8.count <= 16_384 else { throw AdaptiveError("oversized sequence metadata") }
         let bytes = Data(json.utf8)
-        let allowed: Set<String> = ["version", "limit", "prefill", "decode", "links", "retained", "zeroed"]
+        let allowed: Set<String> = [
+            "version", "limit", "prefill", "decode", "links", "retained", "zeroed", "stateShapes",
+        ]
         guard let fields = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
             Set(fields.keys).isSubset(of: allowed)
         else { throw AdaptiveError("unknown adaptive.sequence field") }
@@ -42,6 +45,11 @@ extension SequenceSession.Contract {
         let native = Set(a.states), initial = source.zeroed ?? [], zeroed = Set(initial)
         let inputs = Set(links.keys).union(retained.keys)
         let outputs = Set(links.values).union(retained.values)
+        let shapes = source.stateShapes ?? [:]
+        guard Set(shapes.keys).isSubset(of: inputs.union(native)) else {
+            throw AdaptiveError("unknown stateShapes binding")
+        }
+        for shape in shapes.values { _ = try ProgramDimensions.unify([shape], with: shape) }
         guard !native.isEmpty || !inputs.isEmpty, zeroed.count == initial.count,
             inputs.count == links.count + retained.count, outputs.count == inputs.count,
             inputs.isDisjoint(with: native), inputs.isSubset(of: b.inputs),
@@ -50,7 +58,7 @@ extension SequenceSession.Contract {
         else { throw AdaptiveError("invalid or shared adaptive.sequence ports") }
         return Self(
             prefill: a.name, decode: b.name, limit: source.limit, links: links,
-            retained: retained, native: native, zeroed: zeroed)
+            retained: retained, native: native, zeroed: zeroed, stateShapes: shapes)
     }
 }
 

@@ -1,71 +1,164 @@
 import CoreAI
 import Foundation
 
-/// Derive only dense floating inputs from the ABI. A public integer ID,
-/// length or mask has no inferable domain. Never fill it with guesses.
-/// No application tensor, output or byte string is accepted here.
-struct ProgramProbe {
-    private struct Port {
+/// A concrete request class plus observed output extents, never caller data.
+/// Closed and interactive comparisons use the same generator and bounds.
+struct ProgramProbe: Sendable {
+    private struct Port: Sendable {
         let key: String
-        let dimensions: [Int]
-        let count: Int
-        let half: Bool
+        let spec: ProgramTensor
+        let pattern: IntegerPattern?
+
+        func value(pass: Int, seed: inout UInt64) throws -> NDArray {
+            let shape = spec.shape
+            if let pattern {
+                switch spec.type {
+                case .float16: return try pattern.tensor(Float16.self, shape: shape, seed: &seed)
+                case .float32: return try pattern.tensor(Float.self, shape: shape, seed: &seed)
+                case .int8: return try pattern.tensor(Int8.self, shape: shape, seed: &seed)
+                case .int16: return try pattern.tensor(Int16.self, shape: shape, seed: &seed)
+                case .int32: return try pattern.tensor(Int32.self, shape: shape, seed: &seed)
+                case .int64: return try pattern.tensor(Int64.self, shape: shape, seed: &seed)
+                case .uint8: return try pattern.tensor(UInt8.self, shape: shape, seed: &seed)
+                case .uint16: return try pattern.tensor(UInt16.self, shape: shape, seed: &seed)
+                case .uint32: return try pattern.tensor(UInt32.self, shape: shape, seed: &seed)
+                case .uint64: return try pattern.tensor(UInt64.self, shape: shape, seed: &seed)
+                default: throw AdmissionFailure.unavailable
+                }
+            }
+            let count = try product(shape)
+            var data = [Float]()
+            data.reserveCapacity(count)
+            for i in 0..<count {
+                if i.isMultiple(of: 4096) { try Task.checkCancellation() }
+                seed = seed &* 6_364_136_223_846_793_005 &+ 1
+                let value = Float(seed >> 40) / 16_777_216
+                data.append(pass.isMultiple(of: 2) ? value * 2 - 1 : (value + 0.125) * 0.25)
+            }
+            return try spec.type == .float16 ? NDArray(data.map { Float16($0) }, shape) : NDArray(data, shape)
+        }
     }
+
     private let entry: String
     private let ports: [Port]
+    let response: ProgramResponse
+    let hasIntegerInputs: Bool
+    let dynamicOutputBytes: Int
+    let workingBytes: Int
 
-    init(model: CoreWorkload, key: RequestClass) throws {
-        let program = try model.stateOwner()
+    init(
+        model: CoreWorkload, key: RequestClass, observed: ProgramResponse? = nil,
+        sequence: SequenceSession.Contract? = nil
+    ) throws {
+        let entry = String(key.phase.dropFirst("function/".count))
+        let inputs = model.summary.entries.first { $0.name == entry }?.inputs ?? []
+        try self.init(
+            program: model.stateOwner(), key: key, observed: observed, sequence: sequence ?? model.sequenceContract,
+            function: entry, names: entry == model.composedEntry ? inputs.sorted() : inputs,
+            probes: model.probeRules, operations: model.summary.operations)
+    }
+
+    init(
+        program: Program, key: RequestClass, observed: ProgramResponse?, sequence: SequenceSession.Contract?,
+        function: String, names: [String], probes: ProgramProbes, operations: [String: Int]
+    ) throws {
         let dimensions = key.shape
-        guard dimensions.count <= 4096, key.expectedSteps <= 32 else { throw AdmissionFailure.unavailable }
-        var offset = 0, remaining = 1 << 20
-        var ports = [Port]()
-        func append(_ name: String, _ prefix: String, _ names: [String]) throws {
+        guard dimensions.count <= 4096, (0...32).contains(key.expectedSteps) else {
+            throw AdmissionFailure.unavailable
+        }
+        let binary = ProgramProbes.permitsBinaryData(operations)
+        var offset = 0, remaining = ProgramResponse.maximumElements
+        var ports = [Port](), outputs = [String: ProgramTensor]()
+        var prompt = [String: [Int]]()
+        var dynamicBytes = 0, working = 0
+        func charge(_ spec: ProgramTensor) throws {
+            let n = try product(spec.shape)
+            guard spec.shape.count <= 64, n <= remaining else { throw AdmissionFailure.insufficientMemory }
+            let bytes = try spec.bytes
+            guard bytes <= ProgramResponse.maximumBytes - working else { throw AdmissionFailure.insufficientMemory }
+            remaining -= n
+            working += bytes
+        }
+        func append(
+            _ name: String, _ prefix: String, _ names: [String],
+            hidden: Set<String> = [], step: Int? = nil
+        ) throws {
             guard let d = program.descriptors[name] else { throw AdmissionFailure.unavailable }
+            var inputs = [String: ProgramTensor]()
             for input in names {
                 guard case .ndArray(let port) = d.inputDescriptor(of: input),
-                    port.scalarType == .float32 || port.scalarType == .float16,
                     offset < dimensions.count, dimensions[offset] == port.shape.count + 1,
                     port.shape.count < dimensions.count - offset else { throw AdmissionFailure.unavailable }
                 let end = offset + 1 + port.shape.count
-                let shape = Array(dimensions[(offset + 1)..<end])
-                guard zip(port.shape, shape).allSatisfy({ $0 < 0 || $0 == $1 }) else {
-                    throw AdmissionFailure.unavailable
-                }
-                let n = try product(shape)
-                guard n <= remaining else { throw AdmissionFailure.insufficientMemory }
-                remaining -= n
-                ports.append(Port(key: prefix + input, dimensions: shape, count: n, half: port.scalarType == .float16))
+                let spec = ProgramTensor(shape: Array(dimensions[(offset + 1)..<end]), type: port.scalarType)
+                guard spec.matches(port) else { throw AdmissionFailure.unavailable }
+                try charge(spec)
+                inputs[input] = spec
                 offset = end
             }
-            for name in d.outputNames {
-                guard case .ndArray(let port) = d.outputDescriptor(of: name),
-                    !port.hasDynamicShape, port.minimumByteCount > 0 else { throw AdmissionFailure.unavailable }
-                let n = try product(port.shape)
-                guard n <= remaining else { throw AdmissionFailure.insufficientMemory }
-                remaining -= n
+            let shapes = inputs.mapValues(\.shape)
+            if step == nil { prompt = shapes }
+            for input in names {
+                guard let spec = inputs[input] else { throw AdmissionFailure.unavailable }
+                let pattern: IntegerPattern?
+                if let rule = probes.rule(entry: name, input: input, step: step) {
+                    pattern = try rule.resolve(shape: spec.shape, inputs: shapes, prompt: prompt, step: step)
+                } else if spec.type == .float32 || spec.type == .float16 {
+                    pattern = nil
+                } else if binary {
+                    pattern = .range(0, 1)
+                } else {
+                    throw ProbeFailure.unknownIntegerDomain
+                }
+                ports.append(Port(key: prefix + input, spec: spec, pattern: pattern))
+            }
+            for output in d.outputNames where !hidden.contains(output) {
+                guard case .ndArray(let port) = d.outputDescriptor(of: output) else {
+                    throw AdmissionFailure.unavailable
+                }
+                let key = prefix + output
+                let spec: ProgramTensor
+                if port.hasDynamicShape {
+                    guard let resolved = observed?.ports[key], resolved.matches(port) else {
+                        throw ProbeFailure.unknownOutput
+                    }
+                    spec = resolved
+                } else {
+                    spec = ProgramTensor(shape: port.shape, type: port.scalarType)
+                }
+                try charge(spec)
+                if port.hasDynamicShape { dynamicBytes += try spec.bytes }
+                outputs[key] = spec
             }
         }
-        if key.phase == NativeSequence.phase, let c = model.sequenceContract {
-            guard let first = program.descriptors[c.prefill], let next = program.descriptors[c.decode] else {
-                throw AdmissionFailure.unavailable
-            }
+        if key.phase == NativeSequence.phase, let c = sequence {
+            guard let first = program.descriptors[c.prefill], let next = program.descriptors[c.decode],
+                key.expectedSteps <= c.limit else { throw AdmissionFailure.unavailable }
             entry = NativeSequence.prefix + String(key.expectedSteps)
-            try append(c.prefill, "prefill/", first.inputNames.filter { !c.zeroed.contains($0) }.sorted())
+            let updates = Set(c.links.values)
+            try append(
+                c.prefill, "prefill/", first.inputNames.filter { !c.zeroed.contains($0) }.sorted(),
+                hidden: updates.union(c.retained.values))
             let owned = Set(c.links.keys).union(c.retained.keys)
             let names = next.inputNames.filter { !owned.contains($0) }.sorted()
-            for step in 0..<key.expectedSteps { try append(c.decode, "decode/\(step)/", names) }
+            for step in 0..<key.expectedSteps {
+                try append(c.decode, "decode/\(step)/", names, hidden: updates, step: step)
+            }
         } else {
-            guard key.phase.hasPrefix("function/") else { throw AdmissionFailure.unavailable }
-            let name = String(key.phase.dropFirst("function/".count))
-            guard let spec = model.summary.entries.first(where: { $0.name == name }), spec.states.isEmpty else {
+            guard key.phase.hasPrefix("function/"), key.expectedSteps == 0 else { throw AdmissionFailure.unavailable }
+            guard program.descriptors[function]?.stateNames.isEmpty == true else {
                 throw AdmissionFailure.unavailable
             }
-            entry = name
-            try append(name, "", name == model.composedEntry ? spec.inputs.sorted() : spec.inputs)
+            entry = String(key.phase.dropFirst("function/".count))
+            try append(function, "", names)
         }
-        guard !ports.isEmpty, offset == dimensions.count else { throw AdmissionFailure.unavailable }
+        guard !outputs.isEmpty, outputs.count <= 512, offset == dimensions.count,
+            observed == nil || observed?.ports == outputs else { throw ProbeFailure.unknownOutput }
         self.ports = ports
+        self.response = ProgramResponse(ports: outputs)
+        hasIntegerInputs = ports.contains { $0.spec.type != .float32 && $0.spec.type != .float16 }
+        dynamicOutputBytes = dynamicBytes
+        workingBytes = working
     }
 
     func input(pass: Int) throws -> FunctionInput {
@@ -73,16 +166,14 @@ struct ProgramProbe {
         var bindings = [String: NDArray]()
         for port in ports {
             try Task.checkCancellation()
-            var data = [Float]()
-            data.reserveCapacity(port.count)
-            for _ in 0..<port.count {
-                seed = seed &* 6_364_136_223_846_793_005 &+ 1
-                let value = Float(seed >> 40) / 16_777_216
-                data.append(pass.isMultiple(of: 2) ? value * 2 - 1 : (value + 0.125) * 0.25)
-            }
-            bindings[port.key] = try port.half
-                ? NDArray(data.map { Float16($0) }, port.dimensions) : NDArray(data, port.dimensions)
+            bindings[port.key] = try port.value(pass: pass, seed: &seed)
         }
         return FunctionInput(entry, bindings)
     }
+}
+
+enum ProbeFailure: String, Error {
+    case unknownIntegerDomain = "no safe probe domain for an integer input"
+    case unknownOutput = "unsupported or varying output extent for this request class"
+    case unavailable = "program comparisons temporarily unavailable"
 }

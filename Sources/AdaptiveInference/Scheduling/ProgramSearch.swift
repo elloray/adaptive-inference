@@ -11,6 +11,8 @@ public struct ProgramTrial: Codable, Sendable {
     public let preparationAndChecksMS: Double
     public let minimumUses: Int?
     public let rounds: Int
+    public internal(set) var hasIntegerInputs: Bool?
+    public internal(set) var dynamicOutputBytes: Int?
 
     static func beats(_ candidate: [Double], _ control: [Double]) -> Bool {
         guard candidate.count >= 4, candidate.count == control.count,
@@ -22,6 +24,22 @@ public struct ProgramTrial: Codable, Sendable {
     }
 }
 
+/// A single asset and a declared family use one qualification policy.
+/// Only a family can explicitly nominate a different asset as equivalent.
+protocol ProgramSource: OpaqueColdSource {
+    var exploration: ProgramSearch? { get }
+    var graphExecutions: [String: GraphExecution] { get }
+    var composedEntry: String? { get }
+    func classify(_ input: FunctionInput) throws -> RequestClass
+    func makeProbe(_ key: RequestClass, observed: ProgramResponse?) throws -> ProgramProbe
+}
+
+extension CoreWorkload: ProgramSource {
+    func makeProbe(_ key: RequestClass, observed: ProgramResponse?) throws -> ProgramProbe {
+        try ProgramProbe(model: self, key: key, observed: observed)
+    }
+}
+
 /// One model's optional, shape-qualified handles. The ordinary calibrated
 /// route list never sees these bindings. A live call retains its own target
 /// even if this bounded cache is evicted during a later request.
@@ -30,13 +48,15 @@ actor ProgramSearch {
         case program(Program)
         case path(GraphPipeline)
 
-        func bind(model: CoreWorkload, request: RequestClass, resources: Resources) throws
+        func bind(model: any ProgramSource, request: RequestClass, resources: Resources) throws
             -> BoundRoute<FunctionInput, [String: NDArray]>
         {
             switch self {
             case .program(let program):
                 if request.phase == NativeSequence.phase {
-                    guard let sequence = model.declared else { throw AdmissionFailure.unavailable }
+                    guard let model = model as? CoreWorkload, let sequence = model.declared else {
+                        throw AdmissionFailure.unavailable
+                    }
                     try sequence.admit(request, program: program, budget: model.stateBudget, resources: resources)
                     return BoundRoute { input in
                         try await sequence.execute(input, on: program, budget: model.stateBudget, expected: request)
@@ -57,8 +77,10 @@ actor ProgramSearch {
         }
     }
 
-    private let asset: Artifact
-    private let store: ProgramStore
+    let asset: Artifact
+    let store: ProgramStore
+    var comparing = false
+    var streamChecks = 0
     private var retained = [RequestClass: (String, Target)]()
     private var order = [RequestClass]()
 
@@ -72,31 +94,27 @@ actor ProgramSearch {
         return target
     }
 
-    /// The caller serializes checks with other cold comparisons. Only a
-    /// classified ABI and synthetic values enter this method.
-    func compare(
-        _ model: CoreWorkload, key: RequestClass, forecast: ColdStartEstimate, resources: Resources,
-        current: @escaping @Sendable () -> Resources
-    ) async throws -> ProgramTrial {
-        guard !asset.summary.hasMutableSliceUpdate, resources.permitsExploration(on: model.identity.hardware),
-            forecast.reference.peakBytes <= resources.available / 4 else { throw AdmissionFailure.unavailable }
-        let start = ContinuousClock.now
-        let probe = try ProgramProbe(model: model, key: key)
+    /// Respect both local hardware availability and the importer's guarded
+    /// menu. In particular a stateful slice update never reaches ANE or system.
+    func alternatives(for model: CoreWorkload) -> [Preference] {
+        let allowed = model.identity.hardware.preferences
+        let routes = Set(model.identity.routes.map(\.id))
+        return [Preference.gpu, .ane, .cpu].filter {
+            allowed.contains($0) && routes.contains($0.rawValue) && $0.rawValue != model.baseline
+        }
+    }
+
+    private func singleTargets(
+        _ model: CoreWorkload, key: RequestClass, forecast: ColdStartEstimate,
+        checkSupply: @Sendable () throws -> Void
+    ) async throws -> ([String: Target], [String: String]) {
         let baseline = model.baseline
         let reference = try model.stateOwner()
         var programs = [baseline: reference]
         var loading = model.loading
         var targets: [String: Target] = [baseline: .program(reference)]
         var issues = [String: String]()
-        func checkSupply() throws {
-            try Task.checkCancellation()
-            let live = current()
-            guard live.permitsExploration(on: model.identity.hardware),
-                forecast.reference.peakBytes <= live.available / 4
-            else { throw AdmissionFailure.unavailable }
-        }
-        let units = model.identity.hardware.preferences
-        for unit in [Preference.gpu, .ane, .cpu] where units.contains(unit) && unit.rawValue != baseline {
+        for unit in alternatives(for: model) {
             try checkSupply()
             let id = unit.rawValue
             do {
@@ -122,12 +140,48 @@ actor ProgramSearch {
                 else { issues[first.route] = "incompatible composition" }
             }
         }
+        return (targets, issues)
+    }
+
+    /// The caller serializes checks with other cold comparisons. Only a
+    /// classified ABI and synthetic values enter this method.
+    func compare(
+        _ model: any ProgramSource, key: RequestClass, probe: ProgramProbe,
+        forecast: ColdStartEstimate, resources: Resources,
+        current: @escaping @Sendable () -> Resources
+    ) async throws -> ProgramTrial {
+        // Rotated order keeps at most eight sets of results until the
+        // reference completes. Leave room for scratch and live sessions.
+        let required = max(forecast.reference.peakBytes, 2 * probe.workingBytes)
+        guard !comparing, resources.permitsExploration(on: model.identity.hardware),
+            required <= resources.available / 8 else { throw ProbeFailure.unavailable }
+        comparing = true
+        defer { comparing = false }
+        let start = ContinuousClock.now
+        let baseline = model.baseline
+        @Sendable func checkSupply() throws {
+            try Task.checkCancellation()
+            let live = current()
+            guard live.permitsExploration(on: model.identity.hardware),
+                required <= live.available / 8
+            else { throw ProbeFailure.unavailable }
+        }
+        let first = try probe.input(pass: 0)
+        let targets: [String: Target]
+        var issues: [String: String]
+        if let core = model as? CoreWorkload {
+            (targets, issues) = try await singleTargets(core, key: key, forecast: forecast, checkSupply: checkSupply)
+        } else if let family = model as? FamilyWorkload {
+            (targets, issues) = try await family.probeTargets(
+                key, output: probe.response, pool: store, check: checkSupply)
+        } else { throw AdmissionFailure.unavailable }
+        guard targets[baseline] != nil else { throw AdmissionFailure.unavailable }
         let rounds = 4
         var samples = [String: [Double]]()
         let names = targets.keys.sorted()
         for round in 0..<rounds {
             try checkSupply()
-            let input = try probe.input(pass: round)
+            let input = try round == 0 ? first : probe.input(pass: round)
             guard try model.classify(input) == key else { throw AdmissionFailure.unavailable }
             let shift = round % names.count
             let schedule = Array(names.dropFirst(shift)) + Array(names.prefix(shift))
@@ -140,7 +194,8 @@ actor ProgramSearch {
                     let before = ContinuousClock.now
                     let value = try await bound.run(input)
                     let ms = milliseconds(.now - before)
-                    guard !value.isEmpty, ms.isFinite, ms > 0 else { throw AdmissionFailure.unavailable }
+                    guard ProgramResponse(value) == probe.response else { throw ProbeFailure.unknownOutput }
+                    guard ms.isFinite, ms > 0 else { throw AdmissionFailure.unavailable }
                     outputs[id] = value
                     samples[id, default: []].append(ms)
                 } catch is CancellationError { throw CancellationError() } catch {
@@ -150,7 +205,7 @@ actor ProgramSearch {
             }
             guard let truth = outputs[baseline] else { throw AdmissionFailure.unavailable }
             for (id, value) in outputs where id != baseline {
-                if (try? TensorValues.equivalent(value, truth)) != true { issues[id] = "numerical disagreement" }
+                if (try? ProgramResponse.matches(value, truth)) != true { issues[id] = "numerical disagreement" }
             }
         }
         try checkSupply()
@@ -191,6 +246,7 @@ actor ProgramSearch {
         }
         return ProgramTrial(
             reference: baseline, selected: selected, mediansMS: medians, rejected: issues,
-            preparationAndChecksMS: elapsed, minimumUses: uses, rounds: rounds)
+            preparationAndChecksMS: elapsed, minimumUses: uses, rounds: rounds,
+            hasIntegerInputs: probe.hasIntegerInputs, dynamicOutputBytes: probe.dynamicOutputBytes)
     }
 }

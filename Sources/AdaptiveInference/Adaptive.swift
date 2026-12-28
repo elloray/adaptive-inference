@@ -146,6 +146,7 @@ public actor Engine<Model: Workload> {
     private var scheduler: Scheduler
     private let coldRouter: ColdStartRouter?
     nonisolated let openRouting: OpenRouting?
+    nonisolated let programRouting: ProgramRouting?
     private let resources: @Sendable () -> Resources
     private let meter: CumulativeEnergyMeter?
     private let sharedPower: Calibrator.Meter?
@@ -195,9 +196,13 @@ public actor Engine<Model: Workload> {
         {
             coldRouter = ColdStartRouter(source, resources: resources)
             openRouting = source is any TransitionModel ? OpenRouting(resources: resources) : nil
+            if let core = source as? CoreWorkload, let search = core.exploration {
+                programRouting = ProgramRouting(model: core, search: search, goal: goal, resources: resources)
+            } else { programRouting = nil }
         } else {
             coldRouter = nil
             openRouting = nil
+            programRouting = nil
         }
         scheduler = try Scheduler(
             identity: model.identity, baseline: model.baseline,
@@ -435,8 +440,10 @@ public actor Engine<Model: Workload> {
         }
         recordCompletion(decision, for: request)
         if decision.coldStatus != nil {
+            let response = (model as? any ProgramSource)?.exploration == nil ? nil : ProgramResponse.describe(result)
             await coldRouter?.observe(
-                decision, for: request, ms: executionMS, work: work, routingMS: (result as? Generation)?.routingMS ?? 0)
+                decision, for: request, ms: executionMS, work: work,
+                routingMS: (result as? Generation)?.routingMS ?? 0, response: response)
         }
         completedRequest = true
         if let completedReference, decision.route == model.baseline,

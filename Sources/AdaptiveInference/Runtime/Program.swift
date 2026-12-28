@@ -123,6 +123,24 @@ public final class ProgramState: Sendable {
         }
         self.cells = cells
     }
+
+    /// The enclosing ProgramFrame already reserved these resolved buffers.
+    fileprivate init(bound descriptors: [String: NDArrayDescriptor], owner: UUID) throws {
+        self.owner = owner
+        allocation = nil
+        cells = try descriptors.mapValues { try Cell($0) }
+    }
+
+    static func validate(
+        _ state: NDArrayDescriptor, against expected: InferenceValue.Descriptor?
+    ) throws {
+        guard case .ndArray(let port) = expected else { throw AdaptiveError("unsupported state type") }
+        if port == state { return }
+        guard port.hasDynamicShape,
+            try ProgramDimensions.resolve(port, shape: state.shape) == state else {
+            throw AdaptiveError("incompatible state descriptor")
+        }
+    }
 }
 
 public enum ProgramFailure: Error, CustomStringConvertible {
@@ -152,6 +170,8 @@ public actor Program {
     public nonisolated let entryErrors: [String: String]
     public nonisolated let descriptors: [String: InferenceFunctionDescriptor]
     private nonisolated let identity = UUID()
+    /// Present only on handles opened by a store from a verified artifact.
+    nonisolated let artifactDigest: String?
     private let model: AIModel
     private let functions: [String: InferenceFunction]
     private var running = false
@@ -162,7 +182,8 @@ public actor Program {
         try self.init(loaded, preference: preference, required: required)
     }
 
-    init(_ loaded: AIModel, preference: Preference, required: Set<String>) throws {
+    init(_ loaded: AIModel, preference: Preference, required: Set<String>, artifactDigest: String? = nil) throws {
+        self.artifactDigest = artifactDigest
         var entries = [String: InferenceFunction]()
         var errors = [String: String]()
         for name in loaded.functionNames.sorted() {
@@ -189,9 +210,23 @@ public actor Program {
         return try ProgramState.bytes(d)
     }
 
+    nonisolated func owns(_ state: ProgramState) -> Bool { state.owner == identity }
+
     public nonisolated func makeState(for entry: String, budget: MemoryBudget? = nil) throws -> ProgramState {
         guard let d = descriptors[entry] else { throw ProgramFailure.entry(entry) }
         return try ProgramState(d, owner: identity, budget: budget)
+    }
+
+    nonisolated func makeBoundState(
+        for entry: String, descriptors: [String: NDArrayDescriptor]
+    ) throws -> ProgramState {
+        guard let d = self.descriptors[entry], Set(d.stateNames) == Set(descriptors.keys) else {
+            throw AdaptiveError("missing native state")
+        }
+        for (key, state) in descriptors {
+            try ProgramState.validate(state, against: d.stateDescriptor(of: key))
+        }
+        return try ProgramState(bound: descriptors, owner: identity)
     }
 
     nonisolated func validateInputs(
@@ -224,9 +259,7 @@ public actor Program {
             (state == nil || state?.owner == identity) && Set(cells.keys) == Set(d.stateNames),
             "incompatible session")
         for (key, cell) in cells {
-            guard case .ndArray(let expected) = d.stateDescriptor(of: key), expected == cell.descriptor else {
-                throw AdaptiveError("incompatible state descriptor for \(key)")
-            }
+            try ProgramState.validate(cell.descriptor, against: d.stateDescriptor(of: key))
         }
     }
 

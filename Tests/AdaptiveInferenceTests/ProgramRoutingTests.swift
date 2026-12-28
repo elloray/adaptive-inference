@@ -1,0 +1,230 @@
+import CoreAI
+import Foundation
+import Testing
+@testable import AdaptiveInference
+
+@Test(.enabled(if: hasFixtures)) func dynamicFamilyUsesConcreteOutputExtentsAndFiltersWrongFunctions() async throws {
+    let dir = try folder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let handle = try await Adaptive.load(
+        model: fixtures.appending(path: "family"), options: .init(plans: PlanDirectory(dir)))
+    guard case .family(let engine) = handle else { Issue.record("expected a graph family"); return }
+    let model = engine.model
+    let pool = try ProgramStore()
+    #expect(model.exploration != nil)
+    for n in [8, 12] {
+        let shape = [1, n, 7]
+        let x = try NDArray([Float](repeating: 3, count: n * 7), shape)
+        let key = try model.classify(FunctionInput("residual", ["x": x]))
+        let observed = try #require(ProgramResponse(["twice": x]))
+        #expect(throws: ProbeFailure.self) { try model.makeProbe(key, observed: nil) }
+        let probe = try model.makeProbe(key, observed: observed)
+        #expect(probe.dynamicOutputBytes == n * 7 * 4)
+        #expect(try model.classify(probe.input(pass: 0)) == key)
+        let (targets, issues) = try await model.probeTargets(key, output: observed, pool: pool, check: {})
+        #expect(targets["n\(n)"] != nil && targets["reference"] != nil)
+        #expect(issues["missing"] != nil && issues[n == 8 ? "n12" : "n8"] != nil)
+        let bad = try #require(targets["bad-math"])
+        let binding = try bad.bind(model: model, request: key, resources: .current())
+        let generated = try probe.input(pass: 1)
+        let wrong = try await binding.run(generated)
+        let truth = try await model.execute(generated, route: model.baseline)
+        #expect(try !ProgramResponse.matches(wrong, truth))
+        let snapshot = try await model.coldSnapshot(
+            key, scope: .program(observed), resources: .current(), cached: nil)
+        let estimate = try snapshot.rank(resources: .current(), uses: 3)
+        #expect(estimate.reference.boundaryBytes == 2 * n * 7 * 4)
+        for i in 0..<4 {
+            let result = try await handle.call(["x": x])
+            let decision = result.receipt.decision
+            #expect(try result.output.tensor("twice").values(Float.self, shape: shape) ==
+                [Float](repeating: 6, count: n * 7))
+            #expect(["reference", "n\(n)"].contains(decision.route))
+            if i < 3 { #expect(decision.programTrial == nil && decision.route == "reference") }
+            if let trial = decision.programTrial {
+                #expect(trial.dynamicOutputBytes == probe.dynamicOutputBytes)
+                #expect(trial.rejected["missing"] != nil && trial.rejected["bad-math"] != nil)
+                #expect(trial.rejected[n == 8 ? "n12" : "n8"] != nil)
+                #expect(trial.mediansMS["bad-math"] == nil)
+            }
+        }
+    }
+}
+
+@Test(.enabled(if: hasFixtures)) func explicitStateTransfersAreAtomicUnderTheSharedBudget() async throws {
+    let asset = try Artifact.open(fixtures.appending(path: "feedback.aimodel"))
+    let contract = try #require(try asset.resolvedSequence())
+    let store = try ProgramStore()
+    let host = try await store.open(asset, preference: .cpu).program
+    let other = try await store.open(asset, preference: .system).program
+    let pool = try MemoryBudget(bytes: 1 << 20)
+    let stream = try SequenceSession(program: host, contract: contract, stateBudget: pool)
+    let peer = try SequenceSession(program: host, contract: contract, stateBudget: pool)
+    let bridge = try ProgramTransfer(
+        reference: host, candidate: other, contract: contract, budget: pool)
+    #expect(bridge.logicalBytes == 16)
+    let x = try NDArray([Float](repeating: 3, count: 4), [1, 4])
+    try await stream.prefill(["x": x])
+    try await peer.prefill(["x": x])
+    do {
+        let hold = try pool.reserve(pool.remaining)
+        defer { withExtendedLifetime(hold) {} }
+        await #expect(throws: AdmissionFailure.self) {
+            try await stream.transferForProbe(bridge, resources: .current())
+        }
+        #expect(stream.preference == .cpu)
+        #expect(await stream.steps == 0)
+    }
+    for i in 0..<2 {
+        try await stream.transferForProbe(bridge, resources: .current())
+        let owner: Preference = i == 0 ? .system : .cpu
+        #expect(stream.preference == owner && stream.stateCost.owner == .coreAI(owner))
+        #expect(pool.reserved == stream.stateBytes + peer.stateBytes)
+        try await stream.verifyState(against: peer)
+        let result = try await stream.decode(["x": x])
+        #expect(try result.tensor("y").values(Float.self) == [Float](repeating: Float(12 + i * 6), count: 4))
+        _ = try await peer.decode(["x": x])
+        try await stream.verifyState(against: peer)
+    }
+    try await stream.reset()
+    try await peer.reset()
+    #expect(pool.reserved == 0)
+}
+
+@Test(.enabled(if: hasFixtures)) func interactiveRoutingIsSessionScopedAndHonorsExplicitPolicy() async throws {
+    let dir = try folder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let asset = fixtures.appending(path: "feedback.aimodel")
+    let plans = PlanDirectory(dir)
+    let model = try await Adaptive.load(model: asset, goal: .energy, options: .init(plans: plans))
+    let automatic = try model.stream()
+    let x = try NDArray([Float](repeating: 1, count: 4), [1, 4])
+    for turn in 0..<4 {
+        _ = try await automatic.prefill(["x": x])
+        for i in 1...4 {
+            let output = try await automatic.decode(["x": x])
+            #expect(try output.tensor("y").values(Float.self) == [Float](repeating: Float(2 * (1 + i)), count: 4))
+        }
+        let status = try #require(await automatic.programStatus)
+        #expect(status.steps == 4 && status.decision.route == automatic.preference?.rawValue)
+        #expect(status.decision.requested == .energy && status.decision.objective == .performance)
+        #expect(!status.decision.calibrated && status.decision.estimatedMJ == nil)
+        if turn < 3 {
+            #expect(status.comparedSteps == nil && automatic.preference == .system)
+        } else if let trial = status.decision.programTrial {
+            #expect(trial.rounds == 4 && status.comparedSteps == 4)
+        }
+        try await automatic.reset()
+        #expect(await automatic.programStatus == nil)
+    }
+    for options in [
+        LoadOptions(plans: plans, preference: .cpu), LoadOptions(plans: plans, mode: .frozen),
+        LoadOptions(plans: plans, learning: .disabled),
+    ] {
+        let pinned = try await Adaptive.load(model: asset, options: options)
+        let stream = try pinned.stream()
+        _ = try await stream.prefill(["x": x])
+        #expect(await stream.programStatus == nil)
+        #expect(stream.preference == (options.preference ?? .system))
+        try await stream.reset()
+    }
+}
+
+/// Optional asset from the existing gated decoder fixture. Exercise real
+/// state cells without requiring any new model downloads or authoring.
+@Test(.enabled(if: configuration["ADAPTIVE_GATED_MODEL"] != nil))
+func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
+    let path = try #require(configuration["ADAPTIVE_GATED_MODEL"])
+    let asset = try Artifact.open(URL(fileURLWithPath: path))
+    try asset.summary.checkRecurrent(on: .system)
+    let contract = SequenceSession.Contract(limit: 16, native: ["kv"])
+    let rules = ProgramProbes(inputs: ["decode": [
+        "slot": .oneHot(axis: 3, prompt: "x", promptAxis: 3),
+        "mask": .prefixMask(axis: 1, prompt: "x", promptAxis: 3, masked: -10000, appendCurrent: true),
+    ]])
+    let dir = try folder()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try ProgramStore()
+    let handle = try await Adaptive.load(
+        model: asset.url,
+        options: .init(programStore: store, plans: PlanDirectory(dir), programProbes: rules))
+    guard case .graph(let engine) = handle else { Issue.record("expected an asset"); return }
+    let reference = try engine.model.stateOwner()
+    let candidate = try await store.open(asset, preference: .cpu).program
+    guard case .ndArray(let x) = reference.descriptors["prefill"]?.inputDescriptor(of: "x"),
+        case .ndArray(let kv) = reference.descriptors["prefill"]?.stateDescriptor(of: "kv"),
+        x.shape.count == 4, kv.shape.count == 4 else {
+        Issue.record("expected a gated decoder")
+        return
+    }
+    let capacity = kv.shape[3]
+    let step = [4, 1, capacity + 1, 1, 5, 1, 1, 1, capacity, 5, 1, 768, 1, 1]
+    let request = RequestClass(
+        NativeSequence.phase, shape: [5] + x.shape + step + step + step, expectedSteps: 3)
+    let input = try ProgramProbe(model: engine.model, key: request, sequence: contract).input(pass: 0)
+    let pool = engine.model.stateBudget
+    let a = try SequenceSession(program: reference, contract: contract, stateBudget: pool)
+    let b = try SequenceSession(program: reference, contract: contract, stateBudget: pool)
+    let transfer = try ProgramTransfer(
+        reference: reference, candidate: candidate, contract: contract, budget: pool)
+    let raw = try handle.nativeSession(startingAt: "prefill")
+    let inferred = try handle.stream()
+    let prompt = try SequenceBindings.read(input, ["x"], "prefill/")
+    try await a.prefill(prompt)
+    try await b.prefill(prompt)
+    _ = try await raw.call(FunctionInput("prefill", prompt))
+    _ = try await inferred.prefill(prompt)
+    #expect(await inferred.stateCost?.stateBytes == raw.stateBytes)
+    await #expect(throws: AdaptiveError.self) { try await inferred.prefill([:]) }
+    for i in 0..<3 {
+        let token = try SequenceBindings.read(input, ["mask", "slot", "x"], "decode/\(i)/")
+        if i > 0 {
+            try await b.transferForProbe(transfer, resources: .current())
+            try await a.verifyState(against: b)
+        }
+        let expected = try await a.decode(token)
+        let actual = try await b.decode(token)
+        let third = try await raw.call(FunctionInput("decode", token))
+        let fourth = try await inferred.decode(token)
+        #expect(try ProgramResponse.matches(actual, expected))
+        #expect(try ProgramResponse.matches(third, expected))
+        #expect(try ProgramResponse.matches(fourth, expected))
+        try await a.verifyState(against: b)
+    }
+    #expect(await raw.calls == 4)
+    #expect(await raw.status?.steps == 3)
+    #expect(await inferred.programStatus?.steps == 3)
+    try await inferred.reset()
+    try await raw.reset()
+    try await a.reset()
+    try await b.reset()
+    #expect(pool.reserved == 0)
+}
+
+@Test(.enabled(if: hasFixtures)) func dynamicFeedbackRejectsAnUnboundedOrChangingSlot() async throws {
+    let asset = try Artifact.open(fixtures.appending(path: "family/dynamic.aimodel"))
+    let store = try ProgramStore()
+    let program = try await store.open(asset, preference: .cpu).program
+    let alternate = try await store.open(asset, preference: .system).program
+    let pool = try MemoryBudget(bytes: 1 << 20)
+    let unbounded = SequenceSession.Contract(
+        prefill: "add", decode: "add", limit: 3, links: ["x": "twice"])
+    #expect(throws: AdaptiveError.self) { try SequenceSession(program: program, contract: unbounded) }
+    let contract = SequenceSession.Contract(
+        prefill: "add", decode: "add", limit: 3, links: ["x": "twice"], stateShapes: ["x": [1, 8, 7]])
+    let stream = try SequenceSession(program: program, contract: contract, stateBudget: pool)
+    let link = try ProgramTransfer(reference: program, candidate: alternate, contract: contract, budget: pool)
+    #expect(link.logicalBytes == 8 * 7 * 4)
+    let input = try NDArray([Float](repeating: 1, count: 56), [1, 8, 7])
+    let wrong = try NDArray([Float](repeating: 1, count: 84), [1, 12, 7])
+    try await stream.prefill(["x": input])
+    await #expect(throws: AdaptiveError.self) { try await stream.prefill(["x": wrong]) }
+    #expect(await stream.steps == 0)
+    #expect(pool.reserved == stream.stateBytes)
+    try await stream.transferForProbe(link, resources: .current())
+    _ = try await stream.decode([:])
+    let state = await stream.explicitState
+    #expect(try state.tensor("x").values(Float.self) == [Float](repeating: 4, count: 56))
+    try await stream.reset()
+    #expect(pool.reserved == 0)
+}

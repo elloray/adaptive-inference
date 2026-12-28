@@ -1,0 +1,157 @@
+import CoreAI
+import Foundation
+
+/// Shared policy and bounded feedback. Actual state never enters the
+/// history, the comparison actor or a model-wide cache.
+struct ProgramRouting: Sendable {
+    let model: CoreWorkload
+    let search: ProgramSearch
+    let goal: Goal
+    let resources: @Sendable () -> Resources
+    let history = ProgramHistory()
+
+    func start(
+        reference: ProgramPlacement, contract: SequenceSession.Contract, input: [String: NDArray],
+        rawNative: Bool = false
+    ) async throws -> (placement: ProgramPlacement, trace: ProgramTrace?) {
+        guard let shape = ProgramStepShape.dimensions(input) else { return (reference, nil) }
+        var active = contract
+        if rawNative, let entry = history.successor(
+            first: contract.prefill, prompt: shape, native: contract.native, stateShapes: contract.stateShapes)
+        {
+            active = .init(
+                prefill: contract.prefill, decode: entry, limit: contract.limit,
+                native: contract.native, stateShapes: contract.stateShapes)
+        }
+        let key = ProgramStreamKey(contract: active, prompt: shape)
+        var record = history.read(key)
+        func opening(_ status: ColdStartStatus, _ reason: String, on owner: ProgramPlacement? = nil)
+            -> (ProgramPlacement, ProgramTrace?)
+        {
+            let chosen = owner ?? reference
+            return (chosen, ProgramTrace(
+                key: key, plan: record?.plan, initial: chosen.preference, goal: goal,
+                reason: reason, status: status))
+        }
+        if let message = record?.declined { return opening(.declined, message) }
+        guard resources().permitsExploration(on: model.identity.hardware) else {
+            return opening(.constrained, "power or pressure prevents a preference change")
+        }
+        if let frames = record?.probeFrames {
+            do {
+                let plan = try await search.compareStream(
+                    model, key: key, frames: frames, stateBytes: reference.bytes, current: resources)
+                try Task.checkCancellation()
+                history.publish(plan, for: key)
+                record = history.read(key)
+            } catch is CancellationError { throw CancellationError() }
+            catch ProbeFailure.unavailable {
+                return opening(.constrained, "comparison busy or temporarily constrained")
+            } catch {
+                try Task.checkCancellation()
+                let reason = (error as? ProbeFailure)?.rawValue ?? "no safe program comparison for this stream"
+                history.decline(key, reason: reason)
+                return opening(.declined, reason)
+            }
+        }
+        guard let entry = record, entry.declined == nil, let plan = entry.plan else {
+            return opening(.awaitingReuse, "reference until three comparable continuations complete")
+        }
+        guard let candidate = plan.fresh, let minimum = plan.trial.minimumUses else {
+            return opening(.reference, "no stable whole-stream advantage")
+        }
+        guard entry.lengths.projectedUses(after: 0) >= minimum,
+            let steps = entry.lengths.remaining(after: 0), steps >= plan.steps else {
+            return opening(.awaitingReuse, "completed work does not yet cover comparison and startup")
+        }
+        let live = resources()
+        guard live.permitsExploration(on: model.identity.hardware),
+            candidate.bytes <= model.stateBudget.remaining, candidate.bytes <= live.available / 4 else {
+            return opening(.constrained, "insufficient headroom for alternate program")
+        }
+        return opening(.admitted, "whole stream passed generated comparisons and reuse gate", on: candidate)
+    }
+
+    /// The budget is shared across actors. A competing prefill can use the
+    /// available space between selection and reservation. Retry only the
+    /// allocation, before any application input has been submitted.
+    static func allocate(
+        _ selected: ProgramPlacement?, reference: ProgramPlacement, first: String,
+        budget: MemoryBudget?, trace: inout ProgramTrace?
+    ) throws -> ProgramFrame {
+        if let selected, selected.owner !== reference.owner {
+            do {
+                return try ProgramFrame(selected, first: first, budget: budget)
+            } catch AdmissionFailure.insufficientMemory {
+                try Task.checkCancellation()
+                trace?.initial = reference.preference
+                trace?.status = .constrained
+                trace?.reason = "alternate reservation lost headroom before submission"
+            }
+        }
+        return try ProgramFrame(reference, first: first, budget: budget)
+    }
+
+    /// Called only between completed operations, before binding the next
+    /// user's tensors. Failed copies leave the source authoritative.
+    func reconsider(
+        _ frame: ProgramFrame, trace: inout ProgramTrace, entry: String, shape: [Int]?,
+        rawNative: Bool = false
+    ) throws -> ProgramFrame {
+        if entry != trace.key.contract.decode {
+            if rawNative && trace.steps == 0 && trace.plan == nil {
+                let c = trace.key.contract
+                let actual = SequenceSession.Contract(
+                    prefill: c.prefill, decode: entry, limit: c.limit, native: c.native, stateShapes: c.stateShapes)
+                trace.key = ProgramStreamKey(contract: actual, prompt: trace.key.prompt)
+            } else { trace.compatible = false }
+        }
+        let done = trace.steps
+        guard trace.compatible, let plan = trace.plan, let link = plan.bridge, let rates = plan.rates,
+            trace.status != .constrained, trace.status != .declined,
+            !trace.progress.stopped, done >= trace.progress.nextCheck, trace.progress.moves < 2 else { return frame }
+        trace.progress.nextCheck = done + min(32, max(3, done / 2))
+        guard plan.frames[min(done + 1, plan.steps)].input == shape else {
+            if done < plan.steps { trace.compatible = false }
+            trace.progress.stopped = true
+            return frame
+        }
+        let outbound = frame.owner === link.reference
+        guard outbound || frame.owner === link.candidate,
+            let evidence = history.read(trace.key), !outbound || evidence.declined == nil,
+            let likely = evidence.lengths.remaining(after: done, nextRequested: true),
+            var offer = rates.offer(
+                toDevice: outbound, host: link.reference.preference.rawValue, recent: trace.progress.recent,
+                remaining: min(likely, trace.key.contract.limit - done), bytes: link.logicalBytes,
+                uses: evidence.lengths.projectedUses(after: done),
+                observedMS: outbound ? evidence.uploadMS : evidence.downloadMS)
+        else { return frame }
+        offer.afterSteps = done
+        trace.progress.last = offer
+        let live = resources()
+        guard offer.profitable, live.permitsExploration(on: model.identity.hardware) else { return frame }
+        do {
+            let tick = ContinuousClock.now
+            let moved = try link.move(frame, resources: live)
+            try Task.checkCancellation()
+            trace.progress.moved(offer, ms: milliseconds(.now - tick), after: done)
+            trace.progress.stopped = !outbound
+            trace.reason = offer.reason
+            trace.status = outbound ? .admitted : .reference
+            return moved
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            try Task.checkCancellation()
+            trace.progress.stopped = true
+            trace.reason = "state transfer declined before submission"
+            if !(error is AdmissionFailure) { history.decline(trace.key, reason: trace.reason) }
+            return frame
+        }
+    }
+
+    func failed(_ trace: ProgramTrace?, error: any Error) {
+        guard let trace, !(error is CancellationError),
+            trace.initial.rawValue != model.baseline || trace.progress.moves > 0 else { return }
+        history.decline(trace.key, reason: "alternate program failed during execution")
+    }
+}

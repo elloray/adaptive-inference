@@ -1,0 +1,293 @@
+import CoreAI
+import Foundation
+
+/// Only synthesized frames enter this harness. Each pass allocates private
+/// state and exercises the same prefill/decode code as an application stream.
+private struct SequenceProbe: Sendable {
+    let contract: SequenceSession.Contract
+    let prompt: [String: NDArray]
+    let tokens: [[String: NDArray]]
+
+    init(_ input: FunctionInput, contract: SequenceSession.Contract, program: Program, steps: Int) throws {
+        guard let a = program.descriptors[contract.prefill], let b = program.descriptors[contract.decode] else {
+            throw AdmissionFailure.unavailable
+        }
+        self.contract = contract
+        prompt = try SequenceBindings.read(input, a.inputNames.filter { !contract.zeroed.contains($0) }, "prefill/")
+        let owned = Set(contract.links.keys).union(contract.retained.keys)
+        let names = b.inputNames.filter { !owned.contains($0) }
+        tokens = try (0..<steps).map { try SequenceBindings.read(input, names, "decode/\($0)/") }
+    }
+
+    struct Sample {
+        let promptMS, decodeMS: Double
+        var total: Double { promptMS + decodeMS }
+    }
+
+    func measure(
+        _ program: Program, budget: MemoryBudget, check: @Sendable () throws -> Void
+    ) async throws -> (Sample, [String: NDArray]) {
+        try check()
+        let stream = try SequenceSession(program: program, contract: contract, stateBudget: budget)
+        let tick = ContinuousClock.now
+        let first = try await stream.prefill(prompt)
+        let prefillMS = milliseconds(.now - tick)
+        var outputs = [String: NDArray]()
+        for (name, tensor) in first { outputs["prefill/" + name] = tensor }
+        var stepsMS = 0.0
+        for (index, token) in tokens.enumerated() {
+            try check()
+            let step = ContinuousClock.now
+            let values = try await stream.decode(token)
+            stepsMS += milliseconds(.now - step)
+            for (name, tensor) in values { outputs["decode/\(index)/" + name] = tensor }
+        }
+        return (Sample(promptMS: prefillMS, decodeMS: stepsMS), outputs)
+    }
+
+    struct Handoff: Sendable {
+        var up = 0.0, down = 0.0
+        var firstUp = 0.0, firstDown = 0.0
+
+        mutating func record(_ sample: Self) {
+            up = max(up, sample.up)
+            down = max(down, sample.down)
+            firstUp = max(firstUp, sample.firstUp)
+            firstDown = max(firstDown, sample.firstDown)
+        }
+    }
+
+    /// Recheck the winning whole stream in lockstep. A private update
+    /// may diverge before any public output does. A handoff needs another,
+    /// separate comparison that actually changes owner in both directions.
+    func verify(
+        reference: Program, startingOn owner: Program, budget: MemoryBudget,
+        transfer: ProgramTransfer? = nil, current: @Sendable () -> Resources,
+        check: @Sendable () throws -> Void
+    ) async throws -> Handoff {
+        if let transfer {
+            guard tokens.count >= 3, owner === reference, transfer.reference === owner,
+                transfer.budget === budget else { throw AdmissionFailure.unavailable }
+        }
+        let control = try SequenceSession(program: reference, contract: contract, stateBudget: budget)
+        let switched = try SequenceSession(program: owner, contract: contract, stateBudget: budget)
+        try check()
+        let expected = try await control.prefill(prompt)
+        let actual = try await switched.prefill(prompt)
+        guard try ProgramResponse.matches(actual, expected) else { throw AdmissionFailure.unavailable }
+        try await switched.verifyState(against: control)
+        var sample = Handoff()
+        for (i, token) in tokens.enumerated() {
+            try check()
+            if let bridge = transfer, i == 1 || i == tokens.count - 1 {
+                let start = ContinuousClock.now
+                try await switched.transferForProbe(bridge, resources: current())
+                let elapsed = milliseconds(.now - start)
+                if i == 1 { sample.up = elapsed } else { sample.down = elapsed }
+                try await switched.verifyState(against: control)
+            }
+            let reference = try await control.decode(token)
+            let start = ContinuousClock.now
+            let result = try await switched.decode(token)
+            let elapsed = milliseconds(.now - start)
+            if transfer != nil {
+                if i == 1 { sample.firstUp = elapsed }
+                if i == tokens.count - 1 { sample.firstDown = elapsed }
+            }
+            guard try ProgramResponse.matches(result, reference) else {
+                throw AdaptiveError("preference change altered a public result")
+            }
+            try await switched.verifyState(against: control)
+        }
+        if transfer != nil && (sample.up <= 0 || sample.down <= 0 || sample.firstUp <= 0 || sample.firstDown <= 0) {
+            throw AdmissionFailure.unavailable
+        }
+        return sample
+    }
+}
+
+extension ProgramSearch {
+    /// Raw native sessions can call other entries with the same state ABI.
+    /// Require the alternate to preserve the entire callable interface.
+    private func compatible(_ program: Program, with reference: Program) -> Bool {
+        for (name, a) in reference.descriptors {
+            guard let b = program.descriptors[name], Set(a.inputNames) == Set(b.inputNames),
+                Set(a.outputNames) == Set(b.outputNames), Set(a.stateNames) == Set(b.stateNames) else { return false }
+            func same(_ lhs: InferenceValue.Descriptor?, _ rhs: InferenceValue.Descriptor?) -> Bool {
+                guard case .ndArray(let x) = lhs, case .ndArray(let y) = rhs else { return false }
+                return x.shape == y.shape && x.scalarType == y.scalarType
+            }
+            for key in a.inputNames where !same(a.inputDescriptor(of: key), b.inputDescriptor(of: key)) { return false }
+            for key in a.outputNames where !same(a.outputDescriptor(of: key), b.outputDescriptor(of: key)) { return false }
+            for key in a.stateNames {
+                guard case .ndArray(let x) = a.stateDescriptor(of: key),
+                    case .ndArray(let y) = b.stateDescriptor(of: key),
+                    x == y || ProgramTransfer.canCopy(x, y) else { return false }
+            }
+        }
+        return true
+    }
+
+    func compareStream(
+        _ model: CoreWorkload, key: ProgramStreamKey, frames: [ProgramStepShape],
+        stateBytes: Int, current: @escaping @Sendable () -> Resources
+    ) async throws -> ProgramStreamPlan {
+        guard !comparing else { throw ProbeFailure.unavailable }
+        guard streamChecks < 4, frames.count >= 2 else { throw AdmissionFailure.unavailable }
+        let start = ContinuousClock.now
+        let (request, response) = try ProgramStepShape.request(frames)
+        let probe = try ProgramProbe(model: model, key: request, observed: response, sequence: key.contract)
+        let steps = request.expectedSteps
+        let reference = try model.stateOwner()
+        let hardware = model.identity.hardware, budget = model.stateBudget
+        @Sendable func check() throws {
+            try Task.checkCancellation()
+            let live = current()
+            guard live.permitsExploration(on: hardware),
+                max(probe.workingBytes, stateBytes) <= live.available / 8 else { throw ProbeFailure.unavailable }
+        }
+        guard stateBytes <= budget.remaining else { throw ProbeFailure.unavailable }
+        try check()
+        comparing = true
+        streamChecks += 1
+        defer { comparing = false }
+        let baseline = reference.preference
+        let first = try probe.input(pass: 0)
+        let base = try SequenceSession(program: reference, contract: key.contract).base
+        guard base.bytes == stateBytes else { throw AdmissionFailure.unavailable }
+        var placements = [baseline: base]
+        var issues = [String: String]()
+        for unit in alternatives(for: model) {
+            try check()
+            do {
+                try asset.summary.checkRecurrent(on: unit)
+                let pair = try await store.open(asset, preference: unit)
+                let stream = try SequenceSession(program: pair.program, contract: key.contract)
+                guard stream.stateBytes <= budget.remaining, stream.stateBytes <= current().available / 8,
+                    compatible(pair.program, with: reference) else {
+                    throw AdmissionFailure.unavailable
+                }
+                placements[unit] = stream.base
+            } catch is CancellationError { throw CancellationError() } catch {
+                issues[unit.rawValue] = "specialization or session ABI unavailable"
+            }
+        }
+        let programs = placements.mapValues(\.owner)
+        let order = programs.keys.sorted { $0.rawValue < $1.rawValue }
+        let rounds = 4
+        var samples = [Preference: [SequenceProbe.Sample]]()
+        for round in 0..<rounds {
+            try check()
+            let sequence = try SequenceProbe(
+                round == 0 ? first : probe.input(pass: round),
+                contract: key.contract, program: reference, steps: steps)
+            var values = [Preference: [String: NDArray]]()
+            let offset = round % order.count
+            for unit in Array(order.dropFirst(offset)) + Array(order.prefix(offset)) where issues[unit.rawValue] == nil {
+                guard let program = programs[unit] else { continue }
+                do {
+                    let (sample, result) = try await sequence.measure(program, budget: budget, check: check)
+                    guard ProgramResponse(result) == response else { throw ProbeFailure.unknownOutput }
+                    values[unit] = result
+                    samples[unit, default: []].append(sample)
+                } catch is CancellationError { throw CancellationError() }
+                catch ProbeFailure.unavailable { throw ProbeFailure.unavailable }
+                catch {
+                    if unit == baseline { throw error }
+                    issues[unit.rawValue] = "invalid stage or output extent"
+                }
+            }
+            guard let truth = values[baseline] else { throw AdmissionFailure.unavailable }
+            for (unit, result) in values where unit != baseline {
+                if (try? ProgramResponse.matches(result, truth)) != true {
+                    issues[unit.rawValue] = "a step disagreed with the reference"
+                }
+            }
+        }
+        try check()
+        let valid = order.filter { issues[$0.rawValue] == nil && samples[$0]?.count == rounds }
+        func times(_ unit: Preference, decode: Bool) -> [Double] {
+            (samples[unit] ?? []).map { decode ? $0.decodeMS / Double(steps) : $0.total }
+        }
+        func best(decode: Bool) -> Preference? {
+            let control = times(baseline, decode: decode)
+            return valid.filter { $0 != baseline && ProgramTrial.beats(times($0, decode: decode), control) }
+                .min { median(times($0, decode: decode)) < median(times($1, decode: decode)) }
+        }
+        let totals = Dictionary(uniqueKeysWithValues: valid.map { ($0.rawValue, median(times($0, decode: false))) })
+        let comparisonLimit = min(512 << 20, current().available / 3) / (steps + 2)
+        var winner = best(decode: false)
+        if let unit = winner, let candidate = programs[unit] {
+            do {
+                guard let placement = placements[unit],
+                    max(placement.bytes, stateBytes) <= comparisonLimit,
+                    placement.bytes <= budget.remaining - stateBytes else {
+                    throw AdmissionFailure.insufficientMemory
+                }
+                let input = try SequenceProbe(
+                    probe.input(pass: rounds), contract: key.contract, program: reference, steps: steps)
+                _ = try await input.verify(
+                    reference: reference, startingOn: candidate, budget: budget, current: current, check: check)
+            } catch is CancellationError { throw CancellationError() }
+            catch ProbeFailure.unavailable { throw ProbeFailure.unavailable }
+            catch AdmissionFailure.insufficientMemory {
+                issues[unit.rawValue + "/whole"] = "insufficient headroom to verify private state"
+                winner = nil
+            } catch {
+                issues[unit.rawValue] = "whole stream failed independent state or output checks"
+                winner = nil
+            }
+        }
+        var link: ProgramTransfer?
+        var measured: SequenceProbe.Handoff?
+        // A whole-session win does not authorize moving live state. Even
+        // a slow starter can qualify as a faster continuation specialist.
+        if let next = best(decode: true) ?? winner, let candidate = programs[next],
+            let target = placements[next], issues[next.rawValue] == nil, steps >= 3,
+            max(target.bytes, stateBytes) <= comparisonLimit, stateBytes <= budget.remaining / 2,
+            target.bytes <= budget.remaining - 2 * stateBytes {
+            do {
+                let bridge = try ProgramTransfer(
+                    reference: reference, candidate: candidate, contract: key.contract,
+                    budget: budget)
+                var worst = SequenceProbe.Handoff()
+                for pass in (rounds + 1)...(rounds + 2) {
+                    let input = try SequenceProbe(
+                        probe.input(pass: pass), contract: key.contract, program: reference, steps: steps)
+                    let sample = try await input.verify(
+                        reference: reference, startingOn: reference, budget: budget,
+                        transfer: bridge, current: current, check: check)
+                    worst.record(sample)
+                }
+                link = bridge
+                measured = worst
+            } catch is CancellationError { throw CancellationError() }
+            catch ProbeFailure.unavailable { throw ProbeFailure.unavailable }
+            catch { issues[next.rawValue + "/transfer"] = "state not portable or round trip failed" }
+        }
+        try check()
+        let elapsed = milliseconds(.now - start)
+        let prices: TransitionRates?
+        if let link, let measured {
+            prices = TransitionRates(
+                route: link.candidate.preference.rawValue, hostMS: median(times(baseline, decode: true)),
+                deviceMS: median(times(link.candidate.preference, decode: true)),
+                uploadMS: measured.up, downloadMS: measured.down,
+                uploadBytes: link.logicalBytes, downloadBytes: link.logicalBytes, qualificationMS: elapsed,
+                firstUploadStepMS: measured.firstUp, firstDownloadStepMS: measured.firstDown)
+        } else { prices = nil }
+        var fresh: ProgramPlacement?, minimum: Int?
+        if let winner, let control = totals[baseline.rawValue], let cost = totals[winner.rawValue], cost < control {
+            let threshold = elapsed / (control - cost)
+            if threshold.isFinite && threshold < 4096 {
+                fresh = placements[winner]
+                minimum = max(3, Int(threshold) + 1)
+            }
+        }
+        let trial = ProgramTrial(
+            reference: baseline.rawValue, selected: fresh?.preference.rawValue, mediansMS: totals, rejected: issues,
+            preparationAndChecksMS: elapsed, minimumUses: minimum, rounds: rounds,
+            hasIntegerInputs: probe.hasIntegerInputs, dynamicOutputBytes: probe.dynamicOutputBytes)
+        return ProgramStreamPlan(trial: trial, frames: frames, fresh: fresh, bridge: link, rates: prices)
+    }
+}

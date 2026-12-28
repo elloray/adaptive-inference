@@ -4,7 +4,9 @@ import CoreAI
 /// An optional transport for small graph requests and calibration fixtures.
 /// Applications that already have NDArrays can call FunctionInput directly.
 public struct TensorValues: Codable, Sendable {
-    public enum DType: String, Sendable, Codable { case float32, float16, int32, int64, uint16 }
+    public enum DType: String, Sendable, Codable {
+        case float32, float16, int8, int16, int32, int64, uint8, uint16, uint32, uint64
+    }
     public let shape: [Int]
     public let dtype: DType
     public let values: [Double]
@@ -20,37 +22,52 @@ public struct TensorValues: Codable, Sendable {
         let n = try product(shape)
         try require(n == values.count && values.allSatisfy(\.isFinite), "invalid tensor data")
         // JSON transport represents numbers as Double. Never silently round
-        // Int64 tensor values outside the consecutive safe-integer interval.
-        if dtype == .int64 {
+        // large integers outside the consecutive safe-integer interval.
+        if dtype == .int64 || dtype == .uint64 {
             try require(
-                values.allSatisfy { abs($0) < 9_007_199_254_740_992 && Int64(exactly: $0) != nil },
-                "int64 tensor outside the exact JSON range")
+                values.allSatisfy {
+                    abs($0) < 9_007_199_254_740_992 && Int64(exactly: $0) != nil
+                        && (dtype != .uint64 || $0 >= 0)
+                }, "64-bit integer outside the exact JSON range")
         }
     }
 
     public init(_ tensor: NDArray) throws {
+        let shape = tensor.shape
         switch tensor.scalarType {
         case .float32:
-            try self.init(
-                shape: tensor.shape, dtype: .float32, values: tensor.values(Float.self).map(Double.init))
+            try self.init(shape: shape, dtype: .float32, values: tensor.values(Float.self).map(Double.init))
         case .float16:
-            try self.init(
-                shape: tensor.shape, dtype: .float16, values: tensor.values(Float16.self).map(Double.init))
+            try self.init(shape: shape, dtype: .float16, values: tensor.values(Float16.self).map(Double.init))
+        case .int8:
+            try self.init(shape: shape, dtype: .int8, values: tensor.values(Int8.self).map(Double.init))
+        case .int16:
+            try self.init(shape: shape, dtype: .int16, values: tensor.values(Int16.self).map(Double.init))
         case .int32:
-            try self.init(
-                shape: tensor.shape, dtype: .int32, values: tensor.values(Int32.self).map(Double.init))
+            try self.init(shape: shape, dtype: .int32, values: tensor.values(Int32.self).map(Double.init))
         case .int64:
-            try self.init(
-                shape: tensor.shape, dtype: .int64, values: tensor.values(Int64.self).map(Double.init))
+            try self.init(shape: shape, dtype: .int64, values: tensor.values(Int64.self).map(Double.init))
+        case .uint8:
+            try self.init(shape: shape, dtype: .uint8, values: tensor.values(UInt8.self).map(Double.init))
         case .uint16:
-            try self.init(
-                shape: tensor.shape, dtype: .uint16, values: tensor.values(UInt16.self).map(Double.init))
+            try self.init(shape: shape, dtype: .uint16, values: tensor.values(UInt16.self).map(Double.init))
+        case .uint32:
+            try self.init(shape: shape, dtype: .uint32, values: tensor.values(UInt32.self).map(Double.init))
+        case .uint64:
+            try self.init(shape: shape, dtype: .uint64, values: tensor.values(UInt64.self).map(Double.init))
         default: throw AdaptiveError("unsupported transport data type")
         }
     }
 
     public func materialize() throws -> NDArray {
         try validate()
+        func integers<T: FixedWidthInteger & Scalar>(_ type: T.Type) throws -> NDArray {
+            let exact = try values.map { v -> T in
+                guard let i = T(exactly: v) else { throw AdaptiveError("invalid \(dtype.rawValue)") }
+                return i
+            }
+            return try NDArray(exact, shape)
+        }
         switch dtype {
         case .float32:
             let x = values.map(Float.init)
@@ -60,20 +77,14 @@ public struct TensorValues: Codable, Sendable {
             let x = values.map(Float16.init)
             try require(x.allSatisfy(\.isFinite), "float16 input overflow")
             return try NDArray(x, shape)
-        case .int32:
-            return try NDArray(
-                values.map { v -> Int32 in
-                    guard let i = Int32(exactly: v) else { throw AdaptiveError("invalid int32") }
-                    return i
-                }, shape)
-        case .int64:
-            return try NDArray(values.map { Int64($0) }, shape)
-        case .uint16:
-            return try NDArray(
-                values.map { v -> UInt16 in
-                    guard let i = UInt16(exactly: v) else { throw AdaptiveError("invalid uint16") }
-                    return i
-                }, shape)
+        case .int8: return try integers(Int8.self)
+        case .int16: return try integers(Int16.self)
+        case .int32: return try integers(Int32.self)
+        case .int64: return try integers(Int64.self)
+        case .uint8: return try integers(UInt8.self)
+        case .uint16: return try integers(UInt16.self)
+        case .uint32: return try integers(UInt32.self)
+        case .uint64: return try integers(UInt64.self)
         }
     }
 
@@ -81,22 +92,7 @@ public struct TensorValues: Codable, Sendable {
         _ output: [String: NDArray], _ reference: [String: NDArray],
         tolerance: Double = 0.005
     ) throws -> Bool {
-        guard output.keys == reference.keys, tolerance > 0, tolerance.isFinite else { return false }
-        for (key, tensor) in output {
-            let a = try Self(tensor), b = try Self(reference.tensor(key))
-            guard a.shape == b.shape, a.dtype == b.dtype else { return false }
-            if a.dtype == .int32 || a.dtype == .int64 || a.dtype == .uint16 {
-                if a.values != b.values { return false }
-                continue
-            }
-            var sum = 0.0, residual = 0.0
-            for (x, y) in zip(a.values, b.values) {
-                sum += y * y
-                residual += (x - y) * (x - y)
-            }
-            if !(sqrt(residual) / max(sqrt(sum), 1e-12) < tolerance) { return false }
-        }
-        return true
+        try ProgramResponse.matches(output, reference, tolerance: tolerance)
     }
 }
 
