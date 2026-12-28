@@ -711,6 +711,23 @@ prefill and `Route.decodeStages` gives the continuation override, if any.
 The scheduler compares the complete request with uniform alternatives.
 A candidate is never assembled from the winners of separate phase timings.
 
+When an actual edge connects a generated Core ML block and a compatible
+Metal sequence kernel, `+metal-strided` is also considered alongside
+`+metal`. The [layout policy](../Sources/AdaptiveInference/State/SequenceLayout.swift)
+can consume Q, K and V in different orders and target the order needed by
+the next region. Attention reads older rows from private state and current
+rows from the supplied views. A separate append writes canonical KV rows
+once, after attention. Window wraparound, grouped heads and the absolute
+position use the same indexing as the row path. Rotary kernels, causal
+convolution, running sums and supported binary operations also accept
+strided activations. A row-only reader can veto a change to the writer.
+
+The cost model charges the saved transpose separately from the extra
+strided accesses. `stridedKernelBytes` is a structural estimate that counts
+repeated logical reads. It cannot predict cache hits or bandwidth. A
+`prefill-` route disables those layout overrides during the continuation.
+No mutable state buffer is exposed as an external activation.
+
 An activation has a completed producer and lazily materialized views.
 [Shared Metal storage](https://developer.apple.com/documentation/metal/mtlstoragemode/shared)
 backs MPSGraph in either order and Core ML in channel-major order. The first

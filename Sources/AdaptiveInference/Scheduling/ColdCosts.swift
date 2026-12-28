@@ -41,6 +41,9 @@ public struct ColdStartEstimate: Codable, Sendable {
         /// still waits for its producer. Runtime backings can be declined.
         public internal(set) var directHandoffBytes, reorderedHandoffBytes: Int?
         public internal(set) var hostLayoutBytes, layoutSubmissions: Int?
+        /// Logical exposure to strided Metal reads/writes. Repeated accesses
+        /// can exceed activation size. No inference of physical memory traffic.
+        public internal(set) var stridedKernelBytes: Double?
     }
 
     public let expectedUses: Int
@@ -85,6 +88,7 @@ struct ColdCosts: Sendable {
         var metal = false, ane = false
         var state: ColdStartEstimate.StateCost?
         var switches = 0
+        var strided = 0.0
         var directHandoff = 0, reorderedHandoff = 0, hostLayout = 0, layoutSubmissions = 0
 
         mutating func account(_ views: ColdViews, runs: Int = 1) {
@@ -125,7 +129,8 @@ struct ColdCosts: Sendable {
             // Packing into or out of a host boundary is one pass. A
             // separate transpose pays for a read, write and submission.
             let layoutCost = Double(layout - hostLayout) + 0.5 * Double(hostLayout)
-            let transfer = overhead + switchCost + (Double(boundary) + Double(weights)) * 0.5 + layoutCost
+            let indexing = strided / Double(MemoryLayout<Float>.stride) * 0.25
+            let transfer = overhead + switchCost + (Double(boundary) + Double(weights)) * 0.5 + layoutCost + indexing
             let share = build / Double(uses)
             let total = host + device + transfer + share
             let upper = host + (ane ? 1.65 : 1.35) * device + 1.5 * transfer + 2 * share
@@ -139,7 +144,8 @@ struct ColdCosts: Sendable {
                 directHandoffBytes: boundaryOnly ? nil : directHandoff,
                 reorderedHandoffBytes: boundaryOnly ? nil : reorderedHandoff,
                 hostLayoutBytes: boundaryOnly ? nil : hostLayout,
-                layoutSubmissions: boundaryOnly ? nil : layoutSubmissions)
+                layoutSubmissions: boundaryOnly ? nil : layoutSubmissions,
+                stridedKernelBytes: boundaryOnly ? nil : strided)
         }
     }
 

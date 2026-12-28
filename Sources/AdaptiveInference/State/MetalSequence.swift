@@ -87,15 +87,26 @@ struct MetalSequence: Sendable {
 
     func apply(
         _ kernel: TensorProgram.Step.Kernel, inputs: [ResidentTensor], state: (any MTLBuffer)?,
-        start: Int, capacity: Int, batch work: SequenceBatch
+        start: Int, capacity: Int, batch work: SequenceBatch, outputOrder: ResidentTensor.Order = .rows
     ) throws -> ResidentTensor {
         guard let x = inputs.first, start >= 0, start <= capacity, x.rows <= capacity - start,
             capacity <= Int(UInt32.max),
             inputs.allSatisfy({
-                $0.order == .rows && $0.rows == x.rows && $0.buffer.device === metal.device
+                $0.rows == x.rows && $0.buffer.device === metal.device
                     && $0.bytes / 4 <= Int(UInt32.max)
             })
         else { throw AdaptiveError("invalid Metal sequence inputs") }
+        // Bits 0...2 describe each activation input. Bit 3 describes the
+        // new output. Histories and immutable parameters are never strided.
+        var orders: UInt32 = outputOrder == .channels ? 8 : 0
+        for (i, input) in inputs.enumerated() where input.order == .channels {
+            guard i < 3 else { throw AdaptiveError("unsupported activation layout") }
+            orders |= UInt32(1) << i
+        }
+        guard orders == 0 || SequenceLayout.supports(kernel) else {
+            throw AdaptiveError("unsupported Metal kernel layout")
+        }
+        if x.rows == 1 { orders = 0 }
         return try autoreleasepool {
             let command = work.command, invalid = work.invalid
             func dispatch(
@@ -132,8 +143,8 @@ struct MetalSequence: Sendable {
                     inputs[1].columns == g.kvWidth, inputs[2].columns == g.kvWidth,
                     state.length / 8 / span >= g.kvWidth, g.kvWidth <= Int(UInt32.max) / 2 / span
                 else { throw AdaptiveError("invalid Metal KV layout") }
-                y = try ResidentTensor(rows: x.rows, columns: x.columns, order: .rows, metal: metal)
-                let shape = [g.heads, g.kvHeads, g.width, span, start, x.rows].map { UInt32($0) }
+                y = try ResidentTensor(rows: x.rows, columns: x.columns, order: outputOrder, metal: metal)
+                let shape = [g.heads, g.kvHeads, g.width, span, start, x.rows].map { UInt32($0) } + [orders]
                 let k = inputs[1].buffer, v = inputs[2].buffer
                 try dispatch(
                     .attention, count: x.rows * g.heads, buffers: [x.buffer, k, v, state, y.buffer], shape: shape)
@@ -149,9 +160,9 @@ struct MetalSequence: Sendable {
                     span == 0 || (state?.length ?? 0) / 4 / span >= x.columns,
                     filter.rows <= Int(UInt32.max) / x.rows
                 else { throw AdaptiveError("invalid Metal convolution state") }
-                y = try ResidentTensor(rows: x.rows, columns: filter.rows, order: .rows, metal: metal)
+                y = try ResidentTensor(rows: x.rows, columns: filter.rows, order: outputOrder, metal: metal)
                 let shape = [
-                    x.rows, x.columns, filter.rows, conv.groups, conv.taps, conv.dilation, max(1, span), start,
+                    x.rows, x.columns, filter.rows, conv.groups, conv.taps, conv.dilation, max(1, span), start, Int(orders),
                 ].map { UInt32($0) }
                 try dispatch(
                     .convolution, count: x.rows * filter.rows,
@@ -166,7 +177,7 @@ struct MetalSequence: Sendable {
                 else { throw AdaptiveError("invalid recurrent device state") }
                 let bias = layer.bias.flatMap { parameters[$0]?.buffer }
                 try require(layer.bias == nil || bias != nil, "missing recurrent bias")
-                y = try ResidentTensor(rows: x.rows, columns: layer.hiddenSize, order: .rows, metal: metal)
+                y = try ResidentTensor(rows: x.rows, columns: layer.hiddenSize, order: outputOrder, metal: metal)
                 let shape = [
                     x.rows, x.columns, layer.hiddenSize, layer.gates, start, bias == nil ? 0 : 1,
                     layer.linearBeforeReset ? 1 : 0,
@@ -176,28 +187,28 @@ struct MetalSequence: Sendable {
                     buffers: [x.buffer, w.buffer, r.buffer, bias ?? w.buffer, state, y.buffer], shape: shape)
             case .cumulativeSum(let exclusive):
                 guard let state, state.length >= x.columns * 4 else { throw AdaptiveError("missing running sum") }
-                y = try ResidentTensor(rows: x.rows, columns: x.columns, order: .rows, metal: metal)
+                y = try ResidentTensor(rows: x.rows, columns: x.columns, order: outputOrder, metal: metal)
                 try dispatch(
                     .sum, count: x.columns, buffers: [x.buffer, state, y.buffer],
-                    shape: [UInt32(x.rows), UInt32(x.columns), UInt32(start), exclusive ? 1 : 0])
+                    shape: [UInt32(x.rows), UInt32(x.columns), UInt32(start), exclusive ? 1 : 0, orders])
             case .rotaryTable(let t):
                 guard let c = parameters[t.cosine], let s = parameters[t.sine],
                     start <= c.rows - x.rows, c.rows == s.rows, c.columns == s.columns,
                     c.columns == t.rotatedWidth / 2, x.columns.isMultiple(of: t.headWidth)
                 else { throw AdaptiveError("invalid device rotary table") }
-                y = try ResidentTensor(rows: x.rows, columns: x.columns, order: .rows, metal: metal)
+                y = try ResidentTensor(rows: x.rows, columns: x.columns, order: outputOrder, metal: metal)
                 let shape: [UInt32] = [
                     UInt32(x.columns), UInt32(t.headWidth), UInt32(start),
-                    UInt32(t.rotatedWidth), t.interleaved ? 1 : 0,
+                    UInt32(t.rotatedWidth), t.interleaved ? 1 : 0, UInt32(x.rows), orders,
                 ]
                 try dispatch(
                     .table, count: x.rows * x.columns / 2, buffers: [x.buffer, c.buffer, s.buffer, y.buffer], shape: shape)
             case .rotary(let width, let theta):
                 try require(width > 0 && width.isMultiple(of: 2) && x.columns.isMultiple(of: width), "bad rotary shape")
-                y = try ResidentTensor(rows: x.rows, columns: x.columns, order: .rows, metal: metal)
+                y = try ResidentTensor(rows: x.rows, columns: x.columns, order: outputOrder, metal: metal)
                 try dispatch(
                     .rotary, count: x.rows * x.columns / 2, buffers: [x.buffer, y.buffer],
-                    shape: [UInt32(x.columns), UInt32(width), UInt32(start), theta.bitPattern])
+                    shape: [UInt32(x.columns), UInt32(width), UInt32(start), theta.bitPattern, UInt32(x.rows), orders])
             case .add, .multiply, .binary, .channel:
                 let rhs: any MTLBuffer
                 let rhsWidth: Int
@@ -237,10 +248,10 @@ struct MetalSequence: Sendable {
                 case .minimum: op = 5
                 case .maximum: op = 6
                 }
-                y = try ResidentTensor(rows: x.rows, columns: width, order: .rows, metal: metal)
+                y = try ResidentTensor(rows: x.rows, columns: width, order: outputOrder, metal: metal)
                 try dispatch(
                     .binary, count: x.rows * width, buffers: [x.buffer, rhs, y.buffer],
-                    shape: [UInt32(width), UInt32(x.columns), UInt32(rhsWidth), op, mode])
+                    shape: [UInt32(width), UInt32(x.columns), UInt32(rhsWidth), op, mode, UInt32(x.rows), orders])
             default:
                 guard let residentRows else { throw AdaptiveError("invalid Metal sequence operation") }
                 y = try residentRows.encode(work, kernel: kernel, inputs: inputs)
@@ -259,6 +270,10 @@ struct MetalSequence: Sendable {
             if (!isfinite(x)) atomic_store_explicit(invalid, 1u, memory_order_relaxed);
         }
 
+        inline uint activation_index(uint flat, uint rows, uint channels, uint columnMajor) {
+            return columnMajor ? (flat % channels) * rows + flat / channels : flat;
+        }
+
         kernel void adaptive_prefix_attention(
             device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
             device const float *v [[buffer(2)]], device const float *history [[buffer(3)]],
@@ -267,22 +282,28 @@ struct MetalSequence: Sendable {
             uint lane [[thread_index_in_simdgroup]]) {
             uint heads=p[0], kvHeads=p[1], d=p[2], n=kvHeads*d, plane=p[3]*n, start=p[4];
             uint head=group%heads, row=group/heads, kv=(head/(heads/kvHeads))*d, base=group*d;
+            uint rows=p[5], orders=p[6], width=heads*d;
+            uint q0=(orders&1)?head*d*rows+row:base, qs=(orders&1)?rows:1;
+            uint ks=(orders&2)?rows:1, vs=(orders&4)?rows:1;
             float acc[8]={0.0f};
             float high=-INFINITY, sum=0.0f, scale=rsqrt(float(d));
             uint end=start+row+1, first=end>p[3]?end-p[3]:0;
             for (uint t=first; t<end; ++t) {
                 bool old=t<start;
-                uint offset=(old?t%p[3]:(t-start))*n+kv;
+                uint localRow=old ? t%p[3] : t-start;
+                uint offset=localRow*n+kv;
+                uint k0=(orders&2)?kv*rows+localRow:offset;
+                uint v0=(orders&4)?kv*rows+localRow:offset;
                 float partial=0.0f;
                 for(uint c=lane; c<d; c+=32) {
-                    float key=old?history[offset+c]:k[offset+c];
-                    partial+=(q[base+c]*scale)*key;
+                    float key=old?history[offset+c]:k[k0+c*ks];
+                    partial+=(q[q0+c*qs]*scale)*key;
                 }
                 float dot=simd_sum(partial);
                 if (lane==0) check_value(dot,invalid);
                 float next=max(high,dot), a=exp(high-next), b=exp(dot-next);
                 for(uint c=lane; c<d; c+=32) {
-                    float value=old?history[plane+offset+c]:v[offset+c];
+                    float value=old?history[plane+offset+c]:v[v0+c*vs];
                     acc[c/32]=acc[c/32]*a+value*b;
                 }
                 sum=sum*a+b;
@@ -291,7 +312,7 @@ struct MetalSequence: Sendable {
             for(uint c=lane; c<d; c+=32) {
                 float value=acc[c/32]/sum;
                 check_value(value,invalid);
-                y[base+c]=value;
+                y[activation_index(base+c,rows,width,orders&8)]=value;
             }
         }
 
@@ -301,10 +322,12 @@ struct MetalSequence: Sendable {
             constant uint *p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
             uint n=p[1]*p[2], skip=p[5]>p[3]?p[5]-p[3]:0;
             uint src=skip*n+i, dest=((p[4]+src/n)%p[3])*n+src%n;
-            check_value(k[src],invalid);
-            check_value(v[src],invalid);
-            history[dest]=k[src];
-            history[p[3]*n+dest]=v[src];
+            float key=k[activation_index(src,p[5],n,p[6]&2)];
+            float value=v[activation_index(src,p[5],n,p[6]&4)];
+            check_value(key,invalid);
+            check_value(value,invalid);
+            history[dest]=key;
+            history[p[3]*n+dest]=value;
         }
 
         kernel void adaptive_running_sum(
@@ -315,9 +338,9 @@ struct MetalSequence: Sendable {
             for(uint t=0; t<p[0]; ++t) {
                 uint index=t*p[1]+i;
                 float before=sum;
-                sum+=x[index];
+                sum+=x[(p[4]&1)?i*p[0]+t:index];
                 check_value(sum,invalid);
-                y[index]=p[3]?before:sum;
+                y[(p[4]&8)?i*p[0]+t:index]=p[3]?before:sum;
             }
             state[i]=sum;
         }
@@ -328,19 +351,21 @@ struct MetalSequence: Sendable {
             device atomic_uint *invalid [[buffer(6)]], constant uint *p [[buffer(7)]],
             uint i [[thread_position_in_grid]]) {
             uint head=p[1], pair=i%(head/2), base=(i/(head/2))*head, n=p[3]/2;
+            uint rows=p[5], orders=p[6], width=p[0];
             if (pair>=n) {
                 uint tail=base+2*pair;
-                y[tail]=x[tail];
-                y[tail+1]=x[tail+1];
+                y[activation_index(tail,rows,width,orders&8)]=x[activation_index(tail,rows,width,orders&1)];
+                y[activation_index(tail+1,rows,width,orders&8)]=x[activation_index(tail+1,rows,width,orders&1)];
                 return;
             }
             uint idx=(p[2]+base/p[0])*n+pair;
             uint a=base+(p[4]?2*pair:pair), b=a+(p[4]?1:n);
-            float real=x[a]*cs[idx]-x[b]*sn[idx], imaginary=x[b]*cs[idx]+x[a]*sn[idx];
+            float u=x[activation_index(a,rows,width,orders&1)], v=x[activation_index(b,rows,width,orders&1)];
+            float real=u*cs[idx]-v*sn[idx], imaginary=v*cs[idx]+u*sn[idx];
             check_value(real,invalid);
             check_value(imaginary,invalid);
-            y[a]=real;
-            y[b]=imaginary;
+            y[activation_index(a,rows,width,orders&8)]=real;
+            y[activation_index(b,rows,width,orders&8)]=imaginary;
         }
 
         kernel void adaptive_rotary(
@@ -349,12 +374,14 @@ struct MetalSequence: Sendable {
             uint i [[thread_position_in_grid]]) {
             uint stride=p[1]/2, c=i%stride, j=(i/stride)*p[1]+c;
             float angle=float(p[2]+j/p[0])/pow(as_type<float>(p[3]),float(c)/float(stride));
-            float a=x[j], b=x[j+stride], cs=cos(angle), sn=sin(angle);
+            uint rows=p[4], orders=p[5], width=p[0];
+            float a=x[activation_index(j,rows,width,orders&1)];
+            float b=x[activation_index(j+stride,rows,width,orders&1)], cs=cos(angle), sn=sin(angle);
             float first=a*cs-b*sn, second=b*cs+a*sn;
             check_value(first,invalid);
             check_value(second,invalid);
-            y[j]=first;
-            y[j+stride]=second;
+            y[activation_index(j,rows,width,orders&8)]=first;
+            y[activation_index(j+stride,rows,width,orders&8)]=second;
         }
 
         kernel void adaptive_causal_conv(
@@ -371,12 +398,12 @@ struct MetalSequence: Sendable {
                     if (lag>row+start) continue;
                     uint position=row+start-lag;
                     float a=position<start?prior[(position%p[6])*inWidth+first+c]
-                                          :x[(position-start)*inWidth+first+c];
+                                          :x[activation_index((position-start)*inWidth+first+c,p[0],inWidth,p[8]&1)];
                     total+=a*filter[(outChannel*n+c)*taps+t];
                 }
             }
             check_value(total,invalid);
-            y[i]=total;
+            y[activation_index(i,p[0],outWidth,p[8]&8)]=total;
         }
 
         kernel void adaptive_retain_history(
@@ -384,7 +411,7 @@ struct MetalSequence: Sendable {
             device atomic_uint *invalid [[buffer(6)]], constant uint *p [[buffer(7)]],
             uint i [[thread_position_in_grid]]) {
             uint row=p[0]-min(p[0],p[6])+i/p[1], channel=i%p[1];
-            float value=x[row*p[1]+channel];
+            float value=x[(p[8]&1)?channel*p[0]+row:row*p[1]+channel];
             check_value(value,invalid);
             prior[((p[7]+row)%p[6])*p[1]+channel]=value;
         }
@@ -393,9 +420,9 @@ struct MetalSequence: Sendable {
             device const float *x [[buffer(0)]], device const float *z [[buffer(1)]],
             device float *y [[buffer(2)]], device atomic_uint *invalid [[buffer(6)]],
             constant uint *p [[buffer(7)]], uint i [[thread_position_in_grid]]) {
-            uint r=i/p[0];
-            float left=x[p[1]==1?r:i];
-            float right=z[p[4]==0?(p[2]==1?r:i):i%p[2]];
+            uint r=i/p[0], rows=p[5], orders=p[6];
+            float left=x[p[1]==1?r:activation_index(i,rows,p[1],orders&1)];
+            float right=z[p[4]==0?(p[2]==1?r:activation_index(i,rows,p[2],orders&2)):i%p[2]];
             float a=p[4]==2?right:left, b=p[4]==2?left:right;
             float value;
             switch(p[3]) {
@@ -415,7 +442,7 @@ struct MetalSequence: Sendable {
                 default: value=max(a,b); break;
             }
             check_value(value,invalid);
-            y[i]=value;
+            y[activation_index(i,rows,p[0],orders&8)]=value;
         }
         """
 }

@@ -112,6 +112,7 @@ extension StreamCompiler {
             guard runs > 0 else { return }
             let stages = decode ? p.route.decodeStages ?? p.route.stages : p.route.stages
             let regions = decode && p.promptOnlyRegions ? GeneratedPath.empty : path
+            let layout = regions.blocks.isEmpty ? SequenceLayout.rows : p.layout
             let count = rows * runs
             var views = ColdViews()
             var last = Backend.accelerate
@@ -189,12 +190,16 @@ extension StreamCompiler {
                 } else {
                     if unit != .metal { flush() }
                     enter(unit)
-                    let order: ColdViews.View = unit == .metal ? .rows : .host
                     for name in step.inputs {
-                        views.access(name, as: order, bytes: (rowAnalysis.bytes[name] ?? 0) * rows, rows: rows, backend: unit)
+                        let view: ColdViews.View = unit == .metal ? .init(layout.input(name, to: step.kernel)) : .host
+                        views.access(
+                            name, as: view, bytes: (rowAnalysis.bytes[name] ?? 0) * rows, rows: rows, backend: unit)
                     }
-                    views.store(step.name, order, backend: unit)
+                    let view: ColdViews.View = unit == .metal ? .init(layout.output(step.name)) : .host
+                    views.store(step.name, view, backend: unit)
                     if unit == .metal {
+                        bill.strided += layout.stridedBytes(
+                            step, rows: rows, bytesPerRow: rowAnalysis.bytes, start: start, runs: runs)
                         encoders += 1
                         pendingBytes += bytes * rows
                         if encoders >= SequenceCommands.maxEncoders || pendingBytes >= plan.batchBytes { flush() }
@@ -205,13 +210,14 @@ extension StreamCompiler {
             enter(.accelerate)
             bill.account(views, runs: runs)
             if outputRows > 0 {
-                let before = views.boundary, layout = views.layout
+                let before = views.boundary, priorLayout = views.layout
+                let visible = vocabulary == nil ? rows : 1
+                let readers = outputRows / visible
                 views.access(
-                    program.output, as: .host, bytes: (rowAnalysis.bytes[program.output] ?? 0) * outputRows,
-                    rows: vocabulary == nil ? rows : 1)
-                bill.boundary += views.boundary - before
-                bill.layout += views.layout - layout
-                bill.hostLayout += views.layout - layout
+                    program.output, as: .host, bytes: (rowAnalysis.bytes[program.output] ?? 0) * visible, rows: visible)
+                bill.boundary += (views.boundary - before) * readers
+                bill.layout += (views.layout - priorLayout) * readers
+                bill.hostLayout += (views.layout - priorLayout) * readers
             }
         }
         try phase(

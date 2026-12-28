@@ -9,6 +9,7 @@ struct StreamCompiler: Sendable {
         let storage: GraphStateSchema.Storage
         let route: Route
         let residentRows: Bool
+        let layout: SequenceLayout
 
         // On a two-phase route immutable prompt regions are skipped during
         // decode. All other nodes execute on the original state owner.
@@ -71,7 +72,7 @@ struct StreamCompiler: Sendable {
         var routes = [Route]()
         func register(
             _ id: String, _ path: GeneratedPath, _ storage: GraphStateSchema.Storage,
-            residentRows: Bool = false, promptOnlyRegions: Bool = false
+            residentRows: Bool = false, promptOnlyRegions: Bool = false, layout: SequenceLayout = .rows
         ) throws {
             func stage(_ step: TensorProgram.Step, regions: Bool) -> Route.Stage {
                 if regions, let i = path.owner[step.name] {
@@ -101,7 +102,8 @@ struct StreamCompiler: Sendable {
                 : (storage == .privateMetal ? filterBytes : 0)
             let bytes = path.blocks.reduce(immutable) { $0 + $1.weightBytes }
             let route = Route(id, stages: stages, additionalBytes: bytes, decodeStages: decode)
-            placements[id] = Placement(path: path, storage: storage, route: route, residentRows: residentRows)
+            placements[id] = Placement(
+                path: path, storage: storage, route: route, residentRows: residentRows, layout: layout)
             if id != "host" { routes.append(route) }
         }
         try register("host", GeneratedPath([]), .pagedCPU)
@@ -147,12 +149,18 @@ struct StreamCompiler: Sendable {
                 func offer(_ label: String, _ candidate: GeneratedPath) throws {
                     try register("sequence/" + label + "+host", candidate, .pagedCPU)
                     try register("sequence/prefill-" + label + "+host", candidate, .pagedCPU, promptOnlyRegions: true)
-                    if canUseMetal { try register("sequence/" + label + "+metal", candidate, .privateMetal) }
-                    if canKeepRows {
-                        try register(
-                            "sequence/prefill-" + label + "+metal", candidate, .privateMetal,
-                            residentRows: true, promptOnlyRegions: true)
+                    guard canUseMetal else { return }
+                    let direct = SequenceLayout(program: program, path: candidate)
+                    func metalPaths(_ suffix: String, _ layout: SequenceLayout) throws {
+                        try register("sequence/" + label + suffix, candidate, .privateMetal, layout: layout)
+                        if canKeepRows {
+                            try register(
+                                "sequence/prefill-" + label + suffix, candidate, .privateMetal,
+                                residentRows: true, promptOnlyRegions: true, layout: layout)
+                        }
                     }
+                    try metalPaths("+metal", .rows)
+                    if !direct.isEmpty { try metalPaths("+metal-strided", direct) }
                 }
                 try offer("ane", ane)
                 let fused = program.streamingPath(on: .coreMLNeuralEngine, fused: true)
