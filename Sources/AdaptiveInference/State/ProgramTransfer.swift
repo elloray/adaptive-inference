@@ -2,6 +2,30 @@ import CoreAI
 import Foundation
 import Synchronization
 
+/// Reserve the resumed output before copying a live session. Settle its
+/// actual padded extent without releasing and reacquiring the whole grant.
+/// A published frame never resizes an earlier frame's grant.
+final class ProgramUpdateLease: Sendable {
+    let budget: MemoryBudget
+    private let held = Mutex(0)
+
+    init(_ bytes: Int, in budget: MemoryBudget) throws {
+        self.budget = budget
+        try settle(bytes)
+    }
+
+    fileprivate func settle(_ bytes: Int) throws {
+        guard bytes >= 0 else { throw AdmissionFailure.insufficientMemory }
+        try held.withLock { prior in
+            if bytes > prior { try budget.acquire(bytes - prior) }
+            if bytes < prior { budget.release(prior - bytes) }
+            prior = bytes
+        }
+    }
+
+    deinit { budget.release(held.withLock { $0 }) }
+}
+
 /// One session's private bindings. A live frame and its tentative replacement
 /// hold separate leases until the session publishes the new owner.
 struct ProgramFrame: Sendable {
@@ -12,9 +36,11 @@ struct ProgramFrame: Sendable {
     private let lease: MemoryBudget.Reservation?
     private let budget: MemoryBudget?
     private var retained: MemoryBudget.Reservation?
-    private var feedback = [MemoryBudget.Reservation]()
+    private var feedback, upcoming: ProgramUpdateLease?
 
-    init(_ placement: ProgramPlacement, first: String, budget: MemoryBudget?) throws {
+    init(
+        _ placement: ProgramPlacement, first: String, budget: MemoryBudget?, reservingNext: Int = 0
+    ) throws {
         guard let descriptor = placement.owner.descriptors[first],
             placement.cost.owner == .coreAI(placement.preference) else { throw AdmissionFailure.unavailable }
         self.placement = placement
@@ -24,22 +50,26 @@ struct ProgramFrame: Sendable {
             ? nil : try placement.owner.makeBoundState(for: first, descriptors: placement.native)
         if let budget {
             if placement.live.retained > 0 { retained = try budget.reserve(placement.live.retained) }
-            if placement.live.feedback > 0 { feedback = [try budget.reserve(placement.live.feedback)] }
+            if placement.live.feedback > 0 {
+                feedback = try ProgramUpdateLease(placement.live.feedback, in: budget)
+            }
+            if reservingNext > 0 { upcoming = try ProgramUpdateLease(reservingNext, in: budget) }
         }
     }
 
     /// The new explicit output coexists with the old input. Acquire at
     /// least its known logical lower bound before submitting a decode.
-    func prepareUpdate() throws -> MemoryBudget.Reservation? {
-        guard placement.live.updateBytes > 0 else { return nil }
-        return try budget?.reserve(placement.live.updateBytes)
+    func prepareUpdate() throws -> ProgramUpdateLease? {
+        if let upcoming { return upcoming }
+        guard let budget, placement.live.updateBytes > 0 else { return nil }
+        return try ProgramUpdateLease(placement.live.updateBytes, in: budget)
     }
 
     /// Validate every edge before committing any of them. A retained
     /// tensor is charged once. Output-dependent padding and growth are
     /// charged as soon as the runtime exposes them.
     mutating func install(
-        _ values: [String: NDArray], decoding: Bool, provision: MemoryBudget.Reservation? = nil
+        _ values: [String: NDArray], decoding: Bool, provision: ProgramUpdateLease? = nil
     ) throws {
         let old = placement.live
         var shapes = [String: [Int]]()
@@ -52,14 +82,18 @@ struct ProgramFrame: Sendable {
         guard values.count == next.carry.count else { throw AdaptiveError("incomplete recurrent output") }
         for (name, value) in values { try next.validate(value, for: name) }
         if let budget, !next.deferred.isEmpty {
-            var update = provision.map { [$0] } ?? []
-            let extra = next.live.feedback - (provision?.bytes ?? 0)
-            guard extra >= 0, !decoding || next.live.retained == old.retained else {
-                throw AdaptiveError("inconsistent feedback allocation")
+            guard !decoding || next.live.retained == old.retained else {
+                throw AdaptiveError("inconsistent retained allocation")
             }
-            if extra > 0 { update.append(try budget.reserve(extra)) }
+            if let provision {
+                guard provision.budget === budget, provision !== feedback else { throw AdmissionFailure.unavailable }
+                try provision.settle(next.live.feedback)
+                feedback = provision
+            } else if next.live.feedback > 0 {
+                feedback = try ProgramUpdateLease(next.live.feedback, in: budget)
+            }
             if !decoding && next.live.retained > 0 { retained = try budget.reserve(next.live.retained) }
-            feedback = update
+            upcoming = nil
         }
         carry = values
         placement = next
@@ -172,7 +206,7 @@ struct ProgramTransfer: Sendable {
     }
 
     func move(
-        _ source: ProgramFrame, resources: Resources, nextUpdateBytes: Int = 0
+        _ source: ProgramFrame, resources: Resources, nextUpdateBytes: Int? = nil
     ) throws -> ProgramFrame {
         let base: ProgramPlacement
         if source.owner === reference { base = alternate }
@@ -185,10 +219,12 @@ struct ProgramTransfer: Sendable {
         // The source is still leased. Admit the destination and a resumed
         // update together. A lost race is retried only before submission.
         let room = min(budget.remaining, resources.available / 2)
-        guard target.bytes <= room, max(nextUpdateBytes, target.live.updateBytes) <= room - target.bytes
+        let upcoming = nextUpdateBytes.map { max($0, target.live.feedback) } ?? 0
+        guard target.bytes <= room, max(upcoming, target.live.updateBytes) <= room - target.bytes
         else { throw AdmissionFailure.insufficientMemory }
         try Task.checkCancellation()
-        var next = try ProgramFrame(target, first: contract.prefill, budget: budget)
+        var next = try ProgramFrame(
+            target, first: contract.prefill, budget: budget, reservingNext: upcoming)
         if let native = source.native {
             guard native.isValid, source.owner.owns(native), let other = next.native,
                 native.cells.keys == other.cells.keys else { throw AdmissionFailure.unavailable }

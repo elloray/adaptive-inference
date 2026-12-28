@@ -99,7 +99,8 @@ private struct SequenceProbe: Sendable {
             try check()
             if let bridge = transfer, i == 1 || i == tokens.count - 1 {
                 let start = ContinuousClock.now
-                let size = try await switched.transferForProbe(bridge, resources: current())
+                let size = try await switched.transferForProbe(
+                    bridge, resources: current(), nextState: frames[i + 1].state)
                 let elapsed = milliseconds(.now - start)
                 if i == 1 {
                     sample.up = elapsed

@@ -231,12 +231,19 @@ public actor SequenceSession {
 
     // Only private synthetic sessions can be driven by the comparison harness.
     @discardableResult
-    func transferForProbe(_ transfer: ProgramTransfer, resources: Resources) throws -> Int {
+    func transferForProbe(
+        _ transfer: ProgramTransfer, resources: Resources, nextState: [String: [Int]]? = nil
+    ) throws -> Int {
         guard routing == nil, !busy, transfer.contract == contract, let frame else {
             throw AdmissionFailure.unavailable
         }
         let size = try transfer.liveBytes(frame.placement)
-        let next = try transfer.move(frame, resources: resources)
+        let provision = try nextState.map { shapes -> Int in
+            let bytes = try transfer.projectedBytes(shapes)
+            guard bytes >= size else { throw AdmissionFailure.unavailable }
+            return bytes - (size - frame.placement.live.updateBytes)
+        }
+        let next = try transfer.move(frame, resources: resources, nextUpdateBytes: provision)
         self.frame = next
         published.publish(next.placement)
         return size

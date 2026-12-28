@@ -300,10 +300,21 @@ func nativeKVSurvivesBothPreferenceChangesAndRawCalls() async throws {
         let data = (0..<(7 * n)).map { Float($0 + n) }
         let value = try NDArray(data, [1, n, 7])
         try frame.install(["x": value], decoding: n > 5, provision: frame.prepareUpdate())
-        if n == 7 || n == 9 { frame = try bridge.move(frame, resources: .current()) }
+        #expect(frame.placement.bytes == pool.reserved)
+        if n == 7 || n == 9 {
+            let prediction = 7 * (n + 3) * 4
+            do {
+                let old = frame
+                #expect(throws: AdmissionFailure.self) {
+                    try bridge.move(old, resources: .current(), nextUpdateBytes: pool.remaining)
+                }
+                #expect(pool.reserved == old.placement.bytes)
+            }
+            frame = try bridge.move(frame, resources: .current(), nextUpdateBytes: prediction)
+            #expect(pool.reserved == frame.placement.bytes + max(prediction, frame.placement.live.feedback))
+        }
         #expect(try bridge.liveBytes(frame.placement) == 7 * n * 4)
         #expect(try frame.carry.tensor("x").values(Float.self) == data)
-        #expect(frame.placement.bytes == pool.reserved)
     }
     #expect(frame.owner === a)
     let shorter = try NDArray([Float](repeating: 0, count: 63), [1, 9, 7])
