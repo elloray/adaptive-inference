@@ -161,11 +161,13 @@ public actor Engine<Model: Workload> {
     public init(
         _ model: Model, goal: Goal, mode: ExecutionMode = .dynamic, calibration: Calibration? = nil,
         resources: @escaping @Sendable () -> Resources = { .current() },
-        meter: CumulativeEnergyMeter? = nil, sharedPower: Calibrator.Meter? = nil
+        meter: CumulativeEnergyMeter? = nil, sharedPower: Calibrator.Meter? = nil,
+        policy: AdaptationPolicy = .defaultForCurrentPlatform
     ) throws {
         try self.init(
             model, goal: goal, mode: mode, calibration: calibration, resources: resources,
-            meter: meter, sharedPower: sharedPower, planSource: nil, completedReference: nil)
+            meter: meter, sharedPower: sharedPower, planSource: nil, completedReference: nil,
+            policy: policy)
     }
 
     init(
@@ -173,7 +175,8 @@ public actor Engine<Model: Workload> {
         resources: @escaping @Sendable () -> Resources = { .current() },
         meter: CumulativeEnergyMeter?, sharedPower: Calibrator.Meter?, planSource: PlanSource?,
         completedReference: (@Sendable (Model.Input, RequestClass) async -> Void)?,
-        allowColdChecks: Bool = true
+        allowColdChecks: Bool = true,
+        policy: AdaptationPolicy = .defaultForCurrentPlatform
     ) throws {
         self.planSource = planSource
         hasStageControls = model.identity.routes.contains { $0.pairedControl != nil }
@@ -197,7 +200,7 @@ public actor Engine<Model: Workload> {
             planSource == nil || planSource == .baseline,
             let source = model as? any ColdStartSource
         {
-            coldRouter = ColdStartRouter(source, resources: resources)
+            coldRouter = ColdStartRouter(source, resources: resources, policy: policy)
             openRouting = source is any TransitionModel ? OpenRouting(resources: resources) : nil
             if let core = source as? CoreWorkload, let search = core.exploration {
                 programRouting = ProgramRouting(model: core, search: search, goal: goal, resources: resources)
@@ -209,7 +212,8 @@ public actor Engine<Model: Workload> {
         }
         scheduler = try Scheduler(
             identity: model.identity, baseline: model.baseline,
-            calibration: calibration, adaptive: live, graphExecutions: model.graphExecutions)
+            calibration: calibration, adaptive: live, graphExecutions: model.graphExecutions,
+            policy: policy)
     }
 
     deinit { pendingPower?.cancel() }
@@ -232,7 +236,9 @@ public actor Engine<Model: Workload> {
         defer { pendingPower = nil }
         let current = resources()
         let hardware = scheduler.identity.hardware
-        guard current.powerSource == hardware.powerSource && current.lowPower == hardware.lowPower else {
+        guard scheduler.policy == .mobileAdaptive
+            || (current.powerSource == hardware.powerSource && current.lowPower == hardware.lowPower)
+        else {
             intervals.status.ignored += 1
             return
         }
@@ -540,10 +546,12 @@ public enum Adaptive {
         model: W, goal: Goal = .performance,
         mode: ExecutionMode = .dynamic,
         calibration: Calibration? = nil,
-        meter: CumulativeEnergyMeter? = nil, sharedPower: Calibrator.Meter? = nil
+        meter: CumulativeEnergyMeter? = nil, sharedPower: Calibrator.Meter? = nil,
+        policy: AdaptationPolicy = .defaultForCurrentPlatform
     ) throws -> Engine<W> {
         try Engine(
-            model, goal: goal, mode: mode, calibration: calibration, meter: meter, sharedPower: sharedPower)
+            model, goal: goal, mode: mode, calibration: calibration, meter: meter,
+            sharedPower: sharedPower, policy: policy)
     }
 }
 

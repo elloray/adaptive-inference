@@ -29,6 +29,9 @@ struct SequenceBatch {
 /// No pending command is shared between calls or sent into an opaque region.
 struct SequenceCommands {
     static let maxEncoders = 32
+    /// Under 120Hz ProMotion UI contention, flush smaller GPU slices so
+    /// CoreAnimation can preempt cleanly between inference encoders.
+    static let contendedMaxEncoders = 8
     let limit: Int
     private var batch: SequenceBatch?
     private var bytes = 0
@@ -46,7 +49,9 @@ struct SequenceCommands {
     mutating func encoded(bytes size: Int, store: inout ActivationStore) throws {
         bytes += size
         count += 1
-        if count >= Self.maxEncoders || bytes >= limit { try finish(&store) }
+        let encoderCap = GPUContentionMonitor.shared.isContended()
+            ? Self.contendedMaxEncoders : Self.maxEncoders
+        if count >= encoderCap || bytes >= limit { try finish(&store) }
     }
 
     mutating func finish(_ store: inout ActivationStore) throws {
@@ -65,21 +70,13 @@ extension MetalExecutor {
     ) throws -> [Kernel: any MTLComputePipelineState] where Kernel.RawValue == String {
         try pipelines.withLock { cache in
             var result = [Kernel: any MTLComputePipelineState]()
-            var library: (any MTLLibrary)?
             for op in operations {
                 let name = op.rawValue
                 if let found = cache[name] {
                     result[op] = found
                     continue
                 }
-                if library == nil {
-                    let options = MTLCompileOptions()
-                    options.mathMode = .safe
-                    options.mathFloatingPointFunctions = .precise
-                    library = try device.makeLibrary(source: source, options: options)
-                }
-                guard let fn = library?.makeFunction(name: name) else { throw AdmissionFailure.unavailable }
-                let pipeline = try device.makeComputePipelineState(function: fn)
+                let pipeline = try binaryCache.pipeline(function: name, source: source, mathMode: .safe)
                 cache[name] = pipeline
                 result[op] = pipeline
             }

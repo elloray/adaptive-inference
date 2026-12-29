@@ -8,8 +8,13 @@ public enum Specialization: String, Sendable, Codable {
 
 public enum Recovery: Sendable {
     case disabled
+    #if os(macOS)
     case isolated(executable: URL, timeout: TimeInterval)
+    #endif
     case invalidateOwnedEntry
+    /// Mobile-safe recovery: combines CrashSentinel quarantine protection with
+    /// targeted invalidation of owned cache entries (no subprocess spawning).
+    case sentinelAndInvalidate(directory: URL)
 }
 
 public struct LoadedProgram: Sendable {
@@ -41,6 +46,7 @@ public struct ProbeResult: Codable, Sendable {
     public let elapsedMS: Double
 }
 
+#if os(macOS)
 /// Launch a trusted application helper. The executable is supplied by the
 /// application, never by the artifact, its metadata or a persisted route.
 public enum IsolatedProbe {
@@ -106,6 +112,7 @@ public enum IsolatedProbe {
             status: status, exitCode: child.terminationStatus, elapsedMS: milliseconds(.now - started))
     }
 }
+#endif
 
 public struct ProgramStore: Sendable {
     private struct Key: Hashable, Sendable {
@@ -116,16 +123,49 @@ public struct ProgramStore: Sendable {
     }
 
     private let pool: PreparationPool<Key, LoadedProgram>
+    private let evictionToken: MemoryWarningToken
     private let recovery: Recovery
     private let scratch: URL
+    private let cache: AIModelCache
+    private let sentinel: CrashSentinel?
+
+    /// Default recovery policy: enables CrashSentinel quarantine + targeted cache
+    /// invalidation automatically on iOS 27+, while keeping `.disabled` on macOS.
+    public static var defaultRecovery: Recovery {
+        #if os(iOS)
+        return .sentinelAndInvalidate(directory: CrashSentinel.defaultDirectory())
+        #else
+        return .disabled
+        #endif
+    }
 
     public init(
-        capacity: Int = 4, parallelism: Int = 1, recovery: Recovery = .disabled,
-        scratch: URL = FileManager.default.temporaryDirectory
+        capacity: Int = 4, parallelism: Int = 1, recovery: Recovery = ProgramStore.defaultRecovery,
+        scratch: URL = FileManager.default.temporaryDirectory,
+        appGroup: String? = nil
     ) throws {
-        self.pool = try PreparationPool(capacity: capacity, parallelism: parallelism)
+        let pool = try PreparationPool<Key, LoadedProgram>(capacity: capacity, parallelism: parallelism)
+        self.pool = pool
+        self.evictionToken = MemoryWarningToken {
+            Task(priority: .utility) { _ = await pool.evictUnpinned() }
+        }
         self.recovery = recovery
         self.scratch = scratch
+        if let appGroup, let shared = AIModelCache(appGroup: appGroup) {
+            self.cache = shared
+        } else {
+            self.cache = AIModelCache.default
+        }
+        if case .sentinelAndInvalidate(let dir) = recovery {
+            self.sentinel = try CrashSentinel(directory: dir)
+        } else {
+            self.sentinel = nil
+        }
+    }
+
+    /// Release all unpinned handles in response to an iOS memory warning.
+    public func evictUnpinned() async -> Int {
+        await pool.evictUnpinned()
     }
 
     /// The public specialization call returns an AIModel. It does not resolve
@@ -203,15 +243,29 @@ public struct ProgramStore: Sendable {
         let started = ContinuousClock.now
         try asset.verify()
         let options = preference.options
+        let sentinelEntry = CrashSentinel.Entry(
+            modelDigest: asset.physicalDigest, route: "coreai/\(preference.rawValue)",
+            shapeKey: required.sorted().joined(separator: ","))
+        if let sentinel, sentinel.isQuarantined(sentinelEntry) {
+            throw AdmissionFailure.unavailable
+        }
         // Drop the unsuccessful model and its autoreleased handles before a
         // repair transaction. The system refuses to purge an in-use asset.
         do {
-            let cached: Program? = try autoreleasepool {
-                guard let hit = try AIModelCache.default.model(for: asset.url, options: options) else {
-                    return nil
+            let loadCached: () throws -> Program? = {
+                try autoreleasepool {
+                    guard let hit = try cache.model(for: asset.url, options: options) else {
+                        return nil
+                    }
+                    return try Program(
+                        hit, preference: preference, required: required, artifactDigest: asset.digest, facts: asset.facts)
                 }
-                return try Program(
-                    hit, preference: preference, required: required, artifactDigest: asset.digest, facts: asset.facts)
+            }
+            let cached: Program?
+            if let sentinel {
+                cached = try sentinel.guardSync(sentinelEntry, operation: loadCached)
+            } else {
+                cached = try loadCached()
             }
             if let cached {
                 return LoadedProgram(
@@ -230,7 +284,15 @@ public struct ProgramStore: Sendable {
                     artifactDigest: asset.digest, facts: asset.facts)
             }
         }
-        let model = try await AIModel.specialize(contentsOf: asset.url, options: options)
+        let specializeCall: @Sendable () async throws -> AIModel = {
+            try await AIModel.specialize(contentsOf: asset.url, options: options)
+        }
+        let model: AIModel
+        if let sentinel {
+            model = try await sentinel.guardOperation(sentinelEntry, operation: specializeCall)
+        } else {
+            model = try await specializeCall()
+        }
         let instance = try Program(
             model, preference: preference, required: required, artifactDigest: asset.digest, facts: asset.facts)
         return LoadedProgram(
@@ -284,6 +346,7 @@ public struct ProgramStore: Sendable {
             let source: Specialization
             switch recovery {
             case .disabled: throw failure
+            #if os(macOS)
             case .isolated(let tool, let timeout):
                 action = "isolated prime"
                 let probe = try await IsolatedProbe.run(
@@ -294,10 +357,11 @@ public struct ProgramStore: Sendable {
                     timeout: timeout, scratch: scratch)
                 try require(probe.status == .passed, "child \(probe.status) (\(probe.exitCode))")
                 source = .primed
-            case .invalidateOwnedEntry:
+            #endif
+            case .invalidateOwnedEntry, .sentinelAndInvalidate:
                 action = "targeted invalidation"
                 try require(asset.owned, "cannot invalidate external model")
-                try AIModelCache.default.deleteEntry(for: asset.url, options: preference.options)
+                try cache.deleteEntry(for: asset.url, options: preference.options)
                 source = .invalidated
             }
             // Retry only loading, exactly once. No inference has been submitted.

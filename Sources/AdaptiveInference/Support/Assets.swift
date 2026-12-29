@@ -1,5 +1,57 @@
 import CryptoKit
+import Darwin
 import Foundation
+import Synchronization
+
+/// Metadata-keyed SHA-256 verification cache for read-only model files.
+/// Avoids re-hashing multi-GB weight files on repeated loads while immediately
+/// invalidating if inode, byte length, or nanosecond mtime changes.
+public final class FastDigestCache: Sendable {
+    public static let shared = FastDigestCache()
+
+    private struct Stamp: Hashable {
+        let path: String
+        let dev: dev_t
+        let inode: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private let entries = Mutex<[Stamp: String]>([:])
+
+    public init() {}
+
+    public func digest(file url: URL) throws -> String {
+        let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
+        let before = Self.statStamp(canonical)
+        if let before, let cached = entries.withLock({ $0[before] }) {
+            return cached
+        }
+        let computed = try Evidence.digest(file: canonical)
+        let after = Self.statStamp(canonical)
+        // TOCTOU guard: only cache the hash if file metadata was unchanged across hashing.
+        if let before, let after, before == after {
+            entries.withLock { map in
+                if map.count >= 512 { map.removeAll(keepingCapacity: true) }
+                map[after] = computed
+            }
+        }
+        return computed
+    }
+
+    public func invalidateAll() {
+        entries.withLock { $0.removeAll(keepingCapacity: false) }
+    }
+
+    private static func statStamp(_ url: URL) -> Stamp? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return Stamp(
+            path: url.path, dev: st.st_dev, inode: st.st_ino, size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec)
+    }
+}
 
 public struct AdaptiveError: Error, CustomStringConvertible, LocalizedError, Sendable {
     public let description: String

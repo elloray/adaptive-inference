@@ -29,8 +29,13 @@ struct ContinuationHistory: Sendable {
 }
 
 extension Resources {
-    func permitsExploration(on hardware: HardwareProfile) -> Bool {
-        pressure == 1 && thermal < 2 && !lowPower && !hardware.lowPower && powerSource == hardware.powerSource
+    func permitsExploration(
+        on hardware: HardwareProfile,
+        policy: AdaptationPolicy = .defaultForCurrentPlatform
+    ) -> Bool {
+        guard pressure == 1 && thermal < 2 && !lowPower else { return false }
+        if policy == .mobileAdaptive { return true }
+        return !hardware.lowPower && powerSource == hardware.powerSource
     }
 }
 

@@ -147,6 +147,17 @@ public actor PreparationPool<Key: Hashable & Sendable, Value: Sendable> {
         entries.removeValue(forKey: key)
         preparationMS.removeValue(forKey: key)
     }
+
+    /// Drops every ready entry with zero active pins (used on iOS memory warnings).
+    @discardableResult
+    public func evictUnpinned() -> Int {
+        let victims = entries.filter { $0.value.pins == 0 && $0.value.ready }.map(\.key)
+        for key in victims {
+            entries.removeValue(forKey: key)
+            preparationMS.removeValue(forKey: key)
+        }
+        return victims.count
+    }
 }
 
 /// May only be thrown before dispatch or mutation. Execution errors may not be replayed.

@@ -82,9 +82,12 @@ public struct CoreMLWorkload: Workload {
 }
 
 extension Adaptive {
-    static func tune(_ model: CoreMLWorkload, samples: TuningInputs, power: Calibrator.Meter?) async throws -> Calibration {
+    static func tune(
+        _ model: CoreMLWorkload, samples: TuningInputs, power: Calibrator.Meter?,
+        preset: CalibrationPreset = .defaultForCurrentPlatform
+    ) async throws -> Calibration {
         guard case .graph(let sets) = samples else { throw AdaptiveError("expected Core ML function samples") }
-        return try await Calibrator.fit(model, sets: sets, power: power, excluded: model.loadFailures) {
+        return try await Calibrator.fit(model, sets: sets, preset: preset, power: power, excluded: model.loadFailures) {
             try TensorValues.equivalent($0, $1)
         }
     }
@@ -97,7 +100,7 @@ extension Adaptive {
         let setup = try await options.enroll(root, identity: info.identity, baseline: baseline, mode: mode) { samples in
             let model = try await CoreMLWorkload(info, budget: options.stateBudget)
             warmed = model
-            return try await tune(model, samples: samples, power: options.enrollmentPower)
+            return try await tune(model, samples: samples, power: options.enrollmentPower, preset: options.calibrationPreset)
         }
         let selected: Set<String>
         let required: String

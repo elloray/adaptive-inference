@@ -157,7 +157,8 @@ extension Adaptive {
             root, identity: family.identity, baseline: family.baseline, mode: options.mode
         ) {
             try await tune(
-                family, samples: $0, store: store, power: options.enrollmentPower)
+                family, samples: $0, store: store, power: options.enrollmentPower,
+                preset: options.calibrationPreset)
         }
         let selected: Set<String>, required: String
         if case .fixed(let id) = options.mode {

@@ -123,6 +123,58 @@ struct ResidentTensor: Sendable {
         return try Matrix(rows: 1, columns: columns, values)
     }
 
+    /// Zero-pads rows from `rows` up to `targetRows` for canonical `ShapeBucket`
+    /// execution without recompiling ANE/GPU specializations on every prompt tail.
+    func paddedRows(to targetRows: Int, metal: MetalExecutor) throws -> ResidentTensor {
+        try require(targetRows >= rows, "cannot pad to fewer rows")
+        guard targetRows > rows else { return self }
+        let padded = try ResidentTensor(rows: targetRows, columns: columns, order: order, metal: metal)
+        let stride = MemoryLayout<Float>.stride
+        withExtendedLifetime((buffer, padded.buffer)) {
+            let src = buffer.contents()
+            let dst = padded.buffer.contents()
+            memset(dst, 0, padded.bytes)
+            switch order {
+            case .rows:
+                memcpy(dst, src, rows * columns * stride)
+            case .channels:
+                let copyBytes = rows * stride
+                for c in 0..<columns {
+                    memcpy(
+                        dst.advanced(by: c * targetRows * stride),
+                        src.advanced(by: c * rows * stride),
+                        copyBytes)
+                }
+            }
+        }
+        return padded
+    }
+
+    /// Slices the first `validRows` rows back out of a bucket-padded region output.
+    func slicedRows(to validRows: Int, metal: MetalExecutor) throws -> ResidentTensor {
+        try require(validRows > 0 && validRows <= rows, "invalid row slice")
+        guard validRows < rows else { return self }
+        let sliced = try ResidentTensor(rows: validRows, columns: columns, order: order, metal: metal)
+        let stride = MemoryLayout<Float>.stride
+        withExtendedLifetime((buffer, sliced.buffer)) {
+            let src = buffer.contents()
+            let dst = sliced.buffer.contents()
+            switch order {
+            case .rows:
+                memcpy(dst, src, validRows * columns * stride)
+            case .channels:
+                let copyBytes = validRows * stride
+                for c in 0..<columns {
+                    memcpy(
+                        dst.advanced(by: c * validRows * stride),
+                        src.advanced(by: c * rows * stride),
+                        copyBytes)
+                }
+            }
+        }
+        return sliced
+    }
+
     /// The deallocator captures the allocation, not the ephemeral Swift view.
     func features() throws -> MLMultiArray {
         try require(order == .channels, "invalid Core ML tensor layout")
@@ -149,10 +201,12 @@ struct ResidentTensor: Sendable {
         encoder.setBuffer(buffer, offset: 0, index: 0)
         encoder.setBuffer(y.buffer, offset: 0, index: 1)
         encoder.setBytes(&size, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 2)
-        let side = pipeline.maxTotalThreadsPerThreadgroup >= 256 ? 16 : 8
-        encoder.dispatchThreads(
-            MTLSize(width: w, height: h, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: side, height: side, depth: 1))
+        // Shared-memory 16x16 tiled transpose with +1 padding eliminates
+        // uncoalesced global memory writes and threadgroup bank conflicts.
+        let tile = 16
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (w + tile - 1) / tile, height: (h + tile - 1) / tile, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tile, height: tile, depth: 1))
         encoder.endEncoding()
         try metal.finish(command)
         return y
@@ -164,9 +218,19 @@ struct ResidentTensor: Sendable {
         kernel void adaptive_transpose(device const float *x [[buffer(0)]],
                                        device float *y [[buffer(1)]],
                                        constant uint2 &size [[buffer(2)]],
-                                       uint2 p [[thread_position_in_grid]]) {
-            if (p.x < size.x && p.y < size.y) {
-                y[p.x * size.y + p.y] = x[p.y * size.x + p.x];
+                                       uint2 tg [[threadgroup_position_in_grid]],
+                                       uint2 lid [[thread_position_in_threadgroup]]) {
+            threadgroup float tile[16][17];
+            uint inX = tg.x * 16u + lid.x;
+            uint inY = tg.y * 16u + lid.y;
+            if (inX < size.x && inY < size.y) {
+                tile[lid.y][lid.x] = x[inY * size.x + inX];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint outX = tg.y * 16u + lid.x;
+            uint outY = tg.x * 16u + lid.y;
+            if (outX < size.y && outY < size.x) {
+                y[outY * size.y + outX] = tile[lid.x][lid.y];
             }
         }
         """
@@ -384,17 +448,40 @@ struct ActivationStore: Sendable {
     mutating func dispatch(_ executable: RegionExecutable, region: TensorRegion, metal: MetalExecutor?) async throws {
         if let metal {
             let arg = try device(region.input, executable.order, metal: metal, consumer: executable.backend)
-            let result = try await executable.run(arg, metal: metal)
-            try require(
-                result.value.rows == arg.rows && result.value.columns == region.outputWidth,
-                "incorrect resident region result")
-            store(region.output, result.value, copied: result.copied, producer: executable.backend)
+            let bucketRows = executable.compiledRows
+            if bucketRows > arg.rows && region.isRowIndependent {
+                let padded = try arg.paddedRows(to: bucketRows, metal: metal)
+                let result = try await executable.run(padded, metal: metal)
+                try require(
+                    result.value.rows == bucketRows && result.value.columns == region.outputWidth,
+                    "incorrect bucketed resident region result")
+                let sliced = try result.value.slicedRows(to: arg.rows, metal: metal)
+                store(region.output, sliced, copied: result.copied, producer: executable.backend)
+            } else {
+                let result = try await executable.run(arg, metal: metal)
+                try require(
+                    result.value.rows == arg.rows && result.value.columns == region.outputWidth,
+                    "incorrect resident region result")
+                store(region.output, result.value, copied: result.copied, producer: executable.backend)
+            }
         } else {
             let arg = try host(region.input)
-            let result = try await executable.run(arg)
-            try require(result.rows == arg.rows && result.columns == region.outputWidth, "incorrect region result")
-            recordHostBoundary(arg, outputElements: result.elements.count)
-            store(region.output, result)
+            let bucketRows = executable.compiledRows
+            if bucketRows > arg.rows && region.isRowIndependent {
+                var elements = arg.elements
+                elements.append(contentsOf: repeatElement(Float(0), count: (bucketRows - arg.rows) * arg.columns))
+                let padded = try Matrix(rows: bucketRows, columns: arg.columns, elements)
+                let raw = try await executable.run(padded)
+                try require(raw.rows == bucketRows && raw.columns == region.outputWidth, "incorrect bucketed region result")
+                let result = try raw.taking(0..<arg.rows)
+                recordHostBoundary(arg, outputElements: result.elements.count)
+                store(region.output, result)
+            } else {
+                let result = try await executable.run(arg)
+                try require(result.rows == arg.rows && result.columns == region.outputWidth, "incorrect region result")
+                recordHostBoundary(arg, outputElements: result.elements.count)
+                store(region.output, result)
+            }
         }
     }
 }

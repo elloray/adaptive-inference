@@ -127,12 +127,22 @@ struct ColdCosts: Sendable {
         var switchCost: Double { Double(switches) * 65_536 }
 
         func price(
-            hardware: HardwareProfile, resources: Resources, warm: Bool, residentBlocks: Set<String>, uses: Int
+            hardware: HardwareProfile, resources: Resources, warm: Bool, residentBlocks: Set<String>, uses: Int,
+            policy: AdaptationPolicy = .defaultForCurrentPlatform
         ) -> Candidate? {
             guard peak <= resources.available else { return nil }
             if metal || ane {
-                guard resources.pressure == 1, resources.thermal < 2, !resources.lowPower,
-                    resources.powerSource == hardware.powerSource, resources.lowPower == hardware.lowPower,
+                let mobile = policy == .mobileAdaptive
+                let thermalTier = ThermalTier(rawThermal: resources.thermal)
+                let powerOK = mobile || (resources.powerSource == hardware.powerSource && resources.lowPower == hardware.lowPower)
+                let thermalOK: Bool
+                if mobile {
+                    // On mobile, preserve ANE candidates under `.serious`/`.critical` thermal load.
+                    thermalOK = thermalTier.avoidsSustainedGPU ? (ane && !metal) : true
+                } else {
+                    thermalOK = resources.thermal < 2 && !resources.lowPower
+                }
+                guard resources.pressure == 1, thermalOK, powerOK,
                     !ane || hardware.neuralEngines > 0
                 else { return nil }
                 if metal {
@@ -348,14 +358,16 @@ struct ColdCosts: Sendable {
                     }
                 }
                 cost.largest = max(cost.largest, width, weight)
-                cost.device += max(traffic / 2, arithmetic / (cpu * (ane ? 5 : 4)))
+                let priors = SiliconPriors.forCapabilities(SiliconCapabilities.current(profile: profile))
+                let speedup = priors.relativeComputeSpeedup(for: ane ? .coreMLNeuralEngine : .metal)
+                cost.device += max(traffic / 2, arithmetic / (cpu * speedup))
             } else if stage.backend == .metal {
                 // A standalone MPS product packs two inputs and waits for
                 // one readback, even next to another MPS product.
                 guard case .projection(let id) = step.kernel, let matrix = program.weights[id] else { return nil }
                 guard matrix.columns <= 65_536 && matrix.rows <= 65_536 else { return nil }
-                let stride = MPSMatrixDescriptor.rowBytes(fromColumns: matrix.columns, dataType: .float32)
-                let result = MPSMatrixDescriptor.rowBytes(fromColumns: matrix.rows, dataType: .float32)
+                let stride = MPSMatrixDescriptor.rowBytes(forColumns: matrix.columns, dataType: .float32)
+                let result = MPSMatrixDescriptor.rowBytes(forColumns: matrix.rows, dataType: .float32)
                 let buffers = [try product([rows, stride]), try product([matrix.rows, stride]), try product([rows, result])]
                 guard buffers.allSatisfy({ $0 <= 512 << 20 }) else { return nil }
                 cost.largest = max(cost.largest, buffers.max() ?? 0)
@@ -382,14 +394,14 @@ struct ColdCosts: Sendable {
 
     func rank(
         resources: Resources, resident: Set<String>, expectedUses: Int, excluding: Set<String> = [],
-        residentBlocks: Set<String> = []
+        residentBlocks: Set<String> = [], policy: AdaptationPolicy = .defaultForCurrentPlatform
     ) throws -> ColdStartEstimate
     {
         try require(expectedUses > 0, "missing expected use count")
         let choices = bills.compactMap { bill in
             excluding.contains(bill.route) ? nil : bill.price(
                 hardware: hardware, resources: resources, warm: resident.contains(bill.route),
-                residentBlocks: residentBlocks, uses: expectedUses)
+                residentBlocks: residentBlocks, uses: expectedUses, policy: policy)
         }
         guard let host = choices.first(where: { $0.route == baseline }) else {
             throw AdmissionFailure.insufficientMemory

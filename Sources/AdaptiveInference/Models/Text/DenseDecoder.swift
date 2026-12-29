@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 
 /// A full or sliding-window causal decoder. File conventions live in the importer.
 /// Embeddings and last-token sampling surround a general row-wise IR.
@@ -29,6 +30,8 @@ public struct DenseDecoder: Sendable {
     private let embedding, head: Matrix
     private let finalScale: [Float]
     private let blocks: [Block]
+    private let weightLocations: [String: Parameters.WeightLocation]
+    private let headWeightName: String
 
     public init(at directory: URL, trustedDigest: String? = nil, budget: Int? = nil) throws {
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
@@ -66,11 +69,16 @@ public struct DenseDecoder: Sendable {
                 let tied = try read("lm_head.weight", config.vocab_size, w)
                 let matches = tied == embedding
                 try require(matches, "tied token head differs from embeddings")
+                headWeightName = "lm_head.weight"
+            } else {
+                headWeightName = "model.embed_tokens.weight"
             }
             head = embedding
         } else {
             head = try read("lm_head.weight", config.vocab_size, w)
+            headWeightName = "lm_head.weight"
         }
+        weightLocations = parameters.locations
         finalScale = try vector("model.norm.weight", w)
         var blocks = [Block]()
         for i in 0..<config.num_hidden_layers {
@@ -119,9 +127,79 @@ public struct DenseDecoder: Sendable {
         return try Matrix(rows: ids.count, columns: width, input)
     }
 
+    /// Names of all safetensors parameters available for zero-copy `mmap` mapping.
+    public var mappedWeightNames: Set<String> { Set(weightLocations.keys) }
+
+    /// Zero-copy maps a parameter tensor directly from its Safetensors shard on disk
+    /// into a page-aligned `MTLBuffer` (when `device != nil`) without inflating to FP32.
+    public func mapWeight(named name: String, device: (any MTLDevice)? = nil) throws -> MappedWeightBuffer {
+        guard let loc = weightLocations[name] else {
+            throw AdaptiveError("unknown or unmappable parameter \(name)")
+        }
+        return try MappedWeightBuffer(
+            file: loc.url, fileOffset: loc.fileOffset, byteCount: loc.byteCount,
+            shape: loc.shape, dtype: loc.dtype, device: device)
+    }
+
     func logits(_ x: Matrix, device: ProjectionDevice = .cpu) throws -> Matrix {
         let last = try x.taking(x.rows - 1..<x.rows).rmsNorm(gain: finalScale, epsilon: epsilon)
         return try device.project(last, weights: head)
+    }
+
+    /// Projects every row of hidden states `x` (`[rows, width]`) through `finalScale`
+    /// and `lm_head` to `[rows, vocabSize]`, used for batched speculative verification.
+    func allLogits(_ x: Matrix, device: ProjectionDevice = .cpu) throws -> Matrix {
+        let normed = try x.rmsNorm(gain: finalScale, epsilon: epsilon)
+        return try device.project(normed, weights: head)
+    }
+
+    /// Estimates additional GPU memory (bytes) required to materialize `MetalLanguageHead`.
+    /// Returns 0 for FP16 only when the on-disk shard can actually be zero-copy
+    /// `mmap`-aliased within `maxBufferLength`.
+    func estimatedGPUHeadBytes(
+        quantized4Bit: Bool, maxBufferLength: Int? = nil, groupSize: Int = 64
+    ) throws -> Int {
+        let elements = try product([vocabSize, width])
+        if quantized4Bit && width >= 8 {
+            let group = min(groupSize, width)
+            let groups = (width - 1) / group + 1
+            let packedBytes = (elements + 1) / 2
+            let scaleBytes = try product([vocabSize, groups, MemoryLayout<Float>.stride])
+            return packedBytes + scaleBytes
+        }
+        if let loc = weightLocations[headWeightName], loc.dtype == .float16,
+            loc.fileOffset.isMultiple(of: 4)
+        {
+            let pageSize = Int(getpagesize())
+            let intraPage = loc.fileOffset % pageSize
+            let alignedLength = ((intraPage + loc.byteCount + pageSize - 1) / pageSize) * pageSize
+            if maxBufferLength == nil || alignedLength <= maxBufferLength! {
+                return 0
+            }
+        }
+        return try product([elements, MemoryLayout<Float16>.stride])
+    }
+
+    /// Prepares a GPU-resident FP16 or 4-bit quantized vocabulary head so large
+    /// vocabularies (e.g., 152K tokens) execute on Metal 4 and return only the
+    /// argmax token ID instead of transferring FP32 logits to CPU.
+    /// When `quantized4Bit == false` and the on-disk head shard is 4-byte-aligned
+    /// FP16, this uses zero-copy `mmap` -> `MTLBuffer` aliasing directly from disk.
+    public func makeGPUHead(on metal: MetalExecutor, quantized4Bit: Bool = true, groupSize: Int = 64) throws
+        -> MetalLanguageHead
+    {
+        if !quantized4Bit, let loc = weightLocations[headWeightName], loc.dtype == .float16 {
+            if let mapped = try? mapWeight(named: headWeightName, device: metal.device),
+                mapped.byteOffset.isMultiple(of: 4),
+                let head = try? MetalLanguageHead(
+                    mappedHead: mapped, finalScale: finalScale, epsilon: epsilon, metal: metal)
+            {
+                return head
+            }
+        }
+        return try MetalLanguageHead(
+            head: head, finalScale: finalScale, epsilon: epsilon, metal: metal,
+            quantized4Bit: quantized4Bit, groupSize: groupSize)
     }
 
     private func positioned(_ x: Matrix, bias: [Float]?, gain: [Float]?, start: Int) throws -> Matrix {
@@ -140,7 +218,7 @@ public struct DenseDecoder: Sendable {
         return (cos + cos, sin + sin)
     }
 
-    func step(
+    func stepHidden(
         _ ids: [Int], at start: Int, pages: [PagedKV]?, on device: ProjectionDevice,
         fused: Bool
     ) throws -> Matrix {
@@ -177,16 +255,25 @@ public struct DenseDecoder: Sendable {
             let hidden = try activation.combine(device.project(post, weights: layer.up).offset(layer.upBias), *)
             x = try x.combine(device.project(hidden, weights: layer.down).offset(layer.downBias), +)
         }
+        return x
+    }
+
+    func step(
+        _ ids: [Int], at start: Int, pages: [PagedKV]?, on device: ProjectionDevice,
+        fused: Bool
+    ) throws -> Matrix {
+        let x = try stepHidden(ids, at: start, pages: pages, on: device, fused: fused)
         return try logits(x, device: device)
     }
 
     public func session(
         device: ProjectionDevice = .cpu, pageSize: Int = 16, fused: Bool = false,
-        budget: MemoryBudget? = nil
+        budget: MemoryBudget? = nil, precision: KVStoragePrecision = .float32
     ) throws -> TextSession {
         try TextSession(
             model: self, device: device, pageSize: pageSize, fused: fused,
-            budget: budget ?? MemoryBudget(bytes: Resources.current().available / 2))
+            budget: budget ?? MemoryBudget(bytes: Resources.current().available / 2),
+            precision: precision)
     }
 }
 

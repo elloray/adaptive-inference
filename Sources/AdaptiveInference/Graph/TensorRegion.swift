@@ -8,6 +8,23 @@ struct TensorRegion: Sendable {
     let steps: [TensorProgram.Step]
     let weights: [String: Matrix]
     let widths: [String: Int]
+
+    /// True when every operator in the region computes each row independently
+    /// of other rows, making zero-padded `ShapeBucket` execution exact after
+    /// slicing back to the original row count.
+    var isRowIndependent: Bool {
+        steps.allSatisfy { step in
+            switch step.kernel {
+            case .projection, .bias, .silu, .relu, .sigmoid, .softmax, .identity,
+                .normalize, .leakyRelu, .mean, .channel, .unary, .slice,
+                .add, .multiply, .binary, .concatenate:
+                return true
+            case .attention, .convolution, .cumulativeSum, .mixture, .spatial,
+                .reduce, .function, .gather, .rotary, .rotaryTable, .recurrent:
+                return false
+            }
+        }
+    }
 }
 
 struct GeneratedBlock: Sendable {

@@ -158,7 +158,7 @@ public struct TensorGraph: Workload {
     public init(
         program: TensorProgram, metal: MetalExecutor? = (try? MetalExecutor()),
         variants: [Variant] = [], maxPlacements: Int = 32, maxScoreElements: Int = 1 << 26,
-        generateRegions: Bool = true
+        generateRegions: Bool = true, halfPrecisionGPU: Bool? = nil
     ) throws {
         try require((1...128).contains(maxPlacements), "invalid placement limit")
         try require((1...(Int.max / 4)).contains(maxScoreElements), "invalid attention score budget")
@@ -316,7 +316,7 @@ public struct TensorGraph: Workload {
             model: Evidence.digest(Evidence.data(signature)),
             revision: "tensor-graph-v9", routes: candidates, hardware: hardware)
         resident = Set(placements.compactMap { $0.value.generated == nil ? $0.key : nil })
-        compiled = try RegionCache()
+        compiled = try RegionCache(halfPrecisionGPU: halfPrecisionGPU ?? RegionCache.defaultHalfPrecisionGPU)
         expertCache = placements.values.contains(where: { $0.experts != nil }) ? try ExpertCache() : nil
         self.placements = placements
     }
@@ -688,16 +688,103 @@ extension TensorGraph {
         return result
     }
 
+    /// Analytical coarse-grained placement result produced by `dpCoarsePlacement`.
+    public struct CoarsePlacementPlan: Equatable, Sendable {
+        public let assignment: [String: Backend]
+        public let totalCost: Double
+        public let transitions: Int
+        public let goal: Goal
+        public let siliconLabel: String
+    }
+
+    /// Computes the globally optimal coarse-grained heterogeneous cut across
+    /// Accelerate (CPU/AMX), Metal (GPU/NA), and Core ML Neural Engine using
+    /// `Dataflow.dpOptimalPlacement` (`O(N * D^2)`) parameterized by Apple
+    /// Silicon Roofline and relative power priors.
+    /// Does not compile kernels, run inference, or mutate any plan cache.
+    public func dpCoarsePlacement(
+        rows: Int,
+        goal: Goal = .performance,
+        capabilities: SiliconCapabilities = .current(),
+        maxTransitions: Int = 2,
+        precision: TensorDType = .float16
+    ) throws -> CoarsePlacementPlan? {
+        try require(rows > 0, "rows must be positive")
+        let priors = SiliconPriors.forCapabilities(capabilities)
+        let analysis = try graph.analyze(specializations: ["input": [rows, width]])
+        let stepByName = Dictionary(uniqueKeysWithValues: steps.map { ($0.name, $0) })
+
+        var availableBackends: [Backend] = [.accelerate]
+        if metal != nil || capabilities.hasMetal4 { availableBackends.append(.metal) }
+        if capabilities.aneTier != .none { availableBackends.append(.coreMLNeuralEngine) }
+
+        let menus = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.name, availableBackends) })
+        let nodeByName = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.name, $0) })
+
+        func weightBytes(for step: Step?) -> Int {
+            guard let step else { return 0 }
+            let count: Int
+            switch step.kernel {
+            case .projection(let w):
+                count = weights[w]?.elements.count ?? 0
+            default:
+                count = 0
+            }
+            return (try? precision.byteCount(elements: count)) ?? (count * 2)
+        }
+
+        func scalarObjective(ms: Double, backend: Backend) -> Double {
+            switch goal {
+            case .performance:
+                return ms
+            case .energy:
+                return priors.estimateStageMJ(backend: backend, ms: ms)
+            case .balanced:
+                // Additive weighted objective so stage costs remain separable under DP.
+                return 0.5 * ms + 0.5 * priors.estimateStageMJ(backend: backend, ms: ms)
+            }
+        }
+
+        let result = try graph.dpOptimalPlacement(
+            implementations: menus,
+            stageCost: { name, backend in
+                let macs = analysis.multiplyAccumulates[name] ?? 0
+                let outBytes = analysis.bytes[name] ?? 0
+                let inBytes = (nodeByName[name]?.inputs ?? []).reduce(0) { $0 + (analysis.bytes[$1] ?? 0) }
+                let wBytes = weightBytes(for: stepByName[name])
+                let ms = priors.estimateStageMS(
+                    backend: backend, macs: macs, bytesMoved: outBytes + inBytes + wBytes,
+                    precision: precision)
+                return scalarObjective(ms: ms, backend: backend)
+            },
+            transitionCost: { prevName, _, _, _ in
+                let bytes = analysis.bytes[prevName] ?? 0
+                let transferMS = priors.crossBackendFenceMS
+                    + (Double(bytes) / (max(1.0, priors.memoryBandwidthGBs) * 1e9)) * 1000.0
+                return scalarObjective(ms: transferMS, backend: .accelerate)
+            },
+            maxTransitions: maxTransitions)
+        guard let result else { return nil }
+        return CoarsePlacementPlan(
+            assignment: result.assignment,
+            totalCost: result.totalCost,
+            transitions: result.transitions,
+            goal: goal,
+            siliconLabel: priors.label)
+    }
+
     /// Does not compile, execute, access user tensors or install a plan.
     /// The estimate includes admission costs at the current residency.
     public func estimatePlacement(
-        rows: Int, expectedUses: Int = 1, resources: Resources = .current()
+        rows: Int, expectedUses: Int = 1, resources: Resources = .current(),
+        policy: AdaptationPolicy = .defaultForCurrentPlatform
     ) async throws -> ColdStartEstimate {
         let request = RequestClass("forward", shape: [rows, program.inputWidth])
         let table = try ColdCosts(self, request: request)
         let ready = await residentBlocks(rows: rows)
         return try table.rank(
-            resources: resources, resident: resident, expectedUses: expectedUses, residentBlocks: ready)
+            resources: resources, resident: resident, expectedUses: expectedUses,
+            residentBlocks: ready, policy: policy)
     }
 }
 

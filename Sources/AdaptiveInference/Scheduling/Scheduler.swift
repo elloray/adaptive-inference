@@ -66,6 +66,7 @@ public struct Scheduler: Sendable {
     public let identity: PlanIdentity
     public let baseline: String
     public let adaptive: Bool
+    public let policy: AdaptationPolicy
     private var measurements: [RequestClass: [String: Candidate]] = [:]
     private var continuationMixes = [RequestClass: Calibration.ContinuationMix]()
     private var blocked = Set<String>()
@@ -135,7 +136,8 @@ public struct Scheduler: Sendable {
     public init(
         identity: PlanIdentity, baseline: String, calibration: Calibration? = nil,
         adaptive: Bool = true, fallbackReason: String = "no matching calibration",
-        graphExecutions: [String: GraphExecution] = [:]
+        graphExecutions: [String: GraphExecution] = [:],
+        policy: AdaptationPolicy = .defaultForCurrentPlatform
     ) throws {
         try identity.validate()
         try require(identity.routes.contains { $0.id == baseline }, "unknown baseline")
@@ -147,10 +149,21 @@ public struct Scheduler: Sendable {
         self.identity = identity
         self.baseline = baseline
         self.adaptive = adaptive
+        self.policy = policy
         self.fallbackReason = fallbackReason
         if let plan = calibration {
             try plan.validate()
-            try require(plan.identity == identity && plan.baseline == baseline, "stale calibration")
+            let identityMatches: Bool
+            if policy == .mobileAdaptive {
+                identityMatches = plan.identity.model == identity.model
+                    && plan.identity.revision == identity.revision
+                    && plan.identity.routes == identity.routes
+                    && plan.identity.hardware.matchesStaticHardware(identity.hardware)
+                    && plan.baseline == baseline
+            } else {
+                identityMatches = plan.identity == identity && plan.baseline == baseline
+            }
+            try require(identityMatches, "stale calibration")
             blocked = Set(plan.failures.keys)
             for mix in plan.continuationMixes ?? [] { continuationMixes[mix.request] = mix }
             measurements = plan.matched.mapValues { $0.mapValues(Candidate.init) }
@@ -219,14 +232,27 @@ public struct Scheduler: Sendable {
         let hw = identity.hardware
         let key = Key(request: request, goal: goal)
         let prior = history[key]
+        let thermalTier = ThermalTier(rawThermal: resources.thermal)
+        let mobile = policy == .mobileAdaptive
+        let gpuContended = mobile && (resources.gpuQueueWaitMS ?? 0) >= 2.5
         let feasible = identity.routes.filter { route in
-            !blocked.contains(route.id) && allowed?.contains(route.id) != false
-                && (resident.contains(route.id) || route.additionalBytes == 0
-                    || (route.additionalBytes <= resources.available && resources.pressure == 1
-                        && resources.thermal < 2))
+            guard !blocked.contains(route.id) && allowed?.contains(route.id) != false else { return false }
+            if resident.contains(route.id) || route.additionalBytes == 0 { return true }
+            guard route.additionalBytes <= resources.available && resources.pressure == 1 else { return false }
+            if mobile {
+                // On iPhone 18 Pro+ / iPadOS 27, keep low-power ANE routes admissible
+                // under `.serious` thermal load so we steer to ANE instead of hot CPU.
+                if thermalTier == .critical { return route.targetsANE }
+                if thermalTier == .serious { return route.targetsANE || !route.usesHeavyGPU }
+                return true
+            }
+            return resources.thermal < 2
         }
-        let powerChanged = hw.powerSource != resources.powerSource || hw.lowPower != resources.lowPower
+        let powerChanged = !mobile && (hw.powerSource != resources.powerSource || hw.lowPower != resources.lowPower)
+        let effectiveGoal: Goal = (mobile && resources.lowPower && goal != .energy) ? .energy : goal
         guard let groups = measurements[request], !powerChanged, referenceReason == nil else {
+            // Never route an uncalibrated request class to an unverified accelerator.
+            // Preserve the baseline safety invariant and apply pacing if thermally elevated.
             guard feasible.contains(where: { $0.id == baseline }) else {
                 throw AdaptiveError("no safe fallback")
             }
@@ -234,10 +260,13 @@ public struct Scheduler: Sendable {
             let update = measurements[request] == nil || referenceReason != nil
                 ? nil : History(route: baseline, objective: nil)
             let reason = powerChanged ? "power conditions changed" : (referenceReason ?? fallbackReason)
-            let decision = Decision(
+            var decision = Decision(
                 route: baseline, requested: goal, objective: .performance, calibrated: false,
                 reason: goal == .performance ? reason : "power uncalibrated, reference only. " + reason,
                 switched: prior.map { $0.route != baseline } ?? false, estimatedMS: nil, estimatedMJ: nil)
+            if mobile && thermalTier.recommendedPacingMS > 0 {
+                decision.recommendedPacingMS = thermalTier.recommendedPacingMS
+            }
             return Proposal(decision: decision, key: key, prior: prior, update: update)
         }
 
@@ -247,10 +276,10 @@ public struct Scheduler: Sendable {
             }
         }
 
-        var objective = goal
-        var options = scores(goal)
+        var objective = effectiveGoal
+        var options = scores(effectiveGoal)
         var skippedCold = false
-        if goal != .performance {
+        if effectiveGoal != .performance {
             // An unmetered intact graph must not leave only a slower
             // reference and a partition in the energy comparison.
             // A reading for only one of several qualified routes cannot
@@ -263,7 +292,7 @@ public struct Scheduler: Sendable {
                 let measured = Set(options.map(\.name))
                 let missing = timed.filter { !measured.contains($0.name) }
                 if !missingReference, options.count >= 2, !missing.isEmpty,
-                    missing.allSatisfy({ !resident.contains($0.name) && groups[$0.name]?.warm[goal] != nil })
+                    missing.allSatisfy({ !resident.contains($0.name) && groups[$0.name]?.warm[effectiveGoal] != nil })
                 {
                     // All routes have warm energy evidence. A cold alternative
                     // without setup joules cannot enter the measured comparison.
@@ -312,6 +341,7 @@ public struct Scheduler: Sendable {
         var trial: History.Trial?
         var rolledBack = false
         var endTrial = false
+        let routeByID = Dictionary(uniqueKeysWithValues: identity.routes.map { ($0.id, $0) })
         // A low median may be explained by one lucky round. Screen *each*
         // contender against the paired reference before deciding to stay put.
         if let screen {
@@ -338,7 +368,35 @@ public struct Scheduler: Sendable {
                 }
             }
         }
-        if let screen, let execution = graphExecutions[pick.name] {
+        // Mobile thermal & 120Hz UI contention steering: when GPU is contended
+        // or the device enters `.serious`/`.critical` thermal tier (or Low Power
+        // Mode without metered joules), steer qualified GPU/parallel routes onto
+        // the independent, high-efficiency Dual ANE instead of degrading to CPU.
+        var mobileSteered = false
+        if mobile {
+            let needsANE = gpuContended || thermalTier.avoidsSustainedGPU
+                || (resources.lowPower && effectiveGoal != objective)
+            if needsANE, let currentRoute = routeByID[pick.name],
+                currentRoute.usesHeavyGPU || currentRoute.isParallelSplit
+            {
+                let aneCandidates = options.filter { item in
+                    guard let r = routeByID[item.name] else { return false }
+                    return r.targetsANE && !r.isParallelSplit
+                }
+                if let bestANE = aneCandidates.min(by: { $0.score < $1.score }) {
+                    pick = bestANE
+                    mobileSteered = true
+                    if gpuContended {
+                        reason = "diverted to ANE under 120Hz UI GPU contention"
+                    } else if thermalTier.avoidsSustainedGPU {
+                        reason = "steered to ANE under elevated thermal state"
+                    } else {
+                        reason = "biased to ANE in Low Power Mode"
+                    }
+                }
+            }
+        }
+        if !mobileSteered, let screen, let execution = graphExecutions[pick.name] {
             switch execution {
             case .whole where !screen.excluded.isEmpty:
                 reason = "intact graph retained after paired partition comparison"
@@ -350,7 +408,7 @@ public struct Scheduler: Sendable {
             }
         }
         var retainedPlacement = false
-        if adaptive,
+        if adaptive && !mobileSteered,
             let local = localAlternative(
                 to: pick, options: options, request: request, goal: goal, objective: objective,
                 resident: resident),
@@ -361,7 +419,7 @@ public struct Scheduler: Sendable {
             reason = "retained placement across request classes"
         }
 
-        if adaptive, let old, let active = options.first(where: { $0.name == old.route }) {
+        if adaptive && !mobileSteered, let old, let active = options.first(where: { $0.name == old.route }) {
             // Require three consistent observations, a margin over the new cost and
             // a minimum residence. Do not infer measured joules from latency.
             let recent = old.recent
@@ -390,7 +448,7 @@ public struct Scheduler: Sendable {
                 pick = next
                 trial = .init(from: active.name, observed: median(recent))
                 reason = "sustained regression, switched at request boundary"
-            } else if !retainedPlacement && previousUsable(old, active: active, best: pick) {
+            } else if !retainedPlacement && !mobileSteered && previousUsable(old, active: active, best: pick) {
                 pick = active
                 reason = "retained resident route"
             }
@@ -411,11 +469,23 @@ public struct Scheduler: Sendable {
             update = next
         }
         if skippedCold { reason += ". Cold alternatives without setup energy excluded" }
+        let effectiveCalibrated = effectiveGoal == objective
+        let reasonPrefix: String
+        if !effectiveCalibrated {
+            reasonPrefix = "power uncalibrated, latency fallback. "
+        } else if effectiveGoal != goal {
+            reasonPrefix = "low power mode biased to energy. "
+        } else {
+            reasonPrefix = ""
+        }
         var decision = Decision(
             route: pick.name, requested: goal, objective: objective,
-            calibrated: goal == objective,
-            reason: (goal == objective ? "" : "power uncalibrated, latency fallback. ") + reason,
-            switched: switched, estimatedMS: pick.ms, estimatedMJ: goal == objective ? pick.mj : nil)
+            calibrated: effectiveCalibrated,
+            reason: reasonPrefix + reason,
+            switched: switched, estimatedMS: pick.ms, estimatedMJ: effectiveCalibrated ? pick.mj : nil)
+        if mobile && thermalTier.recommendedPacingMS > 0 {
+            decision.recommendedPacingMS = thermalTier.recommendedPacingMS
+        }
         if let screen, let execution = graphExecutions[pick.name] {
             decision.graph = screen.receipt(for: execution)
             if !pairs.isEmpty { decision.graph?.parallelControls = pairs }

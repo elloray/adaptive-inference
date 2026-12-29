@@ -267,4 +267,212 @@ extension Dataflow {
             requested: goal, objective: objective, wholeIndex: whole?.index,
             candidates: candidates, excluded: excluded)
     }
+
+    /// Stage/block-level dynamic programming (`O(N * D^2)`) over sequential DAG
+    /// topologies (e.g. Transformer / Encoder-Decoder / VLM layer stacks).
+    /// Directly locates the globally optimal coarse-grained heterogeneous cut
+    /// points (such as ANE Encoder -> GPU Decoder or ANE Prefill -> GPU Decode)
+    /// without combinatorial placement enumeration.
+    public func dpOptimalPlacement(
+        implementations: [String: [Backend]],
+        stageCost: (String, Backend) -> Double?,
+        transitionCost: (String, Backend, String, Backend) -> Double?,
+        maxTransitions: Int = 2
+    ) throws -> (assignment: [String: Backend], totalCost: Double, transitions: Int)? {
+        try require(Set(implementations.keys) == Set(shapes.keys), "incomplete DP backend menus")
+        try require(maxTransitions >= 0, "invalid transition limit")
+        guard !nodes.isEmpty else { return nil }
+
+        // Group indivisible state/non-transfer components first so DP never splits them.
+        let indices = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { ($1.name, $0) })
+        var parent = Array(nodes.indices)
+        func root(_ x: Int) -> Int {
+            var cur = x
+            while parent[cur] != cur { cur = parent[cur] }
+            return cur
+        }
+        func unite(_ a: Int, _ b: Int) {
+            let ra = root(a), rb = root(b)
+            parent[max(ra, rb)] = min(ra, rb)
+        }
+        var stateOwner = [String: Int]()
+        for (i, node) in nodes.enumerated() {
+            if let key = node.state {
+                if let prev = stateOwner[key] { unite(prev, i) }
+                stateOwner[key] = i
+            }
+            for src in node.inputs {
+                let sIdx = indices[src]!
+                if !nodes[sIdx].mayTransfer { unite(sIdx, i) }
+            }
+        }
+        // Build ordered super-stages preserving topological order, collapsing
+        // any non-adjacent cross-stage edges (residual skip connections or
+        // parallel branches) into indivisible blocks so every cut edge is
+        // strictly between adjacent super-stages `s - 1 -> s` (exact DP).
+        func buildSuperStages() -> ([Int: Int], [[Int]]) {
+            var groups = [[Int]]()
+            var seen = [Int: Int]()
+            for i in nodes.indices {
+                let r = root(i)
+                if let pos = seen[r] {
+                    groups[pos].append(i)
+                } else {
+                    seen[r] = groups.count
+                    groups.append([i])
+                }
+            }
+            var nodeStage = [Int: Int]()
+            for (s, members) in groups.enumerated() {
+                for idx in members { nodeStage[idx] = s }
+            }
+            return (nodeStage, groups)
+        }
+        var (_, superStages) = buildSuperStages()
+        var merged = true
+        while merged {
+            merged = false
+            let (nodeStage, stages) = buildSuperStages()
+            superStages = stages
+            for (dstIdx, node) in nodes.enumerated() {
+                let dstS = nodeStage[dstIdx]!
+                for src in node.inputs {
+                    let srcIdx = indices[src]!
+                    let srcS = nodeStage[srcIdx]!
+                    if dstS > srcS + 1 {
+                        // Collapse interval [srcS...dstS] so skip edges stay internal.
+                        let anchor = stages[srcS][0]
+                        for s in (srcS + 1)...dstS {
+                            unite(anchor, stages[s][0])
+                        }
+                        merged = true
+                    }
+                }
+            }
+        }
+        let finalNodeStage: [Int: Int]
+        (finalNodeStage, superStages) = buildSuperStages()
+
+        // Compute valid common backends and aggregated stage cost per super-stage.
+        var menus = [[Backend]]()
+        var costs = [[Backend: Double]]()
+        for members in superStages {
+            var common = implementations[nodes[members[0]].name] ?? []
+            for idx in members.dropFirst() {
+                let opts = implementations[nodes[idx].name] ?? []
+                common.removeAll { !opts.contains($0) }
+            }
+            guard !common.isEmpty else { return nil }
+            var table = [Backend: Double]()
+            for device in common {
+                var sum = 0.0
+                var valid = true
+                for idx in members {
+                    guard let c = stageCost(nodes[idx].name, device), c.isFinite, c >= 0 else {
+                        valid = false
+                        break
+                    }
+                    sum += c
+                }
+                if valid { table[device] = sum }
+            }
+            let validDevices = common.filter { table[$0] != nil }
+            guard !validDevices.isEmpty else { return nil }
+            menus.append(validDevices)
+            costs.append(table)
+        }
+
+        // DP state: dp[stage][backendIndex][transitionsUsed] = (cost, prevBackendIndex)
+        struct Cell {
+            let cost: Double
+            let prev: Int
+        }
+        let stageCount = superStages.count
+        var dp = Array(
+            repeating: [Int: [Int: Cell]](),
+            count: stageCount)
+
+        for (bIdx, device) in menus[0].enumerated() {
+            dp[0][bIdx] = [0: Cell(cost: costs[0][device]!, prev: -1)]
+        }
+
+        for s in 1..<stageCount {
+            // Collect every distinct tensor crossing the cut `s - 1 -> s` so
+            // multi-output super-stages (e.g., parallel branches) account for
+            // every live activation transferred across the boundary.
+            var cutTransfers = [(src: String, dst: String)]()
+            var seenSources = Set<String>()
+            for dstIdx in superStages[s] {
+                let dstNode = nodes[dstIdx]
+                for src in dstNode.inputs {
+                    guard let srcIdx = indices[src], finalNodeStage[srcIdx] == s - 1 else { continue }
+                    if seenSources.insert(src).inserted {
+                        cutTransfers.append((src: src, dst: dstNode.name))
+                    }
+                }
+            }
+            for (bIdx, currDev) in menus[s].enumerated() {
+                let ownCost = costs[s][currDev]!
+                var bestForT = [Int: Cell]()
+                for (pIdx, prevDev) in menus[s - 1].enumerated() {
+                    guard let prevMap = dp[s - 1][pIdx] else { continue }
+                    let changed = prevDev != currDev
+                    var moveCost = 0.0
+                    var validMove = true
+                    if changed {
+                        for edge in cutTransfers {
+                            guard let tc = transitionCost(edge.src, prevDev, edge.dst, currDev),
+                                tc.isFinite, tc >= 0
+                            else {
+                                validMove = false
+                                break
+                            }
+                            moveCost += tc
+                        }
+                    }
+                    guard validMove else { continue }
+                    for (tUsed, prevCell) in prevMap {
+                        let nextT = tUsed + (changed ? 1 : 0)
+                        guard nextT <= maxTransitions else { continue }
+                        let candidate = prevCell.cost + moveCost + ownCost
+                        if let existing = bestForT[nextT], existing.cost <= candidate { continue }
+                        bestForT[nextT] = Cell(cost: candidate, prev: pIdx)
+                    }
+                }
+                if !bestForT.isEmpty { dp[s][bIdx] = bestForT }
+            }
+        }
+
+        // Backtrack minimum-cost terminal state.
+        var bestEnd: (bIdx: Int, tUsed: Int, cost: Double)?
+        for (bIdx, map) in dp[stageCount - 1] {
+            for (tUsed, cell) in map {
+                if let current = bestEnd {
+                    if cell.cost < current.cost || (cell.cost == current.cost && tUsed < current.tUsed) {
+                        bestEnd = (bIdx, tUsed, cell.cost)
+                    }
+                } else {
+                    bestEnd = (bIdx, tUsed, cell.cost)
+                }
+            }
+        }
+        guard let end = bestEnd else { return nil }
+        var chosen = [Backend](repeating: menus[0][0], count: stageCount)
+        var curB = end.bIdx
+        var curT = end.tUsed
+        for s in stride(from: stageCount - 1, through: 0, by: -1) {
+            let dev = menus[s][curB]
+            chosen[s] = dev
+            if s > 0 {
+                let prevB = dp[s][curB]![curT]!.prev
+                if menus[s - 1][prevB] != dev { curT -= 1 }
+                curB = prevB
+            }
+        }
+        var assignment = [String: Backend]()
+        for (s, members) in superStages.enumerated() {
+            for idx in members { assignment[nodes[idx].name] = chosen[s] }
+        }
+        return (assignment, end.cost, end.tUsed)
+    }
 }

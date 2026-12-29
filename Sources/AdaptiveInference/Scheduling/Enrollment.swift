@@ -37,7 +37,8 @@ struct Enrollment: Sendable {
         return try Engine(
             model, goal: goal, mode: mode, calibration: plan, meter: options.meter,
             sharedPower: options.sharedPower, planSource: source,
-            completedReference: handler, allowColdChecks: allowChecks)
+            completedReference: handler, allowColdChecks: allowChecks,
+            policy: options.adaptationPolicy)
     }
 }
 
@@ -75,9 +76,30 @@ extension LoadOptions {
         }
         if case .fixed = mode { return Enrollment(.fixed) }
 
+        let mobileDecoupled = adaptationPolicy == .mobileAdaptive
+
         func cached() throws -> Enrollment? {
-            guard let plan = try plans.load(for: identity), plan.baseline == baseline else { return nil }
-            return Enrollment(.cached, plan: plan)
+            if let plan = try plans.load(for: identity, allowPowerDecoupled: mobileDecoupled),
+                plan.baseline == baseline
+            {
+                return Enrollment(.cached, plan: plan)
+            }
+            // Check shipped pre-calibrated device-class plans (e.g. A20 Pro / M5 iPad)
+            // for 0 ms cold start without running on-device calibration sweeps.
+            if let prebakedURL = PrebakedPlanRegistry.shared.lookup(
+                model: identity.model, revision: identity.revision)
+            {
+                let prebaked: Calibration?
+                if mobileDecoupled {
+                    prebaked = try? Calibration.loadCompatible(from: prebakedURL, identity: identity)
+                } else {
+                    prebaked = try? Calibration.load(from: prebakedURL, identity: identity)
+                }
+                if let prebaked, prebaked.baseline == baseline {
+                    return Enrollment(.cached, plan: prebaked)
+                }
+            }
+            return nil
         }
         if let hit = try cached() { return hit }
         guard case .dynamic = mode else { return Enrollment(.baseline) }
@@ -96,9 +118,14 @@ extension LoadOptions {
             guard await collector.ready else { return Enrollment(.collecting, collector: collector) }
             session = collector
         }
-        guard resources.pressure == 1, resources.thermal < 2,
-            resources.lowPower == identity.hardware.lowPower,
-            resources.powerSource == identity.hardware.powerSource
+        // Mobile policy decouples AC/Battery power source when loading or
+        // installing plans, but active calibration sweeps must still defer
+        // under Low Power Mode so throttled timings never pollute portable plans.
+        let powerOK = mobileDecoupled
+            ? !resources.lowPower
+            : (resources.lowPower == identity.hardware.lowPower
+                && resources.powerSource == identity.hardware.powerSource)
+        guard resources.pressure == 1, resources.thermal < 2, powerOK
         else { return Enrollment(.deferred) }
 
         // Do not block a foreground caller behind a long calibration. Another
@@ -106,7 +133,10 @@ extension LoadOptions {
         let lock: FileLock
         do {
             try FileManager.default.createDirectory(at: plans.root, withIntermediateDirectories: true)
-            let file = try plans.path(for: identity).appendingPathExtension("lock")
+            let targetPath = mobileDecoupled
+                ? try plans.staticPath(for: identity)
+                : try plans.path(for: identity)
+            let file = targetPath.appendingPathExtension("lock")
             lock = try FileLock(file, wait: false)
         } catch { return Enrollment(.deferred) }
         defer { withExtendedLifetime(lock) {} }
@@ -148,7 +178,11 @@ extension LoadOptions {
         if let hit = try cached() { return hit }
         try Task.checkCancellation()
         do {
-            try plans.install(table)
+            if mobileDecoupled {
+                try plans.installPortable(table)
+            } else {
+                try plans.install(table)
+            }
             return Enrollment(bundled ? .bundled : .local, plan: table)
         } catch { return Enrollment(.installFailed) }
     }

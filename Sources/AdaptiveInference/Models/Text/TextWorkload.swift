@@ -23,7 +23,8 @@ public struct Generation: Sendable {
 public struct TextWorkload: Workload {
     private enum Execution: Sendable {
         case stream(String)
-        case fused(ProjectionDevice)
+        case fused(ProjectionDevice, KVStoragePrecision)
+        case gpuHead(MetalExecutor, KVStoragePrecision, quantized4Bit: Bool)
         case full
         case exported(TextProgram)
     }
@@ -35,6 +36,8 @@ public struct TextWorkload: Workload {
     public let graphExecutions: [String: GraphExecution]
     private let implementations: [String: Execution]
     private let streaming: StreamCompiler
+    private let headCache: PreparationPool<Bool, MetalLanguageHead>?
+    private let headEvictionToken: MemoryWarningToken?
     private let budget: MemoryBudget
     private let pageSize = 16
     private let eagerBytesPerRow: Int
@@ -69,10 +72,10 @@ public struct TextWorkload: Workload {
         }
         try register(baseline, .stream("host"), .accelerate, "paged")
         try register("cpu/full", .full, .accelerate, "recompute")
-        try register("cpu/fused", .fused(.cpu), .accelerate, "fused")
+        try register("cpu/fused", .fused(.cpu, .float32), .accelerate, "fused")
         if let metal {
             _ = try graph.projectionCuts(using: .metal)
-            try register("mps/paged", .fused(.gpu(metal)), .metal, "projection")
+            try register("mps/paged", .fused(.gpu(metal), .float32), .metal, "projection")
             forms["mps/paged"] = .mixed
         }
         for item in programs {
@@ -81,6 +84,23 @@ public struct TextWorkload: Workload {
             try register(name, .exported(item), .coreAI(item.program.preference), item.identity)
         }
         resident = Set(execution.keys)
+        // Mobile-optimized FP16 KV and GPU-resident device-argmax head routes
+        // are prepared on demand and qualified through normal screening/calibration.
+        try register("cpu/f16-kv", .fused(.cpu, .float16), .accelerate, "fused-f16-kv")
+        if let metal {
+            let cache = try PreparationPool<Bool, MetalLanguageHead>(capacity: 2)
+            headCache = cache
+            headEvictionToken = MemoryWarningToken {
+                Task(priority: .utility) { _ = await cache.evictUnpinned() }
+            }
+            try register("gpu/f16-kv", .gpuHead(metal, .float16, quantized4Bit: false), .metal, "gpu-head-f16-kv")
+            forms["gpu/f16-kv"] = .mixed
+            try register("gpu/q4-head", .gpuHead(metal, .float16, quantized4Bit: true), .metal, "gpu-head-q4-f16-kv")
+            forms["gpu/q4-head"] = .mixed
+        } else {
+            headCache = nil
+            headEvictionToken = nil
+        }
         func withHead(_ stages: [Route.Stage]) -> [Route.Stage] {
             [Route.Stage("embedding", on: .accelerate)] + Array(stages.dropFirst())
                 + [Route.Stage("last_norm", on: .accelerate), Route.Stage("logits", on: .accelerate)]
@@ -129,12 +149,20 @@ public struct TextWorkload: Workload {
     public func residentRoutes(for request: RequestClass) async -> Set<String> {
         guard let key = streamKey(request) else { return [] }
         let warm = await streaming.resident(key)
-        return resident.union(warm.intersection(implementations.keys))
+        var ready = resident.union(warm.intersection(implementations.keys))
+        ready.insert("cpu/f16-kv")
+        if let headCache {
+            if await headCache.ready(false) { ready.insert("gpu/f16-kv") }
+            if await headCache.ready(true) { ready.insert("gpu/q4-head") }
+        }
+        return ready
     }
 
     private struct Prepared: Sendable {
         let backend: Execution
         let binding: StreamBinding?
+        let gpuHead: MetalLanguageHead?
+        let setupMS: Double
     }
 
     /// The eager controls do not tile their row activations. Bound their
@@ -174,14 +202,40 @@ public struct TextWorkload: Workload {
             let binding = try await streaming.bind(
                 key, route: id, capacity: capacity, resources: resources, interface: .lastRow,
                 outputScratch: headBytes)
-            return Prepared(backend: implementation, binding: binding)
-        case .fused:
+            return Prepared(backend: implementation, binding: binding, gpuHead: nil, setupMS: binding.setupMS)
+        case .fused(_, let precision):
             let pages = model.windows.reduce(0) { n, window in
                 n + (min(window ?? capacity, capacity) - 1) / pageSize + 1
             }
-            bytes = try product([pages, pageSize, model.attention.kvWidth, 8])
+            let planeBytes = try precision.bytesPerPlane(
+                rows: try product([pages, pageSize]), kvWidth: model.attention.kvWidth,
+                kvHeads: model.attention.kvHeads)
+            bytes = try product([planeBytes, 2])
             guard bytes <= available else { throw AdmissionFailure.insufficientMemory }
             try checkEager(rows: key.shape[0], available: available - bytes, fused: true)
+        case .gpuHead(let metal, let precision, let quantized4Bit):
+            guard let headCache else { throw AdmissionFailure.unavailable }
+            let pages = model.windows.reduce(0) { n, window in
+                n + (min(window ?? capacity, capacity) - 1) / pageSize + 1
+            }
+            let planeBytes = try precision.bytesPerPlane(
+                rows: try product([pages, pageSize]), kvWidth: model.attention.kvWidth,
+                kvHeads: model.attention.kvHeads)
+            bytes = try product([planeBytes, 2])
+            let alreadyResident = await headCache.ready(quantized4Bit)
+            let headWeightBytes = alreadyResident ? 0 : try model.estimatedGPUHeadBytes(
+                quantized4Bit: quantized4Bit, maxBufferLength: metal.device.maxBufferLength)
+            guard bytes <= budget.remaining, headWeightBytes <= available, bytes <= available - headWeightBytes else {
+                throw AdmissionFailure.insufficientMemory
+            }
+            try checkEager(rows: key.shape[0], available: available - bytes - headWeightBytes, fused: true)
+            let start = ContinuousClock.now
+            let decoder = model
+            let gpuHead = try await headCache.withValue(quantized4Bit) {
+                try decoder.makeGPUHead(on: metal, quantized4Bit: quantized4Bit)
+            } use: { head, _ in head }
+            let setupMS = milliseconds(.now - start)
+            return Prepared(backend: implementation, binding: nil, gpuHead: gpuHead, setupMS: setupMS)
         case .full:
             try checkEager(rows: capacity, available: available, fused: false)
             bytes = 0
@@ -190,7 +244,7 @@ public struct TextWorkload: Workload {
             bytes = graph.stateBytes
         }
         if bytes > budget.remaining || bytes > available { throw AdmissionFailure.insufficientMemory }
-        return Prepared(backend: implementation, binding: nil)
+        return Prepared(backend: implementation, binding: nil, gpuHead: nil, setupMS: 0)
     }
 
     public func admit(_ request: RequestClass, route: String, resources: Resources) async throws {
@@ -201,7 +255,7 @@ public struct TextWorkload: Workload {
         -> BoundRoute<Prompt, Generation>
     {
         let prepared = try await prepare(request, route: route, resources: resources)
-        return BoundRoute(adaptiveSetupMS: prepared.binding?.setupMS ?? 0) { input, policy in
+        return BoundRoute(adaptiveSetupMS: prepared.setupMS) { input, policy in
             guard try self.classify(input) == request else { throw AdaptiveError("wrong generation class") }
             let result = try await self.generate(input, prepared, compareLogits: false, policy: policy)
             return (result, result.residency)
@@ -250,7 +304,8 @@ public struct TextWorkload: Workload {
         let start = ContinuousClock.now
         let cached: TextSession?, exported: TextProgramSession?, lease: MemoryBudget.Reservation?
         var stream: StreamState?
-        var logits: Matrix
+        var logits: Matrix?
+        var gpuToken: Int?
         var context = input.tokens
         switch prepared.backend {
         case .stream:
@@ -264,12 +319,25 @@ public struct TextWorkload: Workload {
             cached = nil
             exported = nil
             lease = nil
-        case .fused(let device):
-            let session = try model.session(device: device, pageSize: pageSize, fused: true, budget: budget)
+        case .fused(let device, let precision):
+            let session = try model.session(
+                device: device, pageSize: pageSize, fused: true, budget: budget, precision: precision)
             cached = session
             exported = nil
             lease = nil
             logits = try await session.prefill(context)
+        case .gpuHead(let metal, let precision, _):
+            guard let gpuHead = prepared.gpuHead else { throw AdaptiveError("missing GPU language head") }
+            let session = try model.session(
+                device: .gpu(metal), pageSize: pageSize, fused: true, budget: budget, precision: precision)
+            cached = session
+            exported = nil
+            lease = nil
+            let hidden = try await session.prefillHidden(context)
+            gpuToken = try await gpuHead.nextToken(from: hidden).token
+            if compareLogits {
+                logits = try model.logits(hidden, device: .gpu(metal))
+            }
         case .full:
             cached = nil
             exported = nil
@@ -300,15 +368,27 @@ public struct TextWorkload: Workload {
             try Task.checkCancellation()
             let referenceToken: Int?
             if compareLogits {
+                guard let currentLogits = logits else { throw AdaptiveError("missing logits for comparison") }
                 let reference = try model.step(context, at: 0, pages: nil, on: .cpu, fused: false)
-                let error = try logits.relativeError(to: reference)
+                let error = try currentLogits.relativeError(to: reference)
                 try require(error < 0.005, "text step \(i) relative L2 \(error) exceeded the threshold")
                 referenceToken = reference.elements.indices.max { reference.elements[$0] < reference.elements[$1] }
+                if let gpuToken, gpuToken != referenceToken {
+                    throw AdaptiveError("GPU language head argmax token disagrees with reference")
+                }
             } else {
                 referenceToken = nil
             }
-            guard let token = logits.elements.indices.max(by: { logits.elements[$0] < logits.elements[$1] })
-            else { throw AdaptiveError("no logits") }
+            let token: Int
+            if let direct = gpuToken {
+                token = direct
+            } else if let currentLogits = logits,
+                let best = currentLogits.elements.indices.max(by: { currentLogits.elements[$0] < currentLogits.elements[$1] })
+            {
+                token = best
+            } else {
+                throw AdaptiveError("no logits")
+            }
             output.append(token)
             if probeFullHorizon && referenceToken != token {
                 throw AdaptiveError("generated greedy token disagrees with host")
@@ -334,6 +414,12 @@ public struct TextWorkload: Workload {
                         await policy?.decline(liveKey)
                     }
                     throw error
+                }
+            } else if let cached, case .gpuHead(let metal, _, _) = prepared.backend, let gpuHead = prepared.gpuHead {
+                let hidden = try await cached.decodeHidden(token)
+                gpuToken = try await gpuHead.nextToken(from: hidden).token
+                if compareLogits {
+                    logits = try model.logits(hidden, device: .gpu(metal))
                 }
             } else if let cached {
                 logits = try await cached.decode(token)

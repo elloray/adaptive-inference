@@ -34,25 +34,40 @@ struct StreamCompiler: Sendable {
     let placements: [String: Placement]
     let routes: [Route]
     let metal: MetalExecutor?
+    let shapeBucket: ShapeBucket?
     private struct PreparedKernels: Sendable {
         let value: MetalSequence
         let setupMS: Double
     }
     private let metalCache: PreparationPool<Bool, PreparedKernels>
+    private let metalEvictionToken: MemoryWarningToken
     private let cache: RegionCache
     private let expertCache: ExpertCache?
     let rowAnalysis: Dataflow.Analysis
     private var liveBytesPerRow: Int { rowAnalysis.peakBytes }
 
+    /// On iOS 27 (iPhone 18 Pro+ / iPadOS 27), bucket variable prompt tails into
+    /// canonical power-of-2 shapes to eliminate ANE/MPSGraph recompilation thrash.
+    static var defaultShapeBucket: ShapeBucket? {
+        #if os(iOS)
+        return .canonical
+        #else
+        return nil
+        #endif
+    }
+
     init(
         program: TensorProgram, schema: GraphStateSchema, maxRows: Int, budget: MemoryBudget,
-        metal: MetalExecutor?, allowANE: Bool, chunkLimit: Int = 2048, expertCache: ExpertCache? = nil
+        metal: MetalExecutor?, allowANE: Bool, chunkLimit: Int = 2048, expertCache: ExpertCache? = nil,
+        shapeBucket: ShapeBucket? = StreamCompiler.defaultShapeBucket,
+        halfPrecisionGPU: Bool = RegionCache.defaultHalfPrecisionGPU
     ) throws {
         self.program = program
         self.schema = schema
         self.maxRows = maxRows
         self.budget = budget
         self.metal = metal
+        self.shapeBucket = shapeBucket
         try require(maxRows > 0 && maxRows <= Int(Int32.max), "invalid graph session capacity")
         let analysis = try program.analyze(rows: 1)
         let perRow = analysis.peakBytes
@@ -66,7 +81,11 @@ struct StreamCompiler: Sendable {
         // number of steps issued to a single threadgroup before yielding.
         let chunk = recurrent.isEmpty ? chunkLimit : min(64, chunkLimit)
         chunkRows = min(maxRows, chunk, max(1, (64 << 20) / perRow))
-        metalCache = try PreparationPool(capacity: 2)
+        let metalPool = try PreparationPool<Bool, PreparedKernels>(capacity: 2)
+        metalCache = metalPool
+        metalEvictionToken = MemoryWarningToken {
+            Task(priority: .utility) { _ = await metalPool.evictUnpinned() }
+        }
         let filterBytes = MetalSequence.filterNames(program).reduce(0) { total, key in
             total + (program.weights[key]?.elements.count ?? 0) * MemoryLayout<Float>.stride
         }
@@ -197,7 +216,7 @@ struct StreamCompiler: Sendable {
         } else { self.expertCache = nil }
         self.placements = placements
         self.routes = routes
-        cache = try RegionCache(grouped: true)
+        cache = try RegionCache(grouped: true, halfPrecisionGPU: halfPrecisionGPU)
     }
 
     private func specializations(_ prompt: Int, decoding: Bool) -> [Int] {
@@ -206,6 +225,16 @@ struct StreamCompiler: Sendable {
         if tail != 0 { result.append(tail) }
         if decoding && !result.contains(1) { result.append(1) }
         return result
+    }
+
+    /// Maps an arbitrary chunk/tail row count onto a canonical `ShapeBucket`
+    /// when all blocks in `path` are strictly row-independent.
+    func bucketedRows(_ rows: Int, for path: GeneratedPath) -> Int {
+        guard let shapeBucket, rows > 1, !path.blocks.isEmpty,
+            path.blocks.allSatisfy(\.region.isRowIndependent)
+        else { return rows }
+        guard let bucket = try? shapeBucket.select(for: rows) else { return rows }
+        return bucket <= chunkRows ? bucket : rows
     }
 
     func accepts(_ key: RequestClass) -> Bool {
@@ -250,7 +279,14 @@ struct StreamCompiler: Sendable {
     func readyComponents(_ key: RequestClass) async -> Set<String> {
         var result = Set<String>()
         let decoding = key.expectedSteps > 0 || key.phase == Self.openPhase
-        for rows in specializations(key.shape[0], decoding: decoding) {
+        let logicalShapes = specializations(key.shape[0], decoding: decoding)
+        var checkedRows = Set(logicalShapes)
+        if let shapeBucket {
+            for r in logicalShapes where r > 1 {
+                if let b = try? shapeBucket.select(for: r), b <= chunkRows { checkedRows.insert(b) }
+            }
+        }
+        for rows in checkedRows {
             for id in await cache.resident(rows: rows) {
                 result.insert(Self.specialization(id, rows: rows))
             }
@@ -265,16 +301,19 @@ struct StreamCompiler: Sendable {
     func resident(_ key: RequestClass) async -> Set<String> {
         guard accepts(key) else { return [] }
         let shapes = specializations(key.shape[0], decoding: false)
-        var prompt = await cache.resident(rows: shapes[0])
-        for rows in shapes.dropFirst() { prompt.formIntersection(await cache.resident(rows: rows)) }
         let decoding = key.expectedSteps > 0 || key.phase == Self.openPhase
-        var full = prompt
-        if decoding && !shapes.contains(1) { full.formIntersection(await cache.resident(rows: 1)) }
         var ready = Set<String>()
         if expertCache != nil { ready = await readyComponents(key) }
         var result: Set<String> = [Self.recompute]
         let kernels = await metalCache.ready(false)
         let residentRows = await metalCache.ready(true)
+        var residentByRows = [Int: Set<String>]()
+        func warmIDs(rows: Int) async -> Set<String> {
+            if let hit = residentByRows[rows] { return hit }
+            let ids = await cache.resident(rows: rows)
+            residentByRows[rows] = ids
+            return ids
+        }
         for (id, p) in placements where p.accepts(key) {
             if p.storage == .privateMetal && !(p.residentRows ? residentRows : kernels) { continue }
             if let experts = p.experts {
@@ -283,8 +322,20 @@ struct StreamCompiler: Sendable {
                     items.allSatisfy({ $0.plan.shared.blocks.isEmpty || ready.contains($0.regionKey) })
                 else { continue }
             }
-            let warm = p.promptOnlyRegions ? prompt : full
-            if p.path.blocks.isEmpty || warm.contains(p.path.id) { result.insert(id) }
+            if p.path.blocks.isEmpty {
+                result.insert(id)
+                continue
+            }
+            var needed = Set(shapes.map { bucketedRows($0, for: p.path) })
+            if decoding && !p.promptOnlyRegions { needed.insert(bucketedRows(1, for: p.path)) }
+            var allWarm = true
+            for r in needed {
+                if !(await warmIDs(rows: r)).contains(p.path.id) {
+                    allWarm = false
+                    break
+                }
+            }
+            if allWarm { result.insert(id) }
         }
         return result
     }
@@ -314,12 +365,14 @@ struct StreamCompiler: Sendable {
         }
         let remaining = resources.available - outputScratch
         let shapes = specializations(rows, decoding: capacity > rows && !placement.promptOnlyRegions)
+        let compileShapes = Set(shapes.map { bucketedRows($0, for: path) })
+        let maxCompiled = max(shapes[0], compileShapes.max() ?? shapes[0])
         let parameters = path.blocks.reduce(0) { $0 + $1.weightBytes }
         let immutable = placement.route.additionalBytes - parameters
-        guard immutable <= remaining, parameters <= (remaining - immutable) / shapes.count else {
+        guard immutable <= remaining, parameters <= (remaining - immutable) / max(1, compileShapes.count) else {
             throw AdmissionFailure.insufficientMemory
         }
-        var workspace = remaining - immutable - parameters * shapes.count
+        var workspace = remaining - immutable - parameters * compileShapes.count
         var expertItems = [StreamExperts.Item]()
         var expertStep = 0
         if let experts = placement.experts {
@@ -370,10 +423,10 @@ struct StreamCompiler: Sendable {
         // On heterogeneous routes, allow both device layouts plus the host view.
         let views = placement.storage == .privateMetal || !path.blocks.isEmpty ? 3 : 2
         let scratch = workspace - inputBytes - outputBytes
-        guard liveBytesPerRow <= scratch / shapes[0] / views else {
+        guard liveBytesPerRow <= scratch / maxCompiled / views else {
             throw AdmissionFailure.insufficientMemory
         }
-        let stateHeadroom = scratch - liveBytesPerRow * shapes[0] * views
+        let stateHeadroom = scratch - liveBytesPerRow * maxCompiled * views
         let admitted = allowGrowth
             ? try openCapacity(after: rows, storage: placement.storage, maxBytes: stateHeadroom)
             : capacity
@@ -430,10 +483,17 @@ struct StreamCompiler: Sendable {
                 kernels = nil
             }
             var prepared = [Int: [RegionExecutable]]()
+            var preparedByCompiled = [Int: [RegionExecutable]]()
             for n in shapes {
-                let item = try await cache.prepare(path, rows: n, metal: metal)
-                prepared[n] = item.blocks
-                setup += item.setupMS
+                let targetRows = bucketedRows(n, for: path)
+                if let cached = preparedByCompiled[targetRows] {
+                    prepared[n] = cached
+                } else {
+                    let item = try await cache.prepare(path, rows: targetRows, metal: metal)
+                    preparedByCompiled[targetRows] = item.blocks
+                    prepared[n] = item.blocks
+                    setup += item.setupMS
+                }
             }
             var experts = [StreamExperts.Key: [String: ExpertExecution]]()
             for item in plan.expertItems {

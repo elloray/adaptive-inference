@@ -3,6 +3,10 @@ import Foundation
 
 extension Preference {
     var coreMLConfiguration: MLModelConfiguration {
+        coreMLConfiguration(functionName: nil)
+    }
+
+    func coreMLConfiguration(functionName: String?, allowLowPrecisionGPU: Bool = false) -> MLModelConfiguration {
         let config = MLModelConfiguration()
         switch self {
         case .system: config.computeUnits = .all
@@ -10,6 +14,8 @@ extension Preference {
         case .gpu: config.computeUnits = .cpuAndGPU
         case .ane: config.computeUnits = .cpuAndNeuralEngine
         }
+        config.allowLowPrecisionAccumulationOnGPU = allowLowPrecisionGPU
+        if let functionName { config.functionName = functionName }
         return config
     }
 }

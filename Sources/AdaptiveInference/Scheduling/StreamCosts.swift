@@ -45,8 +45,10 @@ extension StreamCompiler {
             guard let form = forms[id],
                 let plan = try? footprint(
                     key, route: name, capacity: capacity, resources: resources, interface: interface,
-                    outputScratch: scratch, allowGrowth: growing),
-                RegionCache.canRetainGroup(plan.placement.path, shapes: plan.shapes.count)
+                    outputScratch: scratch, allowGrowth: growing)
+            else { continue }
+            let compiledShapes = Set(plan.shapes.map { bucketedRows($0, for: plan.placement.path) })
+            guard RegionCache.canRetainGroup(plan.placement.path, shapes: max(1, compiledShapes.count))
             else { continue }
             if let phases = plan.placement.experts {
                 let combined = GeneratedPath(plan.placement.path.blocks + phases.prompt.shared.blocks)
@@ -118,10 +120,17 @@ extension StreamCompiler {
                 bill.metal = bill.metal || !ane || metal != nil
                 setup += (ane ? 64.0 : 16.0) * 1_048_576 + Double(block.weightBytes)
             }
-            for n in plan.shapes { bill.preparation.append((Self.specialization(path.id, rows: n), setup)) }
+            var seenShapes = Set<Int>()
+            for n in plan.shapes {
+                let targetRows = bucketedRows(n, for: path)
+                if seenShapes.insert(targetRows).inserted {
+                    bill.preparation.append((Self.specialization(path.id, rows: targetRows), setup))
+                }
+            }
         }
 
         let parallel = Double(max(4, min(hardware.cores, 16) * 2))
+        let siliconPriors = SiliconPriors.forCapabilities(SiliconCapabilities.current(profile: hardware))
         var reads = 0.0, writes = 0.0
         let tile = plan.shapes[0], full = prompt / tile, tail = prompt % tile
         // A composed graph can supply an already resident input. Every
@@ -211,7 +220,7 @@ extension StreamCompiler {
                 if unit == .accelerate {
                     bill.host += max(traffic, arithmetic / lanes)
                 } else {
-                    let speed = unit == .coreMLNeuralEngine ? 5.0 : 4.0
+                    let speed = siliconPriors.relativeComputeSpeedup(for: unit)
                     bill.device += max(traffic / 2, arithmetic / (parallel * speed))
                     bill.largest = max(bill.largest, bytes * rows, weight)
                 }

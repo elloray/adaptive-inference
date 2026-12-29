@@ -8,9 +8,11 @@ import Synchronization
 /// including both arms of a residual, stay inside a single MPSGraph invocation.
 actor GPURegion {
     nonisolated let order: ResidentTensor.Order
+    nonisolated let halfPrecision: Bool
+    nonisolated let rows: Int
     private let metal: MetalExecutor
     private let executable: MPSGraphExecutable
-    private let rows, inputWidth, outputWidth: Int
+    private let inputWidth, outputWidth: Int
 
     nonisolated static func supports(_ step: TensorProgram.Step) -> Bool {
         switch step.kernel {
@@ -27,15 +29,17 @@ actor GPURegion {
     }
 
     init(
-        _ region: TensorRegion, rows: Int, metal: MetalExecutor, order: ResidentTensor.Order = .rows
+        _ region: TensorRegion, rows: Int, metal: MetalExecutor, order: ResidentTensor.Order = .rows,
+        halfPrecision: Bool = false
     ) throws {
         self.order = order
+        self.halfPrecision = halfPrecision
         self.metal = metal
         self.rows = rows
         inputWidth = region.inputWidth
         outputWidth = region.outputWidth
         executable = try autoreleasepool {
-            try Self.compile(region, rows: rows, metal: metal, order: order)
+            try Self.compile(region, rows: rows, metal: metal, order: order, halfPrecision: halfPrecision)
         }
     }
 
@@ -58,9 +62,12 @@ actor GPURegion {
     }
 
     private static func compile(
-        _ region: TensorRegion, rows: Int, metal: MetalExecutor, order: ResidentTensor.Order
+        _ region: TensorRegion, rows: Int, metal: MetalExecutor, order: ResidentTensor.Order,
+        halfPrecision: Bool
     ) throws -> MPSGraphExecutable {
-        let limit = min(Int(Int32.max), metal.device.maxBufferLength / MemoryLayout<Float>.stride)
+        let mpsType: MPSDataType = halfPrecision ? .float16 : .float32
+        let elemStride = halfPrecision ? MemoryLayout<Float16>.stride : MemoryLayout<Float>.stride
+        let limit = min(Int(Int32.max), metal.device.maxBufferLength / elemStride)
         func checkSize(_ height: Int, _ width: Int) throws {
             guard try product([height, width]) <= limit else { throw AdmissionFailure.insufficientMemory }
         }
@@ -76,7 +83,8 @@ actor GPURegion {
         let channelAxis = channelMajor ? 0 : 1
         let dimensions = Self.dimensions(order, rows, region.inputWidth)
         let feed = graph.placeholder(shape: dimensions, dataType: .float32, name: nil)
-        var tensors = [region.input: feed]
+        let computeFeed = halfPrecision ? graph.cast(feed, to: .float16, name: nil) : feed
+        var tensors = [region.input: computeFeed]
         let widths = region.widths
         var constants = [String: MPSGraphTensor]()
         func constant(_ key: String, _ height: Int, _ width: Int) throws -> MPSGraphTensor {
@@ -85,8 +93,15 @@ actor GPURegion {
             }
             if let value = constants[key] { return value }
             try checkSize(height, width)
-            let bytes = matrix.elements.withUnsafeBytes { Data($0) }
-            let value = graph.constant(bytes, shape: shape(height, width), dataType: .float32)
+            let value: MPSGraphTensor
+            if halfPrecision {
+                let halves = matrix.elements.map(Float16.init)
+                let bytes = halves.withUnsafeBytes { Data($0) }
+                value = graph.constant(bytes, shape: shape(height, width), dataType: .float16)
+            } else {
+                let bytes = matrix.elements.withUnsafeBytes { Data($0) }
+                value = graph.constant(bytes, shape: shape(height, width), dataType: .float32)
+            }
             constants[key] = value
             return value
         }
@@ -176,7 +191,7 @@ actor GPURegion {
             case .silu: result = graph.multiplication(x, graph.sigmoid(with: x, name: nil), name: nil)
             case .softmax: result = graph.softMax(with: x, axis: channelAxis, name: nil)
             case .identity: result = graph.identity(with: x, name: nil)
-            case .unary(let op): result = unary(graph, x, op, axis: channelAxis)
+            case .unary(let op): result = unary(graph, x, op, axis: channelAxis, dataType: mpsType)
             case .leakyRelu(let alpha): result = graph.leakyReLU(with: x, alpha: Double(alpha), name: nil)
             case .binary(let op): result = binary(graph, x, args[1], op)
             case .channel(let op, let name, let left):
@@ -202,7 +217,7 @@ actor GPURegion {
                     : grouped
                 let squared = graph.multiplication(centered, centered, name: nil)
                 let variance = graph.mean(of: squared, axes: [1], name: nil)
-                let eps = graph.constant(Double(epsilon), dataType: .float32)
+                let eps = graph.constant(Double(epsilon), dataType: mpsType)
                 let scale = graph.reciprocalSquareRoot(graph.addition(variance, eps, name: nil), name: nil)
                 let scaled = graph.multiplication(graph.multiplication(centered, scale, name: nil), g, name: nil)
                 let y = offset.map { graph.addition(scaled, $0, name: nil) } ?? scaled
@@ -213,14 +228,15 @@ actor GPURegion {
             }
             tensors[step.name] = result
         }
-        guard let target = tensors[region.output] else { throw AdaptiveError("invalid GPU graph output") }
+        guard let rawTarget = tensors[region.output] else { throw AdaptiveError("invalid GPU graph output") }
+        let target = halfPrecision ? graph.cast(rawTarget, to: .float32, name: nil) : rawTarget
 
         let descriptor = MPSGraphCompilationDescriptor()
         descriptor.waitForCompilationCompletion = true
-        // Level 1 enables an additional heterogeneous placement pass. This
-        // candidate is specifically a Metal graph with full-precision math.
+        // Keep level0 so MPSGraph executes purely on Metal GPU (avoiding implicit
+        // ANE lowering on FP32 feed/fetch boundaries) while enabling FP16 fast math.
         descriptor.optimizationLevel = .level0
-        descriptor.reducedPrecisionFastMath = []
+        descriptor.reducedPrecisionFastMath = halfPrecision ? .allowFP16Intermediates : []
         let failure = Failure()
         descriptor.compilationCompletionHandler = { _, error in
             if let error { failure.message.withLock { $0 = error.localizedDescription } }
@@ -248,9 +264,10 @@ actor GPURegion {
     }
 
     private static func unary(
-        _ g: MPSGraph, _ x: MPSGraphTensor, _ op: TensorProgram.Unary, axis: Int
+        _ g: MPSGraph, _ x: MPSGraphTensor, _ op: TensorProgram.Unary, axis: Int,
+        dataType: MPSDataType = .float32
     ) -> MPSGraphTensor {
-        func scalar(_ value: Double) -> MPSGraphTensor { g.constant(value, dataType: .float32) }
+        func scalar(_ value: Double) -> MPSGraphTensor { g.constant(value, dataType: dataType) }
         switch op {
         case .tanh: return g.tanh(with: x, name: nil)
         case .erf: return g.erf(with: x, name: nil)
@@ -333,6 +350,8 @@ actor GPURegion {
 
     func run(_ input: ResidentTensor) throws -> ResidentResult {
         try Task.checkCancellation()
+        try ExecutionLifecycle.shared.beginGPUWork()
+        defer { ExecutionLifecycle.shared.endGPUWork() }
         try require(
             input.order == order && input.rows == rows && input.columns == inputWidth
                 && input.buffer.device === metal.device, "wrong GPU specialization or device")
@@ -360,6 +379,54 @@ actor GPURegion {
                 return ResidentResult(value: actual, copied: true)
             }
             return ResidentResult(value: result, copied: false)
+        }
+    }
+
+    /// Non-blocking MPSGraph execution bridged cleanly into Swift concurrency.
+    func runAsync(_ input: ResidentTensor) async throws -> ResidentResult {
+        try Task.checkCancellation()
+        try require(
+            input.order == order && input.rows == rows && input.columns == inputWidth
+                && input.buffer.device === metal.device, "wrong GPU specialization or device")
+        // Allocate output storage BEFORE acquiring the in-flight GPU lease so an
+        // allocation failure cannot leak `ExecutionLifecycle.inFlightGPUCount`.
+        let feed = MPSGraphTensorData(input.buffer, shape: Self.dimensions(order, rows, inputWidth), dataType: .float32)
+        let result = try ResidentTensor(rows: rows, columns: outputWidth, order: order, metal: metal)
+        let target = MPSGraphTensorData(result.buffer, shape: Self.dimensions(order, rows, outputWidth), dataType: .float32)
+        let expectedShape = Self.dimensions(order, rows, outputWidth)
+        let queue = metal.queue
+        let exec = executable
+        let m = metal
+        let r = rows, w = outputWidth, o = order
+        try ExecutionLifecycle.shared.beginGPUWork()
+        return try await withCheckedThrowingContinuation { continuation in
+            let descriptor = MPSGraphExecutableExecutionDescriptor()
+            descriptor.waitUntilCompleted = false
+            descriptor.completionHandler = { results, error in
+                ExecutionLifecycle.shared.endGPUWork()
+                if let error {
+                    continuation.resume(throwing: AdaptiveError(error.localizedDescription))
+                    return
+                }
+                guard results.count == 1, let value = results.first, value.dataType == .float32,
+                    value.shape == expectedShape
+                else {
+                    continuation.resume(throwing: AdaptiveError("unexpected GPU result"))
+                    return
+                }
+                if value !== target {
+                    do {
+                        let actual = try ResidentTensor(rows: r, columns: w, order: o, metal: m)
+                        value.mpsndarray().readBytes(actual.buffer.contents(), strideBytes: nil)
+                        continuation.resume(returning: ResidentResult(value: actual, copied: true))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                } else {
+                    continuation.resume(returning: ResidentResult(value: result, copied: false))
+                }
+            }
+            _ = exec.run(with: queue, inputs: [feed], results: [target], executionDescriptor: descriptor)
         }
     }
 }

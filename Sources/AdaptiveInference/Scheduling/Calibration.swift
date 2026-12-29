@@ -319,6 +319,23 @@ public struct Calibration: Codable, Sendable {
         try item.table.validate()
         return item.table
     }
+
+    /// Loads a plan whose model, revision, routes and static silicon hardware
+    /// match even if transient power supply or Low Power Mode changed.
+    public static func loadCompatible(from file: URL, identity: PlanIdentity) throws -> Self {
+        let item = try Evidence.read(Storage.self, at: file)
+        let hash = try Evidence.digest(Evidence.data(item.table))
+        let stored = item.table.identity
+        try require(
+            item.version == 1 && hash == item.sha256
+                && stored.model == identity.model
+                && stored.revision == identity.revision
+                && stored.routes == identity.routes
+                && stored.hardware.matchesStaticHardware(identity.hardware),
+            "incompatible or damaged calibration")
+        try item.table.validate()
+        return item.table
+    }
 }
 
 public struct Decision: Codable, Sendable {
@@ -353,6 +370,9 @@ public struct Decision: Codable, Sendable {
     public internal(set) var transfers: [ContinuationDecision]? = nil
     /// Estimated cost covers this sample distribution, not a known future length.
     public internal(set) var continuationMix: Calibration.ContinuationMix? = nil
+    /// Optional inter-token pacing interval (ms) recommended under `.serious`/`.critical`
+    /// thermal tiers on passively cooled iPhone/iPad hardware.
+    public internal(set) var recommendedPacingMS: Double? = nil
 
     /// The cost actually used to rank routes. Nil for an unmeasured reference
     /// or an explicit route. Also works on receipts from earlier versions.

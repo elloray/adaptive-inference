@@ -1,0 +1,1477 @@
+import Foundation
+import Metal
+import Testing
+@testable import AdaptiveInference
+
+// MARK: - 1. Silicon Capabilities & iPhone 18 Pro+ Targeting
+
+@Test func siliconCapabilitiesDetectsIPhone18ProPlusAndBudgets() throws {
+    let a20Profile = HardwareProfile(
+        chip: "Apple A20 Pro", architecture: "iPhone19,1", memory: 12 << 30,
+        cpuFeatures: ["neon", "arm.FEAT_FP16", "arm.FEAT_BF16", "arm.FEAT_DotProd", "arm.FEAT_I8MM"],
+        cores: 6, metal: "Apple A20 Pro GPU", metalWorkingSet: 8 << 30, maxBuffer: 4 << 30,
+        neuralEngines: 1, systemBuild: "27A100", runtimeVersion: "27.0",
+        powerSource: "Battery Power", lowPower: false)
+    let a20Caps = SiliconCapabilities.detect(
+        profile: a20Profile, gpuGeneration: .apple11, hasMetal4: true, hasGPUNeuralAccelerators: true)
+    #expect(a20Caps.deviceClass == .iPhone18ProPlus)
+    #expect(a20Caps.aneTier == .dual32Core)
+    #expect(a20Caps.isSupportedTarget)
+    #expect(!a20Caps.supportsVirtualSwap)
+    let a20Budgets = a20Caps.recommendedBudgets(availableBytes: 6 << 30)
+    #expect(a20Budgets.uiHeadroomFraction == 0.28)
+    #expect(a20Budgets.stateBudgetBytes >= (1 << 30))
+    #expect(a20Budgets.regionCacheBytes <= (192 << 20))
+
+    // Older 8GB iPhone without Apple11 / GPU Neural Accelerators is excluded.
+    let legacyIPhone = HardwareProfile(
+        chip: "Apple A17 Pro", architecture: "iPhone16,1", memory: 8 << 30,
+        cpuFeatures: ["neon"], cores: 6, metal: "Apple A17 Pro GPU", metalWorkingSet: 4 << 30,
+        maxBuffer: 2 << 30, neuralEngines: 1, systemBuild: "27A100", runtimeVersion: "27.0",
+        powerSource: "Battery Power", lowPower: false)
+    let legacyCaps = SiliconCapabilities.detect(
+        profile: legacyIPhone, gpuGeneration: .apple9, hasMetal4: true, hasGPUNeuralAccelerators: false)
+    #expect(legacyCaps.deviceClass == .unsupportedMobile)
+    #expect(!legacyCaps.isSupportedTarget)
+
+    // M5+ iPad Pro supports virtual swap and GPU Neural Accelerators.
+    let m5IPad = HardwareProfile(
+        chip: "Apple M5", architecture: "iPad17,3", memory: 16 << 30,
+        cpuFeatures: ["neon"], cores: 10, metal: "Apple M5 GPU", metalWorkingSet: 12 << 30,
+        maxBuffer: 8 << 30, neuralEngines: 1, systemBuild: "27A100", runtimeVersion: "27.0",
+        powerSource: "AC Power", lowPower: false)
+    let m5Caps = SiliconCapabilities.detect(
+        profile: m5IPad, gpuGeneration: .apple10, hasMetal4: true, hasGPUNeuralAccelerators: true)
+    #expect(m5Caps.deviceClass == .iPadProM5Plus)
+    #expect(m5Caps.isSupportedTarget && m5Caps.supportsVirtualSwap)
+
+    // Roofline priors reflect A20 Pro Dual 32-core ANE and lower ANE power draw.
+    let priors = SiliconPriors.forCapabilities(a20Caps)
+    #expect(priors == .a20Pro)
+    #expect(priors.aneTOPS > priors.gpuTOPS)
+    #expect(priors.aneWatts < priors.gpuWatts && priors.aneWatts < priors.cpuWatts)
+    let aneMS = priors.estimateStageMS(backend: .coreMLNeuralEngine, macs: 1_000_000_000, bytesMoved: 4_000_000, precision: .float16)
+    let gpuMS = priors.estimateStageMS(backend: .metal, macs: 1_000_000_000, bytesMoved: 4_000_000, precision: .float16)
+    #expect(aneMS > 0 && gpuMS > 0)
+    #expect(priors.estimateStageMJ(backend: .coreMLNeuralEngine, ms: aneMS) < priors.estimateStageMJ(backend: .metal, ms: gpuMS))
+}
+
+// MARK: - 2. CrashSentinel & FastDigestCache
+
+@Test func crashSentinelQuarantinesResidualCrashMarkersAndFastDigestInvalidates() async throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: "sentinel-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let sentinel = try CrashSentinel(directory: dir, systemBuild: "27C47")
+    let cleanEntry = CrashSentinel.Entry(modelDigest: "abc", route: "coreai/ane", shapeKey: "64", systemBuild: "27C47")
+    let out = try await sentinel.guardOperation(cleanEntry) { 42 }
+    #expect(out == 42)
+    #expect(!sentinel.isQuarantined(cleanEntry))
+
+    // Simulate a Jetsam/driver abort by writing an orphaned marker in active/.
+    let crashed = CrashSentinel.Entry(modelDigest: "bad-model", route: "coreai/ane", shapeKey: "512", systemBuild: "27C47")
+    let activeMarker = dir.appending(path: "active").appending(path: "orphaned.json")
+    try Evidence.save(crashed, at: activeMarker)
+
+    let nextLaunch = try CrashSentinel(directory: dir, systemBuild: "27C47")
+    #expect(nextLaunch.isQuarantined(crashed))
+    await #expect(throws: AdmissionFailure.self) {
+        _ = try await nextLaunch.guardOperation(crashed) { 1 }
+    }
+
+    // FastDigestCache hits on unchanged file and invalidates immediately on rewrite.
+    let file = dir.appending(path: "weights.bin")
+    try Data([1, 2, 3, 4]).write(to: file)
+    let cache = FastDigestCache()
+    let h1 = try cache.digest(file: file)
+    let h2 = try cache.digest(file: file)
+    let ref1 = try Evidence.digest(file: file)
+    #expect(h1 == h2 && h1 == ref1)
+    try Data([1, 2, 3, 4, 5]).write(to: file)
+    let h3 = try cache.digest(file: file)
+    let ref3 = try Evidence.digest(file: file)
+    #expect(h3 != h1 && h3 == ref3)
+}
+
+// MARK: - 3. ExecutionLifecycle GPU Gate & Memory Pressure Eviction
+
+@Test func lifecycleBlocksBackgroundGPUAndPurgesPoolsOnMemoryWarning() throws {
+    let metal = try MetalExecutor()
+    defer { ExecutionLifecycle.shared.transition(to: .active) }
+
+    // Warm one pooled buffer so it enters the freelist on release.
+    do {
+        let buf = try metal.acquirePooledBuffer(bytes: 4096)
+        #expect(buf.buffer.length >= 4096)
+    }
+    #expect(metal.bufferPool.stats.cachedBuffers >= 1)
+
+    // Re-acquiring the same size hits the pool.
+    do {
+        let reused = try metal.acquirePooledBuffer(bytes: 4096)
+        #expect(reused.buffer.length >= 4096)
+    }
+    #expect(metal.bufferPool.stats.hits >= 1)
+
+    // Memory warning purges idle buffers immediately.
+    ExecutionLifecycle.shared.notifyMemoryPressure()
+    #expect(metal.bufferPool.stats.cachedBuffers == 0)
+
+    // Entering background blocks new Metal command buffers.
+    ExecutionLifecycle.shared.transition(to: .background)
+    #expect(!ExecutionLifecycle.shared.permitsGPUExecution)
+    #expect(throws: AdmissionFailure.self) {
+        _ = try metal.commandBuffer()
+    }
+    ExecutionLifecycle.shared.transition(to: .active)
+    _ = try metal.commandBuffer()
+}
+
+// MARK: - 4. AMX cblas_sgemm / cblas_sgemv Accuracy
+
+@Test func amxBlasMatrixMultiplicationMatchesDoublePrecisionReference() throws {
+    for (m, k, n, transB) in [(1, 64, 48, true), (17, 64, 33, true), (12, 32, 24, false)] {
+        let a = (0..<(m * k)).map { sinf(Float($0) * 0.13) }
+        let b = (0..<(k * n)).map { cosf(Float($0) * 0.07) }
+        let actual = multiply(a, b, rows: m, inner: k, columns: n, transposeB: transB)
+        var expected = [Float](repeating: 0, count: m * n)
+        for row in 0..<m {
+            for col in 0..<n {
+                var acc = 0.0
+                for j in 0..<k {
+                    let bv = transB ? b[col * k + j] : b[j * n + col]
+                    acc += Double(a[row * k + j]) * Double(bv)
+                }
+                expected[row * n + col] = Float(acc)
+            }
+        }
+        let err = try Matrix(rows: m, columns: n, actual).relativeError(
+            to: try Matrix(rows: m, columns: n, expected))
+        #expect(err < 1e-5)
+    }
+}
+
+// MARK: - 5. Zero-Copy mmap Weight Mapping
+
+@Test func mappedWeightBufferZeroCopyMmapAndIntraPageOffset() throws {
+    let metal = try MetalExecutor()
+    let dir = FileManager.default.temporaryDirectory.appending(path: "mmap-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Write a header + FP16 payload at a non-page-aligned offset (e.g. 137 bytes).
+    let file = dir.appending(path: "shard.bin")
+    let header = Data(repeating: 0xAA, count: 137)
+    let halves: [Float16] = (0..<256).map { Float16(sinf(Float($0) * 0.1)) }
+    var blob = header
+    halves.withUnsafeBytes { blob.append(contentsOf: $0) }
+    try blob.write(to: file)
+
+    let mapped = try MappedWeightBuffer(
+        file: file, fileOffset: 137, byteCount: halves.count * 2,
+        shape: [16, 16], dtype: .float16, device: metal.device)
+    #expect(mapped.byteOffset == 137)
+    #expect(mapped.metalBuffer != nil)
+    let restored = try mapped.materializeFloats()
+    #expect(restored.count == halves.count)
+    for (a, b) in zip(restored, halves) {
+        #expect(abs(a - Float(b)) < 1e-4)
+    }
+}
+
+// MARK: - 6. Metal 4 MPP matmul2d, Quantized GEMV, GPU LM Head Argmax, Tiled Transpose & FP16 GPURegion
+
+@Test func metal4MPPMatMulQuantizedGEMVAndGPULMHeadMatchReference() async throws {
+    let metal = try MetalExecutor()
+    let mpp = try metal.mpp()
+
+    // (a) Real Metal 4 MPP matmul2d (FP16 + fused Bias + SiLU, and FP32)
+    if mpp.supportsMPPMatMul {
+        let m = 70, n = 40, k = 64
+        let aMat = try Matrix(rows: m, columns: k, (0..<(m * k)).map { sinf(Float($0) * 0.05) * 0.5 })
+        let bMat = try Matrix(rows: n, columns: k, (0..<(n * k)).map { cosf(Float($0) * 0.03) * 0.5 })
+        let bias = (0..<n).map { Float16(Float($0) * 0.01 - 0.2) }
+
+        let aHalf = try HalfMatrix(aMat)
+        let bHalf = try HalfMatrix(bMat)
+        let gpuF16 = try await mpp.matmulFP16(aHalf, weights: bHalf, bias: bias, activation: .silu)
+        let cpuRef = try ProjectionDevice.cpu.project(aHalf.toFloat32(), weights: bHalf.toFloat32(), bias: bias.map(Float.init)).silu()
+        let f16Err = try gpuF16.toFloat32().relativeError(to: cpuRef)
+        #expect(f16Err < 0.005)
+
+        let gpuF32 = try await mpp.matmulFP32(aMat, weights: bMat)
+        let cpuF32 = try ProjectionDevice.cpu.project(aMat, weights: bMat)
+        #expect(try gpuF32.relativeError(to: cpuF32) < 1e-4)
+    }
+
+    // (b) Persistent ResidentPackedWeights (4-bit & 8-bit) in FP32 and FP16
+    let x = try Matrix(rows: 3, columns: 64, (0..<(3 * 64)).map { sinf(Float($0) * 0.11) })
+    let w = try Matrix(rows: 48, columns: 64, (0..<(48 * 64)).map { cosf(Float($0) * 0.07) })
+    for bits in [4, 8] {
+        let packed = try PackedWeights(w, bits: bits, groupSize: 32)
+        let resident = try packed.prepareResident(on: metal)
+        let unpacked = try packed.unpack()
+        let expected = try ProjectionDevice.cpu.project(x, weights: unpacked)
+
+        let yF32 = try resident.project(x)
+        #expect(try yF32.relativeError(to: expected) < 1e-4)
+
+        let yF16 = try await resident.projectHalf(try HalfMatrix(x))
+        #expect(try yF16.toFloat32().relativeError(to: expected) < 0.005)
+    }
+
+    // (c) Device-side GPU LM Head Argmax (both FP16 and Q4)
+    let vocab = 1024, width = 64
+    let hiddenVec = (0..<width).map { sinf(Float($0) * 0.17) }
+    var headElems = (0..<(vocab * width)).map { cosf(Float($0) * 0.03) * 0.25 }
+    // Plant a decisive winner at token 777.
+    let winner = 777
+    for c in 0..<width { headElems[winner * width + c] = hiddenVec[c] * 2.5 }
+    let headMat = try Matrix(rows: vocab, columns: width, headElems)
+    let scale = [Float](repeating: 1.0, count: width)
+    let hiddenMat = try Matrix(rows: 1, columns: width, hiddenVec)
+
+    let fp16Head = try MetalLanguageHead(
+        head: headMat, finalScale: scale, epsilon: 1e-5, metal: metal, quantized4Bit: false)
+    let (tokF16, _) = try await fp16Head.nextToken(from: hiddenMat)
+    #expect(tokF16 == winner)
+
+    let q4Head = try MetalLanguageHead(
+        head: headMat, finalScale: scale, epsilon: 1e-5, metal: metal, quantized4Bit: true, groupSize: 32)
+    let (tokQ4, _) = try await q4Head.nextToken(from: hiddenMat)
+    #expect(tokQ4 == winner)
+
+    // (d) Shared-memory 16x16 tiled transpose on non-multiple-of-16 dimensions (37 x 53)
+    let rect = try Matrix(rows: 37, columns: 53, (0..<(37 * 53)).map { Float($0) * 0.25 })
+    let residentRect = try ResidentTensor(rect, order: .rows, metal: metal)
+    let transposed = try residentRect.reordered(.channels, metal: metal)
+    let roundTrip = try transposed.reordered(.rows, metal: metal).host()
+    #expect(try roundTrip.relativeError(to: rect) == 0)
+
+    // (e) FP16 + level1 GPURegion & async execution
+    let projW = try Matrix(rows: 32, columns: 32, (0..<(32 * 32)).map { sinf(Float($0) * 0.09) * 0.3 })
+    let steps: [TensorProgram.Step] = [
+        .init("p", .projection("w"), inputs: ["input"]),
+        .init("y", .silu, inputs: ["p"]),
+    ]
+    let region = TensorRegion(
+        input: "input", output: "y", inputWidth: 32, outputWidth: 32,
+        steps: steps, weights: ["w": projW], widths: ["input": 32, "p": 32, "y": 32])
+    let gpuF16Region = try GPURegion(region, rows: 16, metal: metal, order: .rows, halfPrecision: true)
+    let sampleIn = try Matrix(rows: 16, columns: 32, (0..<(16 * 32)).map { cosf(Float($0) * 0.1) })
+    let asyncRes = try await gpuF16Region.runAsync(try ResidentTensor(sampleIn, order: .rows, metal: metal))
+    let refY = try ProjectionDevice.cpu.project(sampleIn, weights: projW).silu()
+    #expect(try asyncRes.value.host().relativeError(to: refY) < 0.005)
+}
+
+// MARK: - 7. FP16 & INT8 PagedKV + Long-Context Split-K FlashDecoding
+
+@Test func lowPrecisionPagedKVAndSplitKFlashDecodingMatchFP32Reference() async throws {
+    let attn = try Attention(heads: 4, kvHeads: 2, width: 32)
+    let budget = try MemoryBudget(bytes: 32 << 20)
+    let kvF32 = try PagedKV(attention: attn, pageSize: 16, limit: 128, budget: budget, precision: .float32)
+    let kvF16 = try PagedKV(attention: attn, pageSize: 16, limit: 128, budget: budget, precision: .float16)
+    let kvI8 = try PagedKV(attention: attn, pageSize: 16, limit: 128, budget: budget, precision: .int8)
+
+    let qPre = try Matrix(rows: 24, columns: attn.queryWidth, (0..<(24 * attn.queryWidth)).map { sinf(Float($0) * 0.11) * 0.4 })
+    let kPre = try Matrix(rows: 24, columns: attn.kvWidth, (0..<(24 * attn.kvWidth)).map { cosf(Float($0) * 0.07) * 0.4 })
+    let vPre = try Matrix(rows: 24, columns: attn.kvWidth, (0..<(24 * attn.kvWidth)).map { sinf(Float($0) * 0.05) * 0.4 })
+
+    _ = try kvF32.prefill(query: qPre, key: kPre, value: vPre)
+    _ = try kvF16.prefill(query: qPre, key: kPre, value: vPre)
+    _ = try kvI8.prefill(query: qPre, key: kPre, value: vPre)
+
+    // Verify memory footprint savings.
+    #expect(kvF16.reservedBytes == kvF32.reservedBytes / 2)
+    #expect(kvI8.reservedBytes < kvF16.reservedBytes)
+
+    let qDec = try Matrix(rows: 1, columns: attn.queryWidth, (0..<attn.queryWidth).map { sinf(Float($0) * 0.19) * 0.4 })
+    let kDec = try Matrix(rows: 1, columns: attn.kvWidth, (0..<attn.kvWidth).map { cosf(Float($0) * 0.13) * 0.4 })
+    let vDec = try Matrix(rows: 1, columns: attn.kvWidth, (0..<attn.kvWidth).map { sinf(Float($0) * 0.23) * 0.4 })
+
+    let outF32 = try kvF32.decode(query: qDec, key: kDec, value: vDec)
+    let outF16 = try kvF16.decode(query: qDec, key: kDec, value: vDec)
+    let outI8 = try kvI8.decode(query: qDec, key: kDec, value: vDec)
+    #expect(try outF16.relativeError(to: outF32) < 0.002)
+    #expect(try outI8.relativeError(to: outF32) < 0.015)
+
+    // Split-K FlashDecoding on MetalSequence (>= 512 tokens triggers split-K).
+    let metal = try MetalExecutor()
+    let longAttn = try Attention(heads: 4, kvHeads: 2, width: 32)
+    let longProgram = try TensorProgram(
+        input: "input", inputWidth: longAttn.queryWidth,
+        steps: [
+            .init("k", .slice(start: 0, count: longAttn.kvWidth), inputs: ["input"]),
+            .init("v", .slice(start: longAttn.kvWidth, count: longAttn.kvWidth), inputs: ["input"]),
+            .init("y", .attention(longAttn, causal: true, window: nil), inputs: ["input", "k", "v"]),
+        ],
+        weights: [:],
+        output: "y")
+    let schema = try #require(longProgram.stateSchema)
+    let seq = try MetalSequence(metal, program: longProgram, resident: false)
+    let cap = 640
+    let stateBuf = try #require(try seq.allocate(schema.slots[0], capacity: cap))
+    let promptLen = 540
+    let pQ = try Matrix(rows: promptLen, columns: longAttn.queryWidth, (0..<(promptLen * longAttn.queryWidth)).map { sinf(Float($0) * 0.03) * 0.3 })
+    let pK = try Matrix(rows: promptLen, columns: longAttn.kvWidth, (0..<(promptLen * longAttn.kvWidth)).map { cosf(Float($0) * 0.02) * 0.3 })
+    let pV = try Matrix(rows: promptLen, columns: longAttn.kvWidth, (0..<(promptLen * longAttn.kvWidth)).map { sinf(Float($0) * 0.04) * 0.3 })
+
+    // Reference CPU PagedKV
+    let cpuRefKV = try PagedKV(attention: longAttn, pageSize: 32, limit: cap, budget: budget)
+    _ = try cpuRefKV.prefill(query: pQ, key: pK, value: pV)
+
+    // Prefill MetalSequence
+    let preBatch = try SequenceBatch(metal)
+    _ = try seq.apply(
+        .attention(longAttn, causal: true, window: nil),
+        inputs: [
+            try ResidentTensor(pQ, order: .rows, metal: metal),
+            try ResidentTensor(pK, order: .rows, metal: metal),
+            try ResidentTensor(pV, order: .rows, metal: metal),
+        ],
+        state: stateBuf, start: 0, capacity: cap, batch: preBatch)
+    try preBatch.finish()
+
+    // Single-token decode at position 540 (>= 512) engages Split-K FlashDecoding!
+    let dQ = try Matrix(rows: 1, columns: longAttn.queryWidth, (0..<longAttn.queryWidth).map { sinf(Float($0) * 0.17) * 0.3 })
+    let dK = try Matrix(rows: 1, columns: longAttn.kvWidth, (0..<longAttn.kvWidth).map { cosf(Float($0) * 0.21) * 0.3 })
+    let dV = try Matrix(rows: 1, columns: longAttn.kvWidth, (0..<longAttn.kvWidth).map { sinf(Float($0) * 0.13) * 0.3 })
+
+    let decBatch = try SequenceBatch(metal)
+    let splitKOut = try seq.apply(
+        .attention(longAttn, causal: true, window: nil),
+        inputs: [
+            try ResidentTensor(dQ, order: .rows, metal: metal),
+            try ResidentTensor(dK, order: .rows, metal: metal),
+            try ResidentTensor(dV, order: .rows, metal: metal),
+        ],
+        state: stateBuf, start: promptLen, capacity: cap, batch: decBatch)
+    try decBatch.finish()
+
+    let cpuDecOut = try cpuRefKV.decode(query: dQ, key: dK, value: dV)
+    #expect(try splitKOut.host().relativeError(to: cpuDecOut) < 1e-4)
+}
+
+// MARK: - 8. Shape Bucketing
+
+@Test func shapeBucketCollapsesArbitraryTailsAndPadsCleanly() throws {
+    let bucket = ShapeBucket.canonical
+    #expect(try bucket.select(for: 37) == 64)
+    #expect(try bucket.select(for: 1) == 1)
+    let specs = try bucket.streamSpecializations(prompt: 150, chunkRows: 128, decoding: true)
+    #expect(specs == [128, 32, 1])
+
+    let raw = try Matrix(rows: 5, columns: 4, (0..<20).map { Float($0 + 1) })
+    let (padded, valid) = try ShapeBucket.pad(raw, to: 8)
+    #expect(padded.rows == 8 && valid == 5)
+    let restored = try ShapeBucket.unpad(padded, validRows: valid)
+    #expect(restored == raw)
+
+    let mask = try ShapeBucket.causalPaddingMask(validRows: 3, bucketRows: 4)
+    #expect(mask[0] == 0 && mask[1] < -1000 && mask[2 * 4 + 2] == 0 && mask[3 * 4 + 0] < -1000)
+}
+
+// MARK: - 9. Mobile Adaptive Policy (Thermal, Power Decoupling, 120Hz UI Contention), DP Partitioning & BG Calibration
+
+@Test func mobileAdaptivePolicySteersThermalAndUIContentionToANEAndDecouplesPower() throws {
+    let routes = [
+        Route("cpu", stages: [.init("body", on: .accelerate)]),
+        Route("gpu", stages: [.init("body", on: .metal)], additionalBytes: 100),
+        Route("ane", stages: [.init("body", on: .coreMLNeuralEngine)], additionalBytes: 100),
+    ]
+    let id = try PlanIdentity(model: "mobile-llm", revision: "v1", routes: routes)
+    let req = RequestClass("decode", shape: [1, 64])
+    func obs(_ route: String, _ ms: [Double], _ mj: [Double]) -> [RequestMeasurement] {
+        ms.enumerated().map { r, t in
+            RequestMeasurement(route, request: req, round: r, sequence: "r\(r)", ms: t, mj: mj[r], samples: 20, correct: true)
+        }
+    }
+    // GPU is fastest (5ms, 28mJ), ANE is most energy efficient (7ms, 12mJ), CPU is slowest (15ms, 60mJ).
+    let plan = try Calibration(
+        identity: id,
+        observations: obs("cpu", [15, 15, 15], [60, 60, 60])
+            + obs("gpu", [5, 5, 5], [28, 28, 28])
+            + obs("ane", [7, 7, 7], [12, 12, 12]),
+        rounds: 3, baseline: "cpu")
+
+    var scheduler = try Scheduler(identity: id, baseline: "cpu", calibration: plan, policy: .mobileAdaptive)
+    let hw = id.hardware
+
+    // 1) Nominal AC: performance picks fastest GPU.
+    let nominal = Resources(available: 1000, pressure: 1, thermal: 0, lowPower: false, powerSource: hw.powerSource)
+    let d1 = try scheduler.choose(req, goal: .performance, resources: nominal, resident: ["cpu", "gpu", "ane"])
+    #expect(d1.route == "gpu")
+
+    // 2) Charger unplugged (powerSource changes): mobile policy does NOT invalidate plan or drop to CPU!
+    let otherSupply = hw.powerSource == "AC Power" ? "Battery Power" : "AC Power"
+    let battery = Resources(available: 1000, pressure: 1, thermal: 0, lowPower: false, powerSource: otherSupply)
+    let d2 = try scheduler.choose(req, goal: .performance, resources: battery, resident: ["cpu", "gpu", "ane"])
+    #expect(d2.route == "gpu")
+
+    // 3) Low Power Mode: softly biases performance -> energy (Dual ANE!).
+    let lowPower = Resources(available: 1000, pressure: 1, thermal: 0, lowPower: true, powerSource: otherSupply)
+    let d3 = try scheduler.choose(req, goal: .performance, resources: lowPower, resident: ["cpu", "gpu", "ane"])
+    #expect(d3.route == "ane")
+
+    // 4) Thermal `.serious` (2): steers GPU -> ANE (NOT hot CPU!) and emits pacing.
+    let serious = Resources(available: 1000, pressure: 1, thermal: 2, lowPower: false, powerSource: otherSupply)
+    let d4 = try scheduler.choose(req, goal: .performance, resources: serious, resident: ["cpu", "gpu"])
+    #expect(d4.route == "ane")
+    #expect(d4.recommendedPacingMS == 3.0)
+    #expect(d4.reason.contains("thermal"))
+
+    // 5) Return to nominal GPU, then trigger 120Hz ProMotion UI GPU contention (queue wait 4.0ms):
+    // must actively switch from resident GPU onto Dual ANE!
+    let backToGPU = try scheduler.choose(req, goal: .performance, resources: battery, resident: ["cpu", "gpu", "ane"])
+    #expect(backToGPU.route == "gpu")
+    let uiContended = Resources(
+        available: 1000, pressure: 1, thermal: 0, lowPower: false,
+        powerSource: otherSupply, gpuQueueWaitMS: 4.0)
+    let d5 = try scheduler.choose(req, goal: .performance, resources: uiContended, resident: ["cpu", "gpu", "ane"])
+    #expect(d5.route == "ane" && d5.switched)
+    #expect(d5.reason.contains("120Hz UI GPU contention"))
+
+    // 6) Power-decoupled PlanDirectory persistence round-trip.
+    let planDir = FileManager.default.temporaryDirectory.appending(path: "plans-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: planDir) }
+    let store = PlanDirectory(planDir)
+    _ = try store.installPortable(plan)
+    let reloaded = try store.load(for: id, allowPowerDecoupled: true)
+    #expect(reloaded != nil)
+}
+
+@Test func dpOptimalPlacementFindsGlobalCoarseCut() throws {
+    let shape = try TensorShape([16, 64])
+    let graph = try Dataflow([
+        .init("in", .input(shape)),
+        .init("enc1", .linear(channels: 64), inputs: ["in"]),
+        .init("enc2", .linear(channels: 64), inputs: ["enc1"]),
+        .init("dec1", .linear(channels: 64), inputs: ["enc2"]),
+        .init("dec2", .linear(channels: 64), inputs: ["dec1"]),
+    ], outputs: ["dec2"])
+
+    let menus: [String: [Backend]] = [
+        "in": [.coreMLNeuralEngine, .metal],
+        "enc1": [.coreMLNeuralEngine, .metal],
+        "enc2": [.coreMLNeuralEngine, .metal],
+        "dec1": [.coreMLNeuralEngine, .metal],
+        "dec2": [.coreMLNeuralEngine, .metal],
+    ]
+    // Encoder stages are much faster on Dual ANE (2ms vs 8ms); decoder stages faster on Metal 4 GPU (2ms vs 9ms).
+    let result = try graph.dpOptimalPlacement(
+        implementations: menus,
+        stageCost: { name, backend in
+            if name == "in" { return 0 }
+            if name.hasPrefix("enc") { return backend == .coreMLNeuralEngine ? 2.0 : 8.0 }
+            return backend == .metal ? 2.0 : 9.0
+        },
+        transitionCost: { _, _, _, _ in 1.0 },
+        maxTransitions: 2)
+    let best = try #require(result)
+    #expect(best.transitions == 1)
+    #expect(best.assignment["enc1"] == .coreMLNeuralEngine)
+    #expect(best.assignment["enc2"] == .coreMLNeuralEngine)
+    #expect(best.assignment["dec1"] == .metal)
+    #expect(best.assignment["dec2"] == .metal)
+    #expect(best.totalCost == 9.0) // 2 + 2 + 1(handoff) + 2 + 2
+}
+
+@Test func backgroundCalibrationCoordinatorDefersOnBatteryAndRunsOnChargingNominal() async {
+    let coordinator = BackgroundCalibrationCoordinator()
+    let ran = Box(false)
+    coordinator.enqueue(.init(id: "calib-1", requiresExternalPower: true) {
+        ran.set(true)
+    })
+
+    // On battery: deferred and kept in queue.
+    let r1 = await coordinator.runPending {
+        Resources(available: 2 << 30, pressure: 1, thermal: 0, lowPower: false, powerSource: "Battery Power")
+    }
+    #expect(r1.deferred == ["calib-1"] && r1.completed.isEmpty && !ran.get())
+    #expect(coordinator.pendingCount == 1)
+
+    // On AC + nominal thermal: executes cleanly.
+    let r2 = await coordinator.runPending {
+        Resources(available: 2 << 30, pressure: 1, thermal: 0, lowPower: false, powerSource: "AC Power")
+    }
+    #expect(r2.completed == ["calib-1"] && r2.deferred.isEmpty && ran.get())
+    #expect(coordinator.pendingCount == 0)
+}
+
+// MARK: - 10. Heterogeneous Speculative Decoder (Dual ANE Draft + Metal 4 GPU Verify)
+
+private final class Box<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ value: T) { self.value = value }
+    func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
+    func set(_ next: T) { lock.lock(); defer { lock.unlock() }; value = next }
+}
+
+private struct MockANEDraft: SpeculativeDraftModel {
+    let backend: Backend = .coreMLNeuralEngine
+    let oracle: @Sendable (Int) -> Int
+    let mismatchAt: Set<Int>
+
+    func propose(prefix: [Int], count: Int) async throws -> [Int] {
+        var out = [Int]()
+        for offset in 0..<count {
+            let pos = prefix.count + offset
+            let tok = oracle(pos)
+            out.append(mismatchAt.contains(pos) ? (tok + 1) % 16 : tok)
+        }
+        return out
+    }
+}
+
+private struct MockMetal4Target: SpeculativeTargetModel {
+    let backend: Backend = .metal
+    let stopTokens: Set<Int> = [15]
+    let oracle: @Sendable (Int) -> Int
+
+    func verifyBatch(prefix: [Int], draftTokens: [Int]) async throws -> [[Float]] {
+        var rows = [[Float]]()
+        for offset in 0...draftTokens.count {
+            let pos = prefix.count + offset
+            let expected = oracle(pos)
+            var logits = [Float](repeating: -2.0, count: 16)
+            logits[expected] = 5.0
+            rows.append(logits)
+        }
+        return rows
+    }
+}
+
+@Test func heterogeneousSpeculativeDecoderMatchesExactTargetAndPausesUnderThermalContention() async throws {
+    let oracle: @Sendable (Int) -> Int = { pos in (pos * 3 + 1) % 14 }
+    let prompt = [1, 2]
+    let maxTokens = 16
+    let expected = (0..<maxTokens).map { oracle(prompt.count + $0) }
+
+    // Case 1: High acceptance on nominal resources -> >3x tokens per target call, 100% exact tokens.
+    let perfectDraft = MockANEDraft(oracle: oracle, mismatchAt: [])
+    let target = MockMetal4Target(oracle: oracle)
+    let fastDecoder = try HeterogeneousSpeculativeDecoder(
+        draft: perfectDraft, target: target, maxDraftTokens: 4,
+        resources: { Resources(available: 6 << 30, pressure: 1, thermal: 0, lowPower: false) })
+    let r1 = try await fastDecoder.generate(prompt: prompt, maximumTokens: maxTokens)
+    #expect(r1.tokens == expected)
+    #expect(r1.draftBackend == .coreMLNeuralEngine && r1.targetBackend == .metal)
+    #expect(r1.tokensPerTargetStep > 3.0)
+    #expect(r1.acceptanceRate == 1.0)
+    #expect(r1.pausedForThermalOrUI == 0)
+
+    // Case 2: Mismatches trigger rollback + correction, STILL 100% exact target tokens.
+    let imperfectDraft = MockANEDraft(oracle: oracle, mismatchAt: [4, 9, 13])
+    let mixedDecoder = try HeterogeneousSpeculativeDecoder(
+        draft: imperfectDraft, target: target, maxDraftTokens: 4,
+        resources: { Resources(available: 6 << 30, pressure: 1, thermal: 0, lowPower: false) })
+    let r2 = try await mixedDecoder.generate(prompt: prompt, maximumTokens: maxTokens)
+    #expect(r2.tokens == expected)
+    #expect(r2.acceptanceRate > 0.5 && r2.acceptanceRate < 1.0)
+
+    // Case 3: UI GPU contention pauses speculation automatically while remaining exact.
+    let contendedDecoder = try HeterogeneousSpeculativeDecoder(
+        draft: perfectDraft, target: target, maxDraftTokens: 4,
+        resources: { Resources(available: 6 << 30, pressure: 1, thermal: 0, lowPower: false, gpuQueueWaitMS: 4.5) })
+    let r3 = try await contendedDecoder.generate(prompt: prompt, maximumTokens: 6)
+    #expect(r3.tokens == Array(expected.prefix(6)))
+    #expect(r3.pausedForThermalOrUI == 5) // All multi-remaining steps paused speculation.
+    #expect(r3.totalDraftTokens == 0)
+}
+
+// MARK: - 11. P0/P1 Safety & Lifetime Regressions
+
+@Test func mappedWeightBufferMetalBufferSurvivesWrapperDeallocation() async throws {
+    let metal = try MetalExecutor()
+    let dir = FileManager.default.temporaryDirectory.appending(path: "mmap-uaf-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Write FP16 LM head weights at a 4-byte-aligned non-zero offset (64 bytes).
+    let vocab = 64, width = 16, winner = 42
+    let hiddenVec = (0..<width).map { Float16(sinf(Float($0) * 0.17) + 0.5) }
+    var weights = (0..<(vocab * width)).map { Float16(cosf(Float($0) * 0.05) * 0.1) }
+    for c in 0..<width { weights[winner * width + c] = Float16(Float(hiddenVec[c]) * 3.0) }
+
+    let file = dir.appending(path: "head.bin")
+    var blob = Data(repeating: 0, count: 64)
+    weights.withUnsafeBytes { blob.append(contentsOf: $0) }
+    try blob.write(to: file)
+
+    var extractedBuffer: (any MTLBuffer)?
+    var extractedOffset = 0
+    do {
+        let mapped = try MappedWeightBuffer(
+            file: file, fileOffset: 64, byteCount: weights.count * 2,
+            shape: [vocab, width], dtype: .float16, device: metal.device)
+        extractedBuffer = mapped.metalBuffer
+        extractedOffset = mapped.byteOffset
+    }
+    // `MappedWeightBuffer` is now deallocated; the MTLBuffer deallocator owns munmap,
+    // so GPU reads must succeed cleanly without UAF.
+    let buf = try #require(extractedBuffer)
+    let (tok, _) = try await metal.mpp().argmaxLMHeadFP16(
+        hidden: hiddenVec, weightBuffer: buf, vocabSize: vocab, width: width, weightOffset: extractedOffset)
+    #expect(tok == winner)
+}
+
+@Test func residencyManagerReleasesLeasesOnDeinitWithoutLeaking() throws {
+    let metal = try MetalExecutor()
+    let baseline = metal.residency.allocationCount
+    let w = try Matrix(rows: 32, columns: 32, (0..<(32 * 32)).map { sinf(Float($0) * 0.07) })
+    let scale = [Float](repeating: 1.0, count: 32)
+    do {
+        let packed = try PackedWeights(w, bits: 4, groupSize: 32)
+        let residentQ4 = try packed.prepareResident(on: metal)
+        let fp16Head = try MetalLanguageHead(
+            head: w, finalScale: scale, epsilon: 1e-5, metal: metal, quantized4Bit: false)
+        let q4Head = try MetalLanguageHead(
+            head: w, finalScale: scale, epsilon: 1e-5, metal: metal, quantized4Bit: true, groupSize: 32)
+        #expect(metal.residency.allocationCount > baseline)
+        withExtendedLifetime((residentQ4, fp16Head, q4Head)) {}
+    }
+    #expect(metal.residency.allocationCount == baseline)
+}
+
+@Test func executionLifecycleWaitForGPUDrainHasNoLostWakeupUnderConcurrency() async throws {
+    let lifecycle = ExecutionLifecycle.shared
+    defer { lifecycle.transition(to: .active) }
+
+    for _ in 0..<40 {
+        lifecycle.transition(to: .active)
+        try lifecycle.beginGPUWork()
+        let worker = Task.detached {
+            try? await Task.sleep(for: .microseconds(200))
+            lifecycle.endGPUWork()
+        }
+        let drained = await Task.detached {
+            lifecycle.waitForGPUDrain(timeout: 1.0)
+        }.value
+        await worker.value
+        #expect(drained)
+    }
+}
+
+@Test func pooledMetalBufferRecyclesOnlyAfterGPUCompletionAndOwnerRelease() async throws {
+    let metal = try MetalExecutor()
+    metal.bufferPool.purge()
+    #expect(metal.bufferPool.stats.cachedBuffers == 0)
+
+    let command = try metal.commandBuffer()
+    do {
+        let pooled = try metal.acquirePooledBuffer(bytes: 8192)
+        pooled.markInFlight(on: command)
+        // `pooled` goes out of scope here while `command` has not completed yet.
+    }
+    // Before GPU finishes, buffer MUST NOT be returned to the freelist.
+    #expect(metal.bufferPool.stats.cachedBuffers == 0)
+    try await metal.finishAsync(command)
+    // After GPU completion handler fires, buffer MUST be recycled cleanly.
+    // Yield briefly for the command buffer completion callback thread.
+    for _ in 0..<50 where metal.bufferPool.stats.cachedBuffers == 0 {
+        try await Task.sleep(for: .milliseconds(2))
+    }
+    #expect(metal.bufferPool.stats.cachedBuffers >= 1)
+}
+
+@Test func schedulerSafetyUncalibratedNeverBypassesToANEAndLowPowerFlagsAreAccurate() throws {
+    let routes = [
+        Route("cpu", stages: [.init("body", on: .accelerate)]),
+        Route("gpu", stages: [.init("body", on: .metal)], additionalBytes: 100),
+        Route("ane", stages: [.init("body", on: .coreMLNeuralEngine)], additionalBytes: 100),
+    ]
+    let id = try PlanIdentity(model: "safety-check", revision: "v1", routes: routes)
+    let knownReq = RequestClass("decode", shape: [1, 64])
+    let unseenReq = RequestClass("decode", shape: [1, 128])
+    func obs(_ route: String, _ ms: [Double], _ mj: [Double]?) -> [RequestMeasurement] {
+        ms.enumerated().map { r, t in
+            RequestMeasurement(
+                route, request: knownReq, round: r, sequence: "r\(r)", ms: t,
+                mj: mj?[r], samples: mj == nil ? 0 : 20, correct: true)
+        }
+    }
+
+    // 1) Metered plan under `.mobileAdaptive`
+    let meteredPlan = try Calibration(
+        identity: id,
+        observations: obs("cpu", [15, 15, 15], [60, 60, 60])
+            + obs("gpu", [5, 5, 5], [28, 28, 28])
+            + obs("ane", [7, 7, 7], [12, 12, 12]),
+        rounds: 3, baseline: "cpu")
+    var scheduler = try Scheduler(identity: id, baseline: "cpu", calibration: meteredPlan, policy: .mobileAdaptive)
+    let hw = id.hardware
+
+    // Uncalibrated request under `.serious` thermal + UI contention MUST stay on baseline CPU!
+    let hotContended = Resources(
+        available: 1000, pressure: 1, thermal: 2, lowPower: false,
+        powerSource: hw.powerSource, gpuQueueWaitMS: 6.0)
+    let unseenDecision = try scheduler.choose(
+        unseenReq, goal: .performance, resources: hotContended, resident: ["cpu", "ane"])
+    #expect(unseenDecision.route == "cpu")
+    #expect(!unseenDecision.calibrated)
+    #expect(unseenDecision.recommendedPacingMS == 3.0)
+
+    // Low Power Mode with metered energy biases `.performance` -> `.energy` with `calibrated == true`.
+    let lowPower = Resources(available: 1000, pressure: 1, thermal: 0, lowPower: true, powerSource: hw.powerSource)
+    let lpDecision = try scheduler.choose(
+        knownReq, goal: .performance, resources: lowPower, resident: ["cpu", "gpu", "ane"])
+    #expect(lpDecision.route == "ane")
+    #expect(lpDecision.objective == .energy)
+    #expect(lpDecision.calibrated)
+    #expect(lpDecision.reason.contains("low power mode biased to energy"))
+
+    // 2) Unmetered plan: Low Power Mode falls back cleanly to latency with `calibrated == false`.
+    let unmeteredPlan = try Calibration(
+        identity: id,
+        observations: obs("cpu", [15, 15, 15], nil)
+            + obs("gpu", [5, 5, 5], nil)
+            + obs("ane", [7, 7, 7], nil),
+        rounds: 3, baseline: "cpu")
+    var unmeteredSched = try Scheduler(
+        identity: id, baseline: "cpu", calibration: unmeteredPlan, policy: .mobileAdaptive)
+    let unmeteredLP = try unmeteredSched.choose(
+        knownReq, goal: .performance, resources: lowPower, resident: ["cpu", "gpu", "ane"])
+    #expect(unmeteredLP.objective == .performance)
+    #expect(!unmeteredLP.calibrated)
+}
+
+@Test func metalBinaryCacheCompilesLibraryOncePerSourceAndMPPRejectsZeroDims() async throws {
+    let metal = try MetalExecutor()
+    let dir = FileManager.default.temporaryDirectory.appending(path: "bcache-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let cache = MetalBinaryCache(device: metal.device, directory: dir)
+    let shader = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void k1(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] += 1.0f; }
+        kernel void k2(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] += 2.0f; }
+        kernel void k3(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] += 3.0f; }
+        """
+    _ = try cache.pipeline(function: "k1", source: shader)
+    _ = try cache.pipeline(function: "k2", source: shader)
+    _ = try cache.pipeline(function: "k3", source: shader)
+    #expect(cache.libraryCompilationCount == 1)
+
+    // Zero-dimension MPP guard rejects empty input cleanly.
+    let mpp = try metal.mpp()
+    await #expect(throws: AdaptiveError.self) {
+        _ = try await mpp.argmaxLMHeadFP16(
+            hidden: [], weightBuffer: try metal.buffer(16), vocabSize: 0, width: 0)
+    }
+}
+
+@Test func crashSentinelIsolatesConcurrentIdenticalEntries() async throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: "sentinel-conc-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let sentinel = try CrashSentinel(directory: dir, systemBuild: "27C99")
+    let entry = CrashSentinel.Entry(modelDigest: "shared", route: "ane", shapeKey: "32", systemBuild: "27C99")
+    let activeDir = dir.appending(path: "active")
+
+    try await withThrowingTaskGroup(of: Int.self) { group in
+        group.addTask {
+            try await sentinel.guardOperation(entry) {
+                try await Task.sleep(for: .milliseconds(30))
+                return 1
+            }
+        }
+        group.addTask {
+            try await sentinel.guardOperation(entry) {
+                try await Task.sleep(for: .milliseconds(90))
+                // After task 1 has finished (at 30ms), task 2's unique marker MUST still exist!
+                let activeFiles = (try? FileManager.default.contentsOfDirectory(atPath: activeDir.path)) ?? []
+                #expect(activeFiles.count == 1)
+                return 2
+            }
+        }
+        var sum = 0
+        for try await v in group { sum += v }
+        #expect(sum == 3)
+    }
+    let remaining = (try? FileManager.default.contentsOfDirectory(atPath: activeDir.path)) ?? []
+    #expect(remaining.isEmpty)
+    #expect(!sentinel.isQuarantined(entry))
+}
+
+@Test func dpOptimalPlacementCollapsesResidualSkipEdgesAndTensorGraphExposesDPCoarsePlan() throws {
+    // Graph with residual skip connection `in -> res` jumping across `a -> b`:
+    //   in -> a -> b -> res(in, b) -> tail
+    let shape = try TensorShape([16, 32])
+    let graph = try Dataflow([
+        .init("in", .input(shape)),
+        .init("a", .linear(channels: 32), inputs: ["in"]),
+        .init("b", .linear(channels: 32), inputs: ["a"]),
+        .init("res", .residual, inputs: ["in", "b"]),
+        .init("tail", .linear(channels: 32), inputs: ["res"]),
+    ], outputs: ["tail"])
+
+    let menus = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.name, [Backend.coreMLNeuralEngine, .metal]) })
+    let dp = try graph.dpOptimalPlacement(
+        implementations: menus,
+        stageCost: { name, backend in
+            if name == "in" { return 0 }
+            if name == "tail" { return backend == .metal ? 1.0 : 10.0 }
+            return backend == .coreMLNeuralEngine ? 1.0 : 6.0
+        },
+        transitionCost: { _, _, _, _ in 0.5 },
+        maxTransitions: 2)
+    let best = try #require(dp)
+    // Residual block {in, a, b, res} stays atomic on ANE; single cut to Metal for `tail`.
+    #expect(best.assignment["in"] == .coreMLNeuralEngine)
+    #expect(best.assignment["a"] == .coreMLNeuralEngine)
+    #expect(best.assignment["b"] == .coreMLNeuralEngine)
+    #expect(best.assignment["res"] == .coreMLNeuralEngine)
+    #expect(best.assignment["tail"] == .metal)
+    #expect(best.transitions == 1)
+    #expect(abs(best.totalCost - 4.5) < 1e-6) // (0+1+1+1) + 0.5 + 1.0
+
+    // Verify TensorGraph.dpCoarsePlacement end-to-end with A20 Pro capabilities:
+    // - Small 32x32 layers stay on CPU AMX because ANE dispatch overhead dominates.
+    // - Compute-heavy 512x512 layers at rows=2048 route onto A20 Pro Dual 32-core ANE for energy!
+    let a20Profile = HardwareProfile(
+        chip: "Apple A20 Pro", architecture: "iPhone19,1", memory: 12 << 30,
+        cpuFeatures: ["neon"], cores: 6, metal: "Apple A20 Pro GPU", metalWorkingSet: 8 << 30,
+        maxBuffer: 4 << 30, neuralEngines: 1, systemBuild: "27A100", runtimeVersion: "27.0",
+        powerSource: "Battery Power", lowPower: false)
+    let a20Caps = SiliconCapabilities.detect(
+        profile: a20Profile, gpuGeneration: .apple11, hasMetal4: true, hasGPUNeuralAccelerators: true)
+
+    let smallW = try Matrix(rows: 32, columns: 32, (0..<(32 * 32)).map { sinf(Float($0) * 0.05) * 0.2 })
+    let smallProgram = try TensorProgram(
+        input: "input", inputWidth: 32,
+        steps: [.init("p1", .projection("w1"), inputs: ["input"])],
+        weights: ["w1": smallW], output: "p1")
+    let smallTG = try TensorGraph(program: smallProgram, generateRegions: false)
+    let smallPlan = try #require(try smallTG.dpCoarsePlacement(rows: 16, goal: .energy, capabilities: a20Caps))
+    #expect(smallPlan.assignment["p1"] == .accelerate)
+
+    let largeW = try Matrix(rows: 512, columns: 512, [Float](repeating: 0.01, count: 512 * 512))
+    let largeProgram = try TensorProgram(
+        input: "input", inputWidth: 512,
+        steps: [
+            .init("p1", .projection("w1"), inputs: ["input"]),
+            .init("p2", .projection("w2"), inputs: ["p1"]),
+        ],
+        weights: ["w1": largeW, "w2": largeW], output: "p2")
+    let largeTG = try TensorGraph(program: largeProgram, generateRegions: false)
+    let energyPlan = try #require(try largeTG.dpCoarsePlacement(rows: 2048, goal: .energy, capabilities: a20Caps))
+    #expect(energyPlan.siliconLabel == SiliconPriors.a20Pro.label)
+    #expect(energyPlan.assignment["p1"] == .coreMLNeuralEngine)
+    #expect(energyPlan.assignment["p2"] == .coreMLNeuralEngine)
+}
+
+// MARK: - 12. P2 End-to-End Wiring (PrebakedPlan, Zero-Copy FP16 Head, ShapeBucket, O(1) KV Rollback, Stateful Speculative)
+
+private func writeSyntheticFP16Decoder(
+    to dir: URL, seedOffset: Int = 0, slidingWindow: Int? = nil
+) throws {
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let hidden = 8, inter = 16, vocab = 8, heads = 2, kvHeads = 1, headDim = 4
+    var config: [String: Any] = [
+        "model_type": "qwen2", "hidden_size": hidden, "intermediate_size": inter,
+        "num_hidden_layers": 2, "num_attention_heads": heads, "num_key_value_heads": kvHeads,
+        "head_dim": headDim, "vocab_size": vocab, "hidden_act": "silu",
+        "tie_word_embeddings": true, "max_position_embeddings": 64,
+        "rms_norm_eps": 1e-5, "rope_theta": 10000,
+    ]
+    if let slidingWindow {
+        config["use_sliding_window"] = true
+        config["max_window_layers"] = 1
+        config["sliding_window"] = slidingWindow
+    }
+    let tokenizer = """
+        {"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7}},
+         "pre_tokenizer":{"type":"Whitespace"},"added_tokens":[]}
+        """
+    try Data(tokenizer.utf8).write(to: dir.appending(path: "tokenizer.json"))
+    try JSONSerialization.data(withJSONObject: config).write(to: dir.appending(path: "config.json"))
+
+    var table = [String: Any]()
+    var payload = Data()
+    var seed = seedOffset
+    func addFP16(_ name: String, _ shape: [Int], gain: Bool = false) {
+        seed += 1
+        let start = payload.count
+        let n = shape.reduce(1, *)
+        for i in 0..<n {
+            let v: Float = gain ? 1.0 : Float((i * 11 + seed * 7) % 19 - 9) / 24.0
+            withUnsafeBytes(of: Float16(v).bitPattern.littleEndian) { payload.append(contentsOf: $0) }
+        }
+        table[name] = ["dtype": "F16", "shape": shape, "data_offsets": [start, payload.count]]
+    }
+
+    addFP16("model.embed_tokens.weight", [vocab, hidden])
+    addFP16("model.norm.weight", [hidden], gain: true)
+    for layer in 0..<2 {
+        let p = "model.layers.\(layer)."
+        addFP16(p + "input_layernorm.weight", [hidden], gain: true)
+        addFP16(p + "post_attention_layernorm.weight", [hidden], gain: true)
+        addFP16(p + "self_attn.q_proj.weight", [heads * headDim, hidden])
+        addFP16(p + "self_attn.q_proj.bias", [heads * headDim])
+        addFP16(p + "self_attn.k_proj.weight", [kvHeads * headDim, hidden])
+        addFP16(p + "self_attn.k_proj.bias", [kvHeads * headDim])
+        addFP16(p + "self_attn.v_proj.weight", [kvHeads * headDim, hidden])
+        addFP16(p + "self_attn.v_proj.bias", [kvHeads * headDim])
+        addFP16(p + "self_attn.o_proj.weight", [hidden, heads * headDim])
+        addFP16(p + "mlp.gate_proj.weight", [inter, hidden])
+        addFP16(p + "mlp.up_proj.weight", [inter, hidden])
+        addFP16(p + "mlp.down_proj.weight", [hidden, inter])
+    }
+    var header = try JSONSerialization.data(withJSONObject: table, options: [.sortedKeys])
+    while !header.count.isMultiple(of: 8) { header.append(32) }
+    let prefix = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) }
+    try (prefix + header + payload).write(to: dir.appending(path: "model.safetensors"), options: .atomic)
+}
+
+@Test func endToEndPrebakedPlanZeroCopyHeadFP16KVRoutesAndShapeBucketReuse() async throws {
+    let work = FileManager.default.temporaryDirectory.appending(path: "e2e-mobile-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+        PrebakedPlanRegistry.shared.clear()
+        try? FileManager.default.removeItem(at: work)
+    }
+    let modelDir = work.appending(path: "decoder")
+    try writeSyntheticFP16Decoder(to: modelDir)
+
+    let metal = try MetalExecutor()
+    let decoder = try DenseDecoder(at: modelDir)
+
+    // 1) Zero-copy mmap weight mapping + automatic zero-copy FP16 MetalLanguageHead
+    let mappedEmb = try decoder.mapWeight(named: "model.embed_tokens.weight", device: metal.device)
+    #expect(mappedEmb.dtype == .float16 && mappedEmb.metalBuffer != nil)
+    let gpuHead = try decoder.makeGPUHead(on: metal, quantized4Bit: false)
+    #expect(gpuHead.zeroCopyMapped)
+
+    // 2) TextWorkload registers and executes mobile FP16 KV and GPU device-argmax head routes
+    let workload = try TextWorkload(decoder, metal: metal)
+    let prompt = Prompt([0, 1, 2, 3], maximum: 8)
+    let ref = try await workload.execute(prompt, route: "cpu/full")
+    let f16KV = try await workload.execute(prompt, route: "cpu/f16-kv")
+    let gpuF16 = try await workload.execute(prompt, route: "gpu/f16-kv")
+    let gpuQ4 = try await workload.execute(prompt, route: "gpu/q4-head")
+    #expect(f16KV.tokens == ref.tokens)
+    #expect(gpuF16.tokens == ref.tokens)
+    #expect(gpuQ4.tokens.count == ref.tokens.count)
+    let residentAfter = await workload.residentRoutes(for: try workload.classify(prompt))
+    #expect(residentAfter.contains("cpu/f16-kv"))
+    #expect(residentAfter.contains("gpu/f16-kv"))
+    #expect(residentAfter.contains("gpu/q4-head"))
+
+    // 3) PrebakedPlanRegistry 0 ms enrollment hit + CalibrationPreset.mobileMicroProbe
+    let prebakedURL = work.appending(path: "prebaked-plan.json")
+    let req = try workload.classify(prompt)
+    let plan = try Calibration(
+        identity: workload.identity,
+        observations: (0..<3).flatMap { round in [
+            RequestMeasurement("cpu/paged", request: req, round: round, sequence: "s\(round)", ms: 10, mj: 40, samples: 12, correct: true),
+            RequestMeasurement("cpu/f16-kv", request: req, round: round, sequence: "s\(round)", ms: 6, mj: 20, samples: 12, correct: true),
+        ] },
+        rounds: 3, baseline: workload.baseline)
+    try plan.save(at: prebakedURL)
+    PrebakedPlanRegistry.shared.register(
+        model: workload.identity.model, revision: workload.identity.revision,
+        deviceClass: SiliconCapabilities.current().deviceClass, planURL: prebakedURL)
+
+    let loadOpts = LoadOptions(
+        plans: PlanDirectory(work.appending(path: "empty-plans")),
+        learning: .disabled,
+        adaptationPolicy: .mobileAdaptive,
+        calibrationPreset: .mobileMicroProbe)
+    let handle = try await Adaptive.load(model: modelDir, goal: .performance, options: loadOpts)
+    guard case .text(let engine) = handle else {
+        Issue.record("expected text engine")
+        return
+    }
+    #expect(engine.planSource == .cached)
+    let inferred = try await engine.run(prompt)
+    #expect(inferred.receipt.decision.route == "cpu/f16-kv")
+    #expect(inferred.output.tokens == ref.tokens)
+
+    // 4) StreamCompiler with ShapeBucket.canonical + halfPrecisionGPU compiles once for 13 and 25 rows!
+    let schema = try #require(decoder.body.stateSchema)
+    let bucketBudget = try MemoryBudget(bytes: 32 << 20)
+    let compiler = try StreamCompiler(
+        program: decoder.body, schema: schema, maxRows: 64, budget: bucketBudget,
+        metal: metal, allowANE: false, shapeBucket: .canonical, halfPrecisionGPU: true)
+    let key13 = RequestClass(StreamCompiler.phase, shape: [13, decoder.width], expectedSteps: 1)
+    let key25 = RequestClass(StreamCompiler.phase, shape: [25, decoder.width], expectedSteps: 1)
+    let gpuRoute = "sequence/prefill-gpu+host"
+    if compiler.placements[gpuRoute] != nil {
+        let b13 = try await compiler.bind(key13, route: gpuRoute, capacity: 14, resources: .current())
+        var s13 = try b13.makeState()
+        let x13 = try decoder.embed(Array(repeating: 1, count: 13))
+        let y13 = try await s13.append(x13)
+        let hostB13 = try await compiler.bind(key13, route: "host", capacity: 14, resources: .current())
+        var hostS13 = try hostB13.makeState()
+        let ref13 = try await hostS13.append(x13)
+        #expect(try y13.relativeError(to: ref13) < 0.005)
+
+        // Prompt length 25 maps to the EXACT same bucket (32) as length 13 -> already resident!
+        let warmFor25 = await compiler.resident(key25)
+        #expect(warmFor25.contains(gpuRoute))
+
+        let tick25 = ContinuousClock.now
+        let b25 = try await compiler.bind(key25, route: gpuRoute, capacity: 26, resources: .current())
+        let bind25MS = milliseconds(.now - tick25)
+        // Reused the exact cached RegionCache entry (identical recorded build cost, instant bind).
+        #expect(b25.setupMS == b13.setupMS)
+        #expect(bind25MS < max(5.0, b13.setupMS * 0.5))
+        var s25 = try b25.makeState()
+        let x25 = try decoder.embed(Array(repeating: 2, count: 25))
+        let y25 = try await s25.append(x25)
+        let hostB25 = try await compiler.bind(key25, route: "host", capacity: 26, resources: .current())
+        var hostS25 = try hostB25.makeState()
+        let ref25 = try await hostS25.append(x25)
+        #expect(try y25.relativeError(to: ref25) < 0.005)
+    }
+}
+
+@Test func pagedKVO1RollbackAndStatefulSpeculativeDecodingMatchAutoregressiveExact() async throws {
+    // 1) Unit test O(1) PagedKV rollback + budget reclamation + sliding-window wrap guard
+    let attn = try Attention(heads: 2, kvHeads: 1, width: 4)
+    let budget = try MemoryBudget(bytes: 1 << 20)
+    let kv = try PagedKV(attention: attn, pageSize: 4, limit: 32, budget: budget, precision: .float16)
+    let q10 = try Matrix(rows: 10, columns: attn.queryWidth, (0..<(10 * attn.queryWidth)).map { sinf(Float($0) * 0.1) })
+    let k10 = try Matrix(rows: 10, columns: attn.kvWidth, (0..<(10 * attn.kvWidth)).map { cosf(Float($0) * 0.1) })
+    let v10 = try Matrix(rows: 10, columns: attn.kvWidth, (0..<(10 * attn.kvWidth)).map { sinf(Float($0) * 0.2) })
+    _ = try kv.prefill(query: q10, key: k10, value: v10)
+    let bytesAt10 = kv.reservedBytes
+    #expect(kv.length == 10 && kv.canRollback(to: 4))
+    try kv.rollback(to: 4)
+    #expect(kv.length == 4 && kv.reservedBytes < bytesAt10)
+
+    // Sliding window that wrapped cannot roll back past overwritten slots.
+    let wrappedKV = try PagedKV(attention: attn, pageSize: 4, limit: 32, budget: budget, window: 6, precision: .float16)
+    _ = try wrappedKV.prefill(query: q10, key: k10, value: v10)
+    #expect(!wrappedKV.canRollback(to: 8))
+    #expect(throws: AdaptiveError.self) { try wrappedKV.rollback(to: 8) }
+
+    // 2) End-to-end stateful speculative decoding with real DenseDecoder + TextSession KV rollback
+    let work = FileManager.default.temporaryDirectory.appending(path: "spec-e2e-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: work) }
+    let targetDir = work.appending(path: "target")
+    let draftDir = work.appending(path: "draft")
+    try writeSyntheticFP16Decoder(to: targetDir, seedOffset: 0)
+    try writeSyntheticFP16Decoder(to: draftDir, seedOffset: 5) // Different weights -> forces mismatches & rollbacks!
+
+    let targetModel = try DenseDecoder(at: targetDir)
+    let draftModel = try DenseDecoder(at: draftDir)
+    let prompt = [0, 1, 2, 3]
+    let maxTokens = 14
+
+    // Ground-truth autoregressive greedy sequence from targetModel with FP16 KV
+    let refSession = try targetModel.session(device: .cpu, fused: true, precision: .float16)
+    var refLogits = try await refSession.prefill(prompt)
+    var expected = [Int]()
+    for step in 0..<maxTokens {
+        let tok = try #require(refLogits.elements.indices.max(by: { refLogits.elements[$0] < refLogits.elements[$1] }))
+        expected.append(tok)
+        if step + 1 < maxTokens {
+            refLogits = try await refSession.decode(tok)
+        }
+    }
+
+    // (a) Self-drafting (identical draft & target) -> 100% acceptance, few target calls, O(N) token compute
+    let sameSpec = try DenseDecoder.makeSpeculativeDecoder(
+        draft: targetModel, target: targetModel,
+        draftDevice: .cpu, targetDevice: .cpu, kvPrecision: .float16, maxDraftTokens: 4,
+        resources: { Resources(available: 4 << 30, pressure: 1, thermal: 0, lowPower: false) })
+    let sameResult = try await sameSpec.generate(prompt: prompt, maximumTokens: maxTokens)
+    #expect(sameResult.tokens == expected)
+    #expect(sameResult.acceptanceRate == 1.0)
+    #expect(sameResult.tokensPerTargetStep > 3.0)
+    let sameComputed = await sameSpec.target.totalTokensComputed
+    // Linear KV-cached compute processes ~prompt + generated tokens (~17), far below quadratic (~100+)!
+    #expect(sameComputed <= prompt.count + maxTokens + 2)
+
+    // (b) Divergent draft model -> forces O(1) KV rollbacks while STILL matching expected 100% token-for-token!
+    let diffSpec = try DenseDecoder.makeSpeculativeDecoder(
+        draft: draftModel, target: targetModel,
+        draftDevice: .cpu, targetDevice: .cpu, kvPrecision: .float16, maxDraftTokens: 3,
+        resources: { Resources(available: 4 << 30, pressure: 1, thermal: 0, lowPower: false) })
+    let diffResult = try await diffSpec.generate(prompt: prompt, maximumTokens: maxTokens)
+    #expect(diffResult.tokens == expected)
+    let rollbacks = await diffSpec.target.rollbackCount
+    #expect(rollbacks > 0)
+}
+
+@Test func residencyRefCountsDuplicateLeasesBucketSizeNeverOverflowsAndArgmaxBreaksTiesDeterministically() async throws {
+    let metal = try MetalExecutor()
+
+    // 1) Overlapping ResidentBufferLeases on the SAME MTLBuffer keep residency until last lease drops.
+    let baseline = metal.residency.allocationCount
+    let sharedBuf = try metal.buffer(4096)
+    do {
+        let leaseA = metal.leaseResident(sharedBuf)
+        #expect(metal.residency.allocationCount == baseline + 1)
+        do {
+            let leaseB = metal.leaseResident(sharedBuf)
+            #expect(metal.residency.allocationCount == baseline + 1)
+            withExtendedLifetime(leaseB) {}
+        }
+        // Dropping leaseB must NOT evict sharedBuf while leaseA is still active!
+        #expect(metal.residency.allocationCount == baseline + 1)
+        withExtendedLifetime(leaseA) {}
+    }
+    #expect(metal.residency.allocationCount == baseline)
+
+    // 2) MetalBufferPool.bucketSize guards extreme sizes without signed shift overflow.
+    #expect(MetalBufferPool.bucketSize(for: 1) == 256)
+    #expect(MetalBufferPool.bucketSize(for: 257) == 512)
+    let huge = Int.max - 1024
+    #expect(MetalBufferPool.bucketSize(for: huge) == huge)
+
+    // 3) GPU LM head argmax with tiny vocabSize == 2 and exact tie picks lowest token ID deterministically.
+    let hidden: [Float16] = [1, 1, 1, 1, 1, 1, 1, 1]
+    let tiedWeights: [Float16] = [
+        0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, // token 0: sum = 4.0
+        0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, // token 1: sum = 4.0 (exact tie)
+    ]
+    let wBuf = try metal.copy(tiedWeights)
+    let (tok, val) = try await metal.mpp().argmaxLMHeadFP16(
+        hidden: hidden, weightBuffer: wBuf, vocabSize: 2, width: 8)
+    #expect(tok == 0 && abs(val - 4.0) < 1e-3)
+}
+
+@Test func unmeteredLowPowerSteersToANEBackupExcludedStaleArchivesPrunedAndErrorRecoveryResetsSpeculativeKV() async throws {
+    // 1) Unmetered plan under Low Power Mode MUST steer GPU -> Dual ANE (not stay on GPU!).
+    let routes = [
+        Route("cpu", stages: [.init("body", on: .accelerate)]),
+        Route("gpu", stages: [.init("body", on: .metal)], additionalBytes: 100),
+        Route("ane", stages: [.init("body", on: .coreMLNeuralEngine)], additionalBytes: 100),
+    ]
+    let id = try PlanIdentity(model: "lp-unmetered", revision: "v1", routes: routes)
+    let req = RequestClass("decode", shape: [1, 64])
+    func obs(_ route: String, _ ms: Double) -> [RequestMeasurement] {
+        (0..<3).map { r in
+            RequestMeasurement(route, request: req, round: r, sequence: "r\(r)", ms: ms, mj: nil, samples: 0, correct: true)
+        }
+    }
+    let unmetered = try Calibration(
+        identity: id,
+        observations: obs("cpu", 15) + obs("gpu", 5) + obs("ane", 7),
+        rounds: 3, baseline: "cpu")
+    var sched = try Scheduler(identity: id, baseline: "cpu", calibration: unmetered, policy: .mobileAdaptive)
+    let lpResources = Resources(
+        available: 1000, pressure: 1, thermal: 0, lowPower: true, powerSource: id.hardware.powerSource)
+    let d = try sched.choose(req, goal: .performance, resources: lpResources, resident: ["cpu", "gpu", "ane"])
+    #expect(d.route == "ane")
+    #expect(!d.calibrated)
+    #expect(d.reason.contains("biased to ANE in Low Power Mode"))
+
+    // 2) MetalBinaryCache & CrashSentinel exclude dirs from backup and prune stale OS-build .metallib files.
+    let work = FileManager.default.temporaryDirectory.appending(path: "audit-fixes-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: work) }
+    let metal = try MetalExecutor()
+    let cacheDir = work.appending(path: "metal-cache", directoryHint: .isDirectory)
+    let shader = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void noop_k(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] += 1.0f; }
+        """
+    let oldCache = MetalBinaryCache(device: metal.device, directory: cacheDir, systemBuild: "27A100")
+    _ = try oldCache.pipeline(function: "noop_k", source: shader)
+    let cacheExcluded = try cacheDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+    #expect(cacheExcluded == true)
+    let oldLibs = try FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil)
+        .filter { $0.pathExtension == "metallib" }
+    #expect(!oldLibs.isEmpty)
+
+    // Simulated OS upgrade prunes stale .metallib files from 27A100 automatically.
+    _ = MetalBinaryCache(device: metal.device, directory: cacheDir, systemBuild: "27B200")
+    let afterUpgradeLibs = try FileManager.default.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil)
+        .filter { $0.pathExtension == "metallib" }
+    #expect(afterUpgradeLibs.isEmpty)
+
+    let sentinelDir = work.appending(path: "sentinel", directoryHint: .isDirectory)
+    let sentinel = try CrashSentinel(directory: sentinelDir, systemBuild: "27B200")
+    let sentinelExcluded = try sentinelDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+    #expect(sentinelExcluded == true)
+    let syncEntry = CrashSentinel.Entry(modelDigest: "m1", route: "ane", shapeKey: "cached", systemBuild: "27B200")
+    let syncVal = try sentinel.guardSync(syncEntry) { 99 }
+    #expect(syncVal == 99 && !sentinel.isQuarantined(syncEntry))
+
+    // 3) TextWorkload GPU head admission charges head weights & evicts headCache on memory warning.
+    let modelDir = work.appending(path: "decoder")
+    try writeSyntheticFP16Decoder(to: modelDir)
+    let decoder = try DenseDecoder(at: modelDir)
+    let workload = try TextWorkload(decoder, metal: metal)
+    let prompt = Prompt([0, 1, 2, 3], maximum: 4)
+    let textReq = try workload.classify(prompt)
+
+    // Tiny available memory rejects non-zero-copy Q4 head admission cleanly.
+    let tinyRes = Resources(available: 64, pressure: 1, thermal: 0, lowPower: false)
+    await #expect(throws: AdmissionFailure.self) {
+        try await workload.admit(textReq, route: "gpu/q4-head", resources: tinyRes)
+    }
+
+    // Warming gpu/q4-head makes it resident; memory warning evicts it cleanly.
+    _ = try await workload.execute(prompt, route: "gpu/q4-head")
+    #expect(await workload.residentRoutes(for: textReq).contains("gpu/q4-head"))
+    ExecutionLifecycle.shared.notifyMemoryPressure()
+    for _ in 0..<50 where await workload.residentRoutes(for: textReq).contains("gpu/q4-head") {
+        try await Task.sleep(for: .milliseconds(2))
+    }
+    #expect(!(await workload.residentRoutes(for: textReq).contains("gpu/q4-head")))
+
+    // 4) StatefulDenseDraft & StatefulDenseTarget recover cleanly after a mid-call error without KV desync.
+    let draft = try StatefulDenseDraft(model: decoder, device: .cpu, precision: .float16)
+    let target = try StatefulDenseTarget(model: decoder, device: .cpu, precision: .float16)
+    let p1 = try await draft.propose(prefix: [0, 1, 2], count: 2)
+    let v1 = try await target.verifyBatch(prefix: [0, 1, 2], draftTokens: p1)
+    #expect(p1.count == 2 && v1.count == 3)
+
+    // Trigger an error (invalid token ID 999) after cached state exists.
+    await #expect(throws: AdaptiveError.self) {
+        _ = try await draft.propose(prefix: [0, 1, 999], count: 2)
+    }
+    await #expect(throws: AdaptiveError.self) {
+        _ = try await target.verifyBatch(prefix: [0, 1, 2], draftTokens: [999])
+    }
+
+    // Subsequent valid calls must recover cleanly and match fresh results bit-for-bit!
+    let p2 = try await draft.propose(prefix: [0, 1, 2], count: 2)
+    let v2 = try await target.verifyBatch(prefix: [0, 1, 2], draftTokens: p2)
+    #expect(p2 == p1)
+    #expect(v2 == v1)
+}
+
+@Test func streamCostsBucketWarmthEnrollmentLowPowerDeferColdPolicyAndMultiEdgeDPCut() async throws {
+    let work = FileManager.default.temporaryDirectory.appending(path: "audit5-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: work) }
+    let modelDir = work.appending(path: "decoder")
+    try writeSyntheticFP16Decoder(to: modelDir)
+    let metal = try MetalExecutor()
+    let decoder = try DenseDecoder(at: modelDir)
+
+    // 1) StreamCosts.forecast recognizes a ShapeBucket-compiled route as warm across prompt lengths!
+    let schema = try #require(decoder.body.stateSchema)
+    let budget = try MemoryBudget(bytes: 32 << 20)
+    let compiler = try StreamCompiler(
+        program: decoder.body, schema: schema, maxRows: 64, budget: budget,
+        metal: metal, allowANE: false, shapeBucket: .canonical, halfPrecisionGPU: true)
+    let gpuRoute = "sequence/prefill-gpu+host"
+    if compiler.placements[gpuRoute] != nil {
+        let key13 = RequestClass(StreamCompiler.phase, shape: [13, decoder.width], expectedSteps: 1)
+        let key25 = RequestClass(StreamCompiler.phase, shape: [25, decoder.width], expectedSteps: 1)
+        _ = try await compiler.bind(key13, route: gpuRoute, capacity: 14, resources: .current())
+        let forms: [String: GraphExecution] = ["cpu/paged": .whole, gpuRoute: .mixed]
+        let snap25 = try await compiler.forecast(
+            key25, scope: .request, hardware: HardwareProfile.current(), resources: .current(),
+            baseline: "cpu/paged", forms: forms, vocabulary: decoder.vocabSize)
+        #expect(snap25.resident.contains(gpuRoute))
+    }
+
+    // 2) Enrollment under `.mobileAdaptive` MUST defer active calibration sweep when Low Power Mode is on.
+    let workload = try TextWorkload(decoder, metal: metal)
+    try Data("{}".utf8).write(to: TuningInputs.sampleURL(for: modelDir))
+    let options = LoadOptions(
+        plans: PlanDirectory(work.appending(path: "plans")),
+        mode: .dynamic, learning: .bundled, adaptationPolicy: .mobileAdaptive)
+    let fitCalled = Box(false)
+    let lpRes = Resources(
+        available: 2 << 30, pressure: 1, thermal: 0, lowPower: true,
+        powerSource: workload.identity.hardware.powerSource)
+    let enrolled = try await options.enroll(
+        modelDir, identity: workload.identity, baseline: workload.baseline, mode: .dynamic,
+        resources: lpRes
+    ) { _ in
+        fitCalled.set(true)
+        throw AdaptiveError("fit should not run under Low Power Mode")
+    }
+    #expect(enrolled.source == .deferred && !fitCalled.get())
+
+    // 3) ColdCosts / TensorGraph.estimatePlacement respects explicit AdaptationPolicy override.
+    let w = try Matrix(rows: 32, columns: 32, (0..<(32 * 32)).map { sinf(Float($0) * 0.05) * 0.2 })
+    let prog = try TensorProgram(
+        input: "input", inputWidth: 32,
+        steps: [.init("p", .projection("w"), inputs: ["input"])],
+        weights: ["w": w], output: "p")
+    let tg = try TensorGraph(program: prog, metal: metal, generateRegions: true)
+    let hw = tg.identity.hardware
+    let flippedSupply = hw.powerSource == "AC Power" ? "Battery Power" : "AC Power"
+    let batteryRes = Resources(
+        available: 2 << 30, pressure: 1, thermal: 0, lowPower: false, powerSource: flippedSupply)
+    let desktopEst = try await tg.estimatePlacement(rows: 16, resources: batteryRes, policy: .strictDesktop)
+    let mobileEst = try await tg.estimatePlacement(rows: 16, resources: batteryRes, policy: .mobileAdaptive)
+    #expect(desktopEst.considered == 1) // strictDesktop drops all non-CPU candidates when supply flips
+    #expect(mobileEst.considered > 1)   // mobileAdaptive decouples AC/Battery powerSource
+
+    // 4) DenseDecoder.estimatedGPUHeadBytes accounts for maxBufferLength fallback.
+    #expect(try decoder.estimatedGPUHeadBytes(quantized4Bit: false, maxBufferLength: 1 << 20) == 0)
+    #expect(try decoder.estimatedGPUHeadBytes(quantized4Bit: false, maxBufferLength: 64) > 0)
+
+    // 5) Dataflow.dpOptimalPlacement sums transitionCost for EVERY distinct tensor crossing a cut.
+    // Super-stage 0 locks {in, left, right} together (via mayTransfer: false on `in`);
+    // BOTH `left` and `right` cross the cut into `join` (super-stage 1).
+    let shape = try TensorShape([8, 16])
+    let multiCut = try Dataflow([
+        .init("in", .input(shape), mayTransfer: false),
+        .init("left", .linear(channels: 16), inputs: ["in"]),
+        .init("right", .linear(channels: 16), inputs: ["in"]),
+        .init("join", .residual, inputs: ["left", "right"]),
+    ], outputs: ["join"])
+    let menus = Dictionary(uniqueKeysWithValues: multiCut.nodes.map { ($0.name, [Backend.coreMLNeuralEngine, .metal]) })
+    let dp = try #require(try multiCut.dpOptimalPlacement(
+        implementations: menus,
+        stageCost: { name, backend in
+            if name == "in" { return 0 }
+            if name == "join" { return backend == .metal ? 1.0 : 20.0 }
+            return backend == .coreMLNeuralEngine ? 1.0 : 10.0
+        },
+        transitionCost: { src, _, _, _ in src == "left" ? 2.0 : (src == "right" ? 3.0 : 0.5) },
+        maxTransitions: 2))
+    #expect(dp.transitions == 1)
+    #expect(dp.assignment["left"] == .coreMLNeuralEngine && dp.assignment["right"] == .coreMLNeuralEngine)
+    #expect(dp.assignment["join"] == .metal)
+    // Stage 0 (0 + 1 + 1 = 2) + cut(left: 2 + right: 3 = 5) + Stage 1 (1) == 8.0!
+    #expect(abs(dp.totalCost - 8.0) < 1e-6)
+}
+
+@Test func permitsExplorationMobilePolicyMetal4ProjectAndCompactDenseDecoderZeroCopyAndQ4() async throws {
+    // 1) Resources.permitsExploration decouples historical power/lowPower on `.mobileAdaptive`.
+    let acLowPowerHW = HardwareProfile(
+        chip: "Apple A20 Pro", architecture: "iPhone19,1", memory: 12 << 30,
+        cpuFeatures: ["neon"], cores: 6, metal: "Apple A20 Pro GPU", metalWorkingSet: 8 << 30,
+        maxBuffer: 4 << 30, neuralEngines: 1, systemBuild: "27A100", runtimeVersion: "27.0",
+        powerSource: "AC Power", lowPower: true)
+    let liveBatteryNominal = Resources(
+        available: 4 << 30, pressure: 1, thermal: 0, lowPower: false, powerSource: "Battery Power")
+    let liveLowPower = Resources(
+        available: 4 << 30, pressure: 1, thermal: 0, lowPower: true, powerSource: "Battery Power")
+    #expect(!liveBatteryNominal.permitsExploration(on: acLowPowerHW, policy: .strictDesktop))
+    #expect(liveBatteryNominal.permitsExploration(on: acLowPowerHW, policy: .mobileAdaptive))
+    #expect(!liveLowPower.permitsExploration(on: acLowPowerHW, policy: .mobileAdaptive))
+
+    // 2) MetalExecutor(preferMPP: true).project dispatches Metal 4 MPP matmul2d accurately.
+    let mppMetal = try MetalExecutor(preferMPP: true)
+    let xMat = try Matrix(rows: 40, columns: 48, (0..<(40 * 48)).map { sinf(Float($0) * 0.05) * 0.4 })
+    let wMat = try Matrix(rows: 36, columns: 48, (0..<(36 * 48)).map { cosf(Float($0) * 0.03) * 0.4 })
+    let gpuProj = try mppMetal.project(xMat, weights: wMat)
+    let cpuProj = try ProjectionDevice.cpu.project(xMat, weights: wMat)
+    #expect(try gpuProj.relativeError(to: cpuProj) < 1e-4)
+
+    // 3) CompactDenseDecoder: zero-copy mmap FP16, streaming Q8, streaming Q4, tight budget & speculative rollback!
+    let work = FileManager.default.temporaryDirectory.appending(path: "compact-llm-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: work) }
+    let modelDir = work.appending(path: "target")
+    let draftDir = work.appending(path: "draft")
+    try writeSyntheticFP16Decoder(to: modelDir, seedOffset: 0)
+    try writeSyntheticFP16Decoder(to: draftDir, seedOffset: 7)
+
+    let eagerFP32 = try DenseDecoder(at: modelDir)
+    let fp32Bytes = eagerFP32.parameterBytes
+    let prompt = Prompt([0, 1, 2, 3], maximum: 10)
+    let refSession = try eagerFP32.session(device: .cpu, fused: true, precision: .float32)
+    let refFirstLogits = try await refSession.prefill(prompt.tokens)
+    var refTokens = [Int]()
+    var curLogits = refFirstLogits
+    for step in 0..<prompt.maximum {
+        let tok = try #require(curLogits.elements.indices.max(by: { curLogits.elements[$0] < curLogits.elements[$1] }))
+        refTokens.append(tok)
+        if step + 1 < prompt.maximum { curLogits = try await refSession.decode(tok) }
+    }
+
+    let baselineResidency = mppMetal.residency.allocationCount
+    do {
+        // (a) Zero-copy mmap FP16 mode: 0 heap-copied projection bytes, exact greedy match & <0.005 L2 logits error!
+        let mappedDecoder = try DenseDecoder.openCompact(at: modelDir, mode: .mappedFP16, metal: mppMetal)
+        #expect(mappedDecoder.zeroCopyProjectionCount > 0)
+        #expect(mappedDecoder.residentWeightBytes == 0)
+        #expect(mappedDecoder.mappedWeightBytes > 0)
+        let mappedSession = try mappedDecoder.session(precision: .float16)
+        let mappedFirstLogits = try await mappedSession.prefill(prompt.tokens)
+        #expect(try mappedFirstLogits.relativeError(to: refFirstLogits) < 0.005)
+        let mappedGen = try await mappedDecoder.generate(prompt, kvPrecision: .float16)
+        #expect(mappedGen.tokens == refTokens)
+
+        // (b) Streaming Q8 mode fits in half the FP32 budget and matches FP32 reference tokens!
+        let tightQ8Budget = fp32Bytes / 2
+        #expect(throws: AdmissionFailure.self) {
+            _ = try DenseDecoder(at: modelDir, budget: tightQ8Budget)
+        }
+        let q8Decoder = try DenseDecoder.openCompact(
+            at: modelDir, mode: .quantizedQ8(groupSize: 8), metal: mppMetal, budget: tightQ8Budget)
+        #expect(q8Decoder.residentWeightBytes < fp32Bytes / 2)
+        let q8Gen = try await q8Decoder.generate(prompt, kvPrecision: .float16)
+        #expect(q8Gen.tokens == refTokens)
+
+        // (c) Streaming Q4 mode fits in ~1/3 of the FP32 budget!
+        let tightQ4Budget = max(1, Int(Double(fp32Bytes) * 0.35))
+        #expect(throws: AdmissionFailure.self) {
+            _ = try DenseDecoder(at: modelDir, budget: tightQ4Budget)
+        }
+        let q4Decoder = try DenseDecoder.openCompact(
+            at: modelDir, mode: .quantizedQ4(groupSize: 8), metal: mppMetal, budget: tightQ4Budget)
+        #expect(q4Decoder.residentWeightBytes < fp32Bytes / 2)
+        let q4Gen = try await q4Decoder.generate(prompt, kvPrecision: .float16)
+        #expect(q4Gen.tokens.count == prompt.maximum)
+
+        // (d) Compact speculative decoding with divergent draft matches target 100% token-for-token with O(1) rollback!
+        let compactDraft = try DenseDecoder.openCompact(at: draftDir, mode: .mappedFP16, metal: mppMetal)
+        let spec = try CompactDenseDecoder.makeSpeculativeDecoder(
+            draft: compactDraft, target: mappedDecoder, kvPrecision: .float16, maxDraftTokens: 3,
+            resources: { Resources(available: 4 << 30, pressure: 1, thermal: 0, lowPower: false) })
+        let specResult = try await spec.generate(prompt: prompt.tokens, maximumTokens: prompt.maximum)
+        #expect(specResult.tokens == mappedGen.tokens)
+        #expect(await spec.target.rollbackCount > 0)
+    }
+    // All RAII residency leases from mappedFP16, Q8, Q4, and draft models must be fully released!
+    #expect(mppMetal.residency.allocationCount == baselineResidency)
+}
+
+@Test func q8HeadArgmaxConsistencyTiedMmapDeduplicationAndFP16SaturationClamping() async throws {
+    let metal = try MetalExecutor()
+    let mpp = try metal.mpp()
+
+    // 1) Q8 GPU LM head argmax matches exact CPU unpacked Q8 argmax!
+    let vocab = 128, width = 32, winner = 91
+    let hidden = (0..<width).map { Float16(sinf(Float($0) * 0.21) * 0.5) }
+    var headVals = (0..<(vocab * width)).map { cosf(Float($0) * 0.05) * 0.2 }
+    for c in 0..<width { headVals[winner * width + c] = Float(hidden[c]) * 3.0 }
+    let headMat = try Matrix(rows: vocab, columns: width, headVals)
+    let packedQ8 = try PackedWeights(headMat, bits: 8, groupSize: 16).prepareResident(on: metal)
+    let (tokQ8, _) = try await mpp.argmaxLMHeadQ8(hidden: hidden, weights: packedQ8)
+    #expect(tokQ8 == winner)
+
+    // 2) FP16 saturation clamping: input exceeding 65504 multiplied by 0 must produce finite 0 (never NaN)!
+    let extremeIn = try Matrix(rows: 1, columns: 8, [100_000, -100_000, 1, 2, 3, 4, 5, 6])
+    let zeroFirstTwoCols = try Matrix(rows: 4, columns: 8, [
+        0, 0, 1, 0, 0, 0, 0, 0,
+        0, 0, 0, 1, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 1, 0, 0,
+    ])
+    let fp16WBuf = try metal.copy(zeroFirstTwoCols.elements.map(Float16.init))
+    let fp16Res = try mpp.projectFP16BufferSync(
+        extremeIn, weightBuffer: fp16WBuf, weightOffset: 0, rows: 4, columns: 8)
+    #expect(fp16Res.elements.allSatisfy { $0.isFinite })
+    #expect(abs(fp16Res.elements[0] - 1) < 1e-2 && abs(fp16Res.elements[3] - 4) < 1e-2)
+
+    let q8W = try PackedWeights(zeroFirstTwoCols, bits: 8, groupSize: 8).prepareResident(on: metal)
+    let q8Res = try mpp.projectQuantizedSync(extremeIn, weights: q8W)
+    #expect(q8Res.elements.allSatisfy { $0.isFinite })
+
+    // 3) Tied embedding is mapped ONCE (never double-counted in mappedWeightBytes) AND Q8 generate == Q8 speculative!
+    let work = FileManager.default.temporaryDirectory.appending(path: "q8-dedup-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: work) }
+    let modelDir = work.appending(path: "model")
+    try writeSyntheticFP16Decoder(to: modelDir, seedOffset: 2)
+
+    let mapped = try DenseDecoder.openCompact(at: modelDir, mode: .mappedFP16, metal: metal)
+    let eager = try DenseDecoder(at: modelDir)
+    // Every weight in writeSyntheticFP16Decoder is F16; total FP16 weight bytes = fp32 parameterBytes / 2.
+    // Subtracting small 1D norms/biases (which are read as Float vectors, not mapped), mappedWeightBytes
+    // MUST be strictly less than eager.parameterBytes / 2 (proving embed_tokens was NOT counted twice!).
+    #expect(mapped.mappedWeightBytes < eager.parameterBytes / 2)
+
+    let q8Model = try DenseDecoder.openCompact(at: modelDir, mode: .quantizedQ8(groupSize: 8), metal: metal)
+    let prompt = Prompt([0, 1, 2, 3], maximum: 10)
+    let q8Gen = try await q8Model.generate(prompt, kvPrecision: .float16)
+    let q8Spec = try CompactDenseDecoder.makeSpeculativeDecoder(
+        draft: q8Model, target: q8Model, kvPrecision: .float16, maxDraftTokens: 4,
+        resources: { Resources(available: 4 << 30, pressure: 1, thermal: 0, lowPower: false) })
+    let q8SpecRes = try await q8Spec.generate(prompt: prompt.tokens, maximumTokens: prompt.maximum)
+    #expect(q8Gen.tokens == q8SpecRes.tokens)
+}

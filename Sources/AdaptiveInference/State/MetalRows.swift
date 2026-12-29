@@ -24,6 +24,8 @@ struct MetalRows: Sendable {
     }
     private let weights: [String: Weight]
     private let pipelines: [Kernel: any MTLComputePipelineState]
+    /// Qualified production routes can disable per-matmul full-tensor finite sweeps.
+    let strictFiniteCheck: Bool
 
     static func supports(_ kernel: TensorProgram.Step.Kernel) -> Bool {
         switch kernel {
@@ -34,7 +36,7 @@ struct MetalRows: Sendable {
         }
     }
 
-    init(_ metal: MetalExecutor, weights: [String: Weight]) throws {
+    init(_ metal: MetalExecutor, weights: [String: Weight], strictFiniteCheck: Bool = true) throws {
         let functions = try metal.sequencePipelines(Kernel.allCases, source: Self.source)
         for (kernel, pipeline) in functions where kernel.simd {
             guard pipeline.threadExecutionWidth == 32, pipeline.maxTotalThreadsPerThreadgroup >= 32 else {
@@ -42,6 +44,7 @@ struct MetalRows: Sendable {
             }
         }
         self.weights = weights
+        self.strictFiniteCheck = strictFiniteCheck
         pipelines = functions
     }
 
@@ -92,7 +95,24 @@ struct MetalRows: Sendable {
             try require(w.columns == x.columns, "invalid projection geometry")
             let y = try output(w.rows)
             if x.rows == 1 {
-                try dispatch(.vector, w.rows, [x.buffer, w.buffer, y.buffer], [UInt32(x.columns)])
+                // Multi-row SIMD GEMV: 4 simdgroups/threadgroup share `x` in L1
+                // and vectorize loads with float4.
+                guard let pipeline = pipelines[.vector], let encoder = batch.command.makeComputeCommandEncoder() else {
+                    throw AdaptiveError("missing vector projection encoder")
+                }
+                let lanes = pipeline.threadExecutionWidth
+                let simdGroups = min(4, max(1, pipeline.maxTotalThreadsPerThreadgroup / lanes))
+                let shape = [UInt32(x.columns), UInt32(w.rows), UInt32(simdGroups)]
+                encoder.setComputePipelineState(pipeline)
+                encoder.setBuffer(x.buffer, offset: 0, index: 0)
+                encoder.setBuffer(w.buffer, offset: 0, index: 1)
+                encoder.setBuffer(y.buffer, offset: 0, index: 2)
+                encoder.setBuffer(batch.invalid, offset: 0, index: 6)
+                shape.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 7) }
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (w.rows + simdGroups - 1) / simdGroups, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: lanes * simdGroups, height: 1, depth: 1))
+                encoder.endEncoding()
             } else {
                 // A compact row stride is legal for Float. Keep the weight
                 // in [out, in] order for both MPS and the single-token kernel.
@@ -107,7 +127,9 @@ struct MetalRows: Sendable {
                 op.encode(
                     commandBuffer: batch.command, leftMatrix: matrix(x.buffer, x.rows, x.columns),
                     rightMatrix: matrix(w.buffer, w.rows, w.columns), resultMatrix: matrix(y.buffer, y.rows, y.columns))
-                try dispatch(.finite, y.rows * y.columns, [y.buffer], [0])
+                if strictFiniteCheck {
+                    try dispatch(.finite, y.rows * y.columns, [y.buffer], [0])
+                }
             }
             return y
         case .slice(let first, let count):
@@ -199,12 +221,26 @@ struct MetalRows: Sendable {
         kernel void adaptive_projection_vector(
             device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
             device float *y [[buffer(2)]], device atomic_uint *invalid [[buffer(6)]],
-            constant uint *p [[buffer(7)]], uint row [[threadgroup_position_in_grid]],
-            uint lane [[thread_index_in_simdgroup]]) {
+            constant uint *p [[buffer(7)]], uint tgid [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]],
+            uint lanes [[threads_per_simdgroup]]) {
+            uint k = p[0], n = p[1], groupsPerTG = p[2];
+            uint row = tgid * groupsPerTG + simd_id;
+            if (row >= n) return;
+            uint base = row * k;
             float sum = 0.0f;
-            for (uint j=lane; j<p[0]; j+=32) sum += x[j]*w[row*p[0]+j];
+            uint vecK = k & ~3u;
+            for (uint j = lane * 4u; j < vecK; j += lanes * 4u) {
+                float4 xv = float4(x[j], x[j + 1u], x[j + 2u], x[j + 3u]);
+                float4 wv = float4(w[base + j], w[base + j + 1u], w[base + j + 2u], w[base + j + 3u]);
+                sum += dot(xv, wv);
+            }
+            for (uint j = vecK + lane; j < k; j += lanes) {
+                sum = fma(x[j], w[base + j], sum);
+            }
             float result = simd_sum(sum);
-            if (lane==0) {
+            if (lane == 0u) {
                 require_finite(result, invalid);
                 y[row] = result;
             }

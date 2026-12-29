@@ -19,6 +19,11 @@ public struct LoadOptions: Sendable {
     public var learning: LearningPolicy
     public var calibrationPower: Calibrator.Meter?
     public var sharedPower: Calibrator.Meter?
+    /// Controls whether the runtime uses desktop-strict power invalidation or
+    /// mobile-adaptive thermal/UI/power steering (default `.mobileAdaptive` on iOS 27+).
+    public var adaptationPolicy: AdaptationPolicy
+    /// Calibration timing window preset (default `.mobileMicroProbe` on iOS 27+).
+    public var calibrationPreset: CalibrationPreset
 
     public init(
         digest: String? = nil, programIndexDigest: String? = nil, programStore: ProgramStore? = nil,
@@ -27,7 +32,9 @@ public struct LoadOptions: Sendable {
         stateBudget: MemoryBudget? = nil, meter: CumulativeEnergyMeter? = nil,
         learning: LearningPolicy = .bundled, calibrationPower: Calibrator.Meter? = nil,
         sharedPower: Calibrator.Meter? = nil, programProbes: ProgramProbes? = nil,
-        coreAIComponent: CoreAIComponent? = nil
+        coreAIComponent: CoreAIComponent? = nil,
+        adaptationPolicy: AdaptationPolicy = .defaultForCurrentPlatform,
+        calibrationPreset: CalibrationPreset = .defaultForCurrentPlatform
     ) {
         self.digest = digest
         self.programIndexDigest = programIndexDigest
@@ -44,6 +51,8 @@ public struct LoadOptions: Sendable {
         self.learning = learning
         self.calibrationPower = calibrationPower
         self.sharedPower = sharedPower
+        self.adaptationPolicy = adaptationPolicy
+        self.calibrationPreset = calibrationPreset
     }
 }
 
@@ -326,7 +335,8 @@ extension Adaptive {
                 artifact.url, identity: topology.identity, baseline: topology.baseline.rawValue, mode: mode
             ) {
                 try await tune(
-                    artifact, samples: $0, store: store, power: options.enrollmentPower, stateBudget: options.stateBudget)
+                    artifact, samples: $0, store: store, power: options.enrollmentPower,
+                    stateBudget: options.stateBudget, preset: options.calibrationPreset)
             }
             var certified = setup.plan?.matched.mapValues { Set($0.keys) } ?? [:]
             var units: Set<Preference>
@@ -369,7 +379,7 @@ extension Adaptive {
             let model = try openPair(root, options: options)
             let setup = try await options.enroll(
                 root, identity: model.identity, baseline: model.baseline, mode: options.mode
-            ) { try await tune(model, samples: $0, power: options.enrollmentPower) }
+            ) { try await tune(model, samples: $0, power: options.enrollmentPower, preset: options.calibrationPreset) }
             if case .dynamic = options.mode, let plan = setup.plan {
                 try await model.prepareMeteredPair(plan, goal: goal)
             }
@@ -380,7 +390,7 @@ extension Adaptive {
             let model = try openEditable(root, options: options)
             let setup = try await options.enroll(
                 root, identity: model.identity, baseline: model.baseline, mode: options.mode
-            ) { try await tune(model, samples: $0, power: options.enrollmentPower) }
+            ) { try await tune(model, samples: $0, power: options.enrollmentPower, preset: options.calibrationPreset) }
             return try .editable(
                 setup.start(
                     model, goal: goal, mode: options.mode, options: options, sample: LearningSample.graph))
@@ -394,7 +404,7 @@ extension Adaptive {
             let model = try await openText(at: root, options: options)
             let setup = try await options.enroll(
                 root, identity: model.identity, baseline: model.baseline, mode: options.mode
-            ) { try await tune(model, samples: $0, power: options.enrollmentPower) }
+            ) { try await tune(model, samples: $0, power: options.enrollmentPower, preset: options.calibrationPreset) }
             return try .text(
                 setup.start(
                     model, goal: goal, mode: options.mode, options: options, sample: LearningSample.text))

@@ -19,10 +19,13 @@ struct ColdSnapshot: Sendable {
     let blocks: Set<String>
     var alternatives: [ColdStartEstimate.Candidate] = []
 
-    func rank(resources: Resources, uses: Int, excluding: Set<String> = []) throws -> ColdStartEstimate {
+    func rank(
+        resources: Resources, uses: Int, excluding: Set<String> = [],
+        policy: AdaptationPolicy = .defaultForCurrentPlatform
+    ) throws -> ColdStartEstimate {
         var result = try costs.rank(
             resources: resources, resident: resident, expectedUses: uses, excluding: excluding,
-            residentBlocks: blocks)
+            residentBlocks: blocks, policy: policy)
         if !alternatives.isEmpty { result.unqualified = alternatives }
         return result
     }
@@ -119,6 +122,7 @@ struct ColdHistory: Sendable {
 actor ColdStartRouter {
     private let source: any ColdStartSource
     private let readResources: @Sendable () -> Resources
+    private let policy: AdaptationPolicy
     private struct Key: Hashable {
         let request: RequestClass
         let scope: ColdScope
@@ -142,9 +146,13 @@ actor ColdStartRouter {
     private var pending: Key?
     private var checks = 0
 
-    init(_ source: any ColdStartSource, resources: @escaping @Sendable () -> Resources) {
+    init(
+        _ source: any ColdStartSource, resources: @escaping @Sendable () -> Resources,
+        policy: AdaptationPolicy = .defaultForCurrentPlatform
+    ) {
         self.source = source
         self.readResources = resources
+        self.policy = policy
     }
 
     func choose(
@@ -183,7 +191,7 @@ actor ColdStartRouter {
             ? history.admitted.map { allowed.intersection([$0, source.baseline]) } ?? allowed : allowed
         let excluded = Set(source.identity.routes.map(\.id)).subtracting(menu)
         guard let estimate = try? snapshot.rank(
-            resources: resources, uses: max(1, history.completed), excluding: excluded)
+            resources: resources, uses: max(1, history.completed), excluding: excluded, policy: policy)
         else { return nil }
         let proposal = estimate.recommendation
         var programTrial = entries[key]?.programTrial
@@ -210,10 +218,11 @@ actor ColdStartRouter {
             return decision(status, status == .regressed
                 ? "analytical route did not improve recent service times" : "analytical route unavailable")
         }
-        if resources.pressure != 1 || resources.thermal >= 2 || resources.lowPower
-            || resources.powerSource != source.identity.hardware.powerSource
-            || resources.lowPower != source.identity.hardware.lowPower
-        {
+        let powerMismatch = policy == .mobileAdaptive
+            ? false
+            : (resources.powerSource != source.identity.hardware.powerSource
+                || resources.lowPower != source.identity.hardware.lowPower)
+        if resources.pressure != 1 || resources.thermal >= 2 || resources.lowPower || powerMismatch {
             return decision(.constrained, "resource limits or power conditions preclude speculation")
         }
         if let model = source as? EncoderDecoder {
@@ -252,7 +261,7 @@ actor ColdStartRouter {
                 return decision(.reference, "no stable end-to-end gain over intact routes")
             }
             let live = readResources()
-            guard live.permitsExploration(on: model.identity.hardware) else {
+            guard live.permitsExploration(on: model.identity.hardware, policy: policy) else {
                 return decision(.constrained, "conditions changed after stage comparison")
             }
             let feasible = Set((estimate.encoderDecoderCandidates ?? [])
@@ -320,7 +329,7 @@ actor ColdStartRouter {
                 return decision(.reference, "no stable expert gain over intact controls")
             }
             let live = readResources()
-            guard live.permitsExploration(on: source.identity.hardware) else {
+            guard live.permitsExploration(on: source.identity.hardware, policy: policy) else {
                 return decision(.constrained, "conditions changed after expert comparison")
             }
             let feasible = Set((estimate.expertCandidates ?? []).filter { $0.peakBytes <= live.available }.map(\.route))
@@ -380,7 +389,7 @@ actor ColdStartRouter {
                 return decision(.reference, "no stable program advantage after comparison")
             }
             let current = readResources()
-            guard current.permitsExploration(on: model.identity.hardware),
+            guard current.permitsExploration(on: model.identity.hardware, policy: policy),
                 estimate.reference.peakBytes <= current.available / 4 else {
                 return decision(.constrained, "resources changed after program comparison")
             }
@@ -414,8 +423,9 @@ actor ColdStartRouter {
             try await source.checkColdRoute(proposal.route, for: request, resources: resources)
             try Task.checkCancellation()
             let current = readResources()
+            let powerStable = policy == .mobileAdaptive || current.powerSource == resources.powerSource
             guard current.thermal < 2, current.pressure == 1, !current.lowPower,
-                current.powerSource == resources.powerSource, current.available >= proposal.peakBytes,
+                powerStable, current.available >= proposal.peakBytes,
                 let refreshed = try? await source.coldSnapshot(
                     request, scope: planning, resources: current, cached: entries[key]?.cached),
                 refreshed.resident.contains(proposal.route)

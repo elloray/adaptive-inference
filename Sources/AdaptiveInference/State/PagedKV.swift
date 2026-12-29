@@ -63,15 +63,55 @@ public struct PageKernel: Sendable {
     }
 }
 
+/// Storage precision for paged KV caches. FP16 halves memory and bandwidth;
+/// symmetric per-token-per-head INT8 cuts KV footprint by ~73% while keeping
+/// online softmax accumulation in FP32.
+public enum KVStoragePrecision: String, Codable, Hashable, CaseIterable, Sendable {
+    case float32
+    case float16
+    case int8
+
+    func bytesPerPlane(rows: Int, kvWidth: Int, kvHeads: Int) throws -> Int {
+        switch self {
+        case .float32: return try product([rows, kvWidth, 4])
+        case .float16: return try product([rows, kvWidth, 2])
+        case .int8:
+            let data = try product([rows, kvWidth])
+            let scales = try product([rows, kvHeads, 4])
+            return data + scales
+        }
+    }
+}
+
 /// Each lane is token-major within a page. An append reserves its entire growth
 /// before computing, then publishes the new length only after all copies finish.
 public final class PagedKV: Sendable {
     private struct Page: Sendable {
         let id = UUID()
-        var keys, values: [Float]
-        init(elements: Int) {
-            keys = [Float](repeating: 0, count: elements)
-            values = [Float](repeating: 0, count: elements)
+        var keysF32, valuesF32: [Float]
+        var keysF16, valuesF16: [Float16]
+        var keysI8, valuesI8: [Int8]
+        var keyScales, valueScales: [Float]
+
+        init(elements: Int, scaleCount: Int, precision: KVStoragePrecision) {
+            switch precision {
+            case .float32:
+                keysF32 = [Float](repeating: 0, count: elements)
+                valuesF32 = [Float](repeating: 0, count: elements)
+                keysF16 = []; valuesF16 = []; keysI8 = []; valuesI8 = []
+                keyScales = []; valueScales = []
+            case .float16:
+                keysF32 = []; valuesF32 = []
+                keysF16 = [Float16](repeating: 0, count: elements)
+                valuesF16 = [Float16](repeating: 0, count: elements)
+                keysI8 = []; valuesI8 = []; keyScales = []; valueScales = []
+            case .int8:
+                keysF32 = []; valuesF32 = []; keysF16 = []; valuesF16 = []
+                keysI8 = [Int8](repeating: 0, count: elements)
+                valuesI8 = [Int8](repeating: 0, count: elements)
+                keyScales = [Float](repeating: 0, count: scaleCount)
+                valueScales = [Float](repeating: 0, count: scaleCount)
+            }
         }
     }
     private struct State: Sendable {
@@ -85,16 +125,19 @@ public final class PagedKV: Sendable {
     public let budget: MemoryBudget
     public let attention: Attention
     public let pageSize, limit: Int
+    public let precision: KVStoragePrecision
     /// Absolute positions are never rebased. A local layer only retains the
     /// most recent window. Full-attention layers keep the entire prefix.
     public let window: Int?
     private var retained: Int { min(limit, window ?? limit) }
     public var length: Int { state.withLock { $0.length } }
+    public var reservedBytes: Int { state.withLock { $0.bytes } }
     public var pageIDs: [UUID] { state.withLock { $0.pages.map(\.id) } }
     public var valid: Bool { state.withLock { $0.valid } }
 
     public init(
-        attention: Attention, pageSize: Int, limit: Int, budget: MemoryBudget, window: Int? = nil
+        attention: Attention, pageSize: Int, limit: Int, budget: MemoryBudget, window: Int? = nil,
+        precision: KVStoragePrecision = .float32
     ) throws {
         _ = try product([pageSize, attention.kvWidth, 8])
         try require(limit > 0 && (window ?? 1) > 0, "invalid sequence limit or attention window")
@@ -103,6 +146,7 @@ public final class PagedKV: Sendable {
         self.pageSize = pageSize
         self.limit = limit
         self.budget = budget
+        self.precision = precision
     }
     deinit { budget.release(state.withLock { $0.bytes }) }
 
@@ -117,6 +161,7 @@ public final class PagedKV: Sendable {
     /// A single stream stores physical slots in exactly the Metal ring's
     /// order. Copy the occupied part of each plane, skipping CPU page tails.
     func pack(into staging: any MTLBuffer, offset: Int, position: Int) throws {
+        try require(precision == .float32, "float32 staging pack requires float32 PagedKV")
         let rowBytes = attention.kvWidth * 4
         let rows = min(position, retained)
         try state.withLock { live in
@@ -128,8 +173,8 @@ public final class PagedKV: Sendable {
                 try Task.checkCancellation()
                 let page = live.pages[start / pageSize]
                 let n = min(pageSize, rows - start) * rowBytes
-                _ = page.keys.withUnsafeBytes { memcpy(target.advanced(by: start * rowBytes), $0.baseAddress!, n) }
-                _ = page.values.withUnsafeBytes {
+                _ = page.keysF32.withUnsafeBytes { memcpy(target.advanced(by: start * rowBytes), $0.baseAddress!, n) }
+                _ = page.valuesF32.withUnsafeBytes {
                     memcpy(target.advanced(by: (rows + start) * rowBytes), $0.baseAddress!, n)
                 }
             }
@@ -139,6 +184,7 @@ public final class PagedKV: Sendable {
     /// Restore only into an unpublished, empty cache. The absolute cursor
     /// is retained even when the visible window has already wrapped.
     func unpack(from staging: any MTLBuffer, offset: Int, position: Int) throws {
+        try require(precision == .float32, "float32 staging unpack requires float32 PagedKV")
         let rowBytes = attention.kvWidth * 4
         let rows = min(position, retained)
         guard position > 0, position <= limit, offset >= 0, staging.length >= offset,
@@ -154,10 +200,10 @@ public final class PagedKV: Sendable {
             let source = staging.contents().advanced(by: offset)
             for start in stride(from: 0, to: rows, by: pageSize) {
                 try Task.checkCancellation()
-                var page = Page(elements: pageSize * attention.kvWidth)
+                var page = Page(elements: pageSize * attention.kvWidth, scaleCount: 0, precision: .float32)
                 let n = min(pageSize, rows - start) * rowBytes
-                _ = page.keys.withUnsafeMutableBytes { memcpy($0.baseAddress!, source.advanced(by: start * rowBytes), n) }
-                _ = page.values.withUnsafeMutableBytes {
+                _ = page.keysF32.withUnsafeMutableBytes { memcpy($0.baseAddress!, source.advanced(by: start * rowBytes), n) }
+                _ = page.valuesF32.withUnsafeMutableBytes {
                     memcpy($0.baseAddress!, source.advanced(by: (rows + start) * rowBytes), n)
                 }
                 restored.append(page)
@@ -169,6 +215,48 @@ public final class PagedKV: Sendable {
 
     /// The caller can invalidate an entire multi-layer session after any partial write.
     public func invalidate() { state.withLock { $0.valid = false } }
+
+    /// Returns true if the cache can roll back to `newLength` in `O(1)` without
+    /// losing tokens overwritten by a wrapped sliding-window ring buffer.
+    public func canRollback(to newLength: Int) -> Bool {
+        state.withLock { live in
+            guard live.valid, newLength >= 0, newLength <= live.length else { return false }
+            if newLength == live.length || newLength == 0 { return true }
+            return live.length <= retained
+        }
+    }
+
+    /// Rewinds the committed KV length to `newLength` in `O(1)` time for
+    /// speculative decoding verification rollbacks, releasing any excess trailing
+    /// pages back to the shared `MemoryBudget`.
+    public func rollback(to newLength: Int) throws {
+        try state.withLock { live in
+            try require(live.valid && newLength >= 0 && newLength <= live.length, "invalid KV rollback target")
+            if newLength == live.length { return }
+            if newLength == 0 {
+                let released = live.bytes
+                live = State()
+                budget.release(released)
+                return
+            }
+            try require(
+                live.length <= retained,
+                "cannot roll back sliding-window KV cache after ring buffer wrap")
+            let needed = (newLength - 1) / pageSize + 1
+            if needed < live.pages.count {
+                live.pages.removeSubrange(needed..<live.pages.count)
+                let planeBytes = try precision.bytesPerPlane(
+                    rows: try product([live.batch, pageSize]),
+                    kvWidth: attention.kvWidth,
+                    kvHeads: attention.kvHeads)
+                let newBytes = try product([needed, planeBytes, 2])
+                let released = max(0, live.bytes - newBytes)
+                live.bytes = newBytes
+                if released > 0 { budget.release(released) }
+            }
+            live.length = newLength
+        }
+    }
 
     public func prefill(query: Matrix, key: Matrix, value: Matrix, batch: Int = 1) throws -> Matrix {
         try append(query, key, value, batch, replace: true, kernel: nil)
@@ -205,7 +293,9 @@ public final class PagedKV: Sendable {
                     kernel.pageSize == pageSize && kernel.attention == g && kernel.pageCount >= needed,
                     "page kernel does not cover the request")
             }
-            let bytes = try product([needed, pageElements, 8])
+            let planeBytes = try precision.bytesPerPlane(
+                rows: try product([batch, pageSize]), kvWidth: g.kvWidth, kvHeads: g.kvHeads)
+            let bytes = try product([needed, planeBytes, 2])
             let extra = max(0, bytes - live.bytes)
             try budget.acquire(extra)
             var committed = false
@@ -213,13 +303,15 @@ public final class PagedKV: Sendable {
 
             var output = [Float](repeating: 0, count: q.elements.count)
             let factor = 1 / sqrtf(Float(g.width))
+            var tmpValue = [Float](repeating: 0, count: g.width)
             for lane in 0..<batch {
                 for i in 0..<tokens {
                     try Task.checkCancellation()
                     for h in 0..<g.heads {
                         let j = ((lane * tokens + i) * g.heads + h) * g.width
-                        let channel = (h / (g.heads / g.kvHeads)) * g.width
-                        func accumulate(
+                        let kvHead = h / (g.heads / g.kvHeads)
+                        let channel = kvHead * g.width
+                        func accumulateFloat(
                             _ keys: [Float], _ values: [Float], first: Int, count: Int,
                             into partial: inout SoftmaxPartial
                         ) throws {
@@ -227,6 +319,41 @@ public final class PagedKV: Sendable {
                                 let kv = position * g.kvWidth + channel
                                 let score = try g.scaledScore(q.elements, at: j, keys, at: kv, factor: factor)
                                 partial.add(score, value: values, at: kv)
+                            }
+                        }
+                        func accumulatePage(
+                            _ page: Page, first: Int, count: Int, into partial: inout SoftmaxPartial
+                        ) throws {
+                            switch precision {
+                            case .float32:
+                                try accumulateFloat(page.keysF32, page.valuesF32, first: first, count: count, into: &partial)
+                            case .float16:
+                                for position in first..<(first + count) {
+                                    let kv = position * g.kvWidth + channel
+                                    var dot: Float = 0
+                                    for d in 0..<g.width {
+                                        dot += q.elements[j + d] * Float(page.keysF16[kv + d])
+                                        tmpValue[d] = Float(page.valuesF16[kv + d])
+                                    }
+                                    let score = dot * factor
+                                    try require(score.isFinite, "non-finite attention score")
+                                    partial.add(score, value: tmpValue, at: 0)
+                                }
+                            case .int8:
+                                for position in first..<(first + count) {
+                                    let kv = position * g.kvWidth + channel
+                                    let scaleIdx = position * g.kvHeads + kvHead
+                                    let kScale = page.keyScales[scaleIdx]
+                                    let vScale = page.valueScales[scaleIdx]
+                                    var dot: Float = 0
+                                    for d in 0..<g.width {
+                                        dot += q.elements[j + d] * (Float(page.keysI8[kv + d]) * kScale)
+                                        tmpValue[d] = Float(page.valuesI8[kv + d]) * vScale
+                                    }
+                                    let score = dot * factor
+                                    try require(score.isFinite, "non-finite attention score")
+                                    partial.add(score, value: tmpValue, at: 0)
+                                }
                             }
                         }
                         var all = SoftmaxPartial(width: g.width)
@@ -243,16 +370,15 @@ public final class PagedKV: Sendable {
                             let page = live.pages[index]
                             // Carry one online reduction across old pages instead
                             // of allocating a new width-sized vector per page.
-                            try accumulate(
-                                page.keys, page.values, first: lane * pageSize + offset, count: count, into: &all)
+                            try accumulatePage(page, first: lane * pageSize + offset, count: count, into: &all)
                             cursor += count
                         }
                         let skip = max(0, first - start)
                         if all.sum == 0 {
-                            try accumulate(k.elements, v.elements, first: lane * tokens + skip, count: i + 1 - skip, into: &all)
+                            try accumulateFloat(k.elements, v.elements, first: lane * tokens + skip, count: i + 1 - skip, into: &all)
                         } else {
                             var current = SoftmaxPartial(width: g.width)
-                            try accumulate(k.elements, v.elements, first: lane * tokens + skip, count: i + 1 - skip, into: &current)
+                            try accumulateFloat(k.elements, v.elements, first: lane * tokens + skip, count: i + 1 - skip, into: &current)
                             all.merge(current)
                         }
                         for d in 0..<g.width { output[j + d] = all.weighted[d] / all.sum }
@@ -261,17 +387,51 @@ public final class PagedKV: Sendable {
             }
             let result = try Matrix(rows: q.rows, columns: g.queryWidth, output)
             try Task.checkCancellation()
+            let scaleCount = try product([batch, pageSize, g.kvHeads])
             if replace { live.pages.removeAll() }
-            while live.pages.count < needed { live.pages.append(Page(elements: pageElements)) }
+            while live.pages.count < needed {
+                live.pages.append(Page(elements: pageElements, scaleCount: scaleCount, precision: precision))
+            }
             for b in 0..<batch {
                 for i in max(0, tokens - span)..<tokens {
                     let slot = (start + i) % span
                     let p = slot / pageSize
-                    let dest = (b * pageSize + slot % pageSize) * g.kvWidth
+                    let rowIndex = b * pageSize + slot % pageSize
+                    let dest = rowIndex * g.kvWidth
                     let src = (b * tokens + i) * g.kvWidth
-                    for j in 0..<g.kvWidth {
-                        live.pages[p].keys[dest + j] = k.elements[src + j]
-                        live.pages[p].values[dest + j] = v.elements[src + j]
+                    switch precision {
+                    case .float32:
+                        for j in 0..<g.kvWidth {
+                            live.pages[p].keysF32[dest + j] = k.elements[src + j]
+                            live.pages[p].valuesF32[dest + j] = v.elements[src + j]
+                        }
+                    case .float16:
+                        for j in 0..<g.kvWidth {
+                            live.pages[p].keysF16[dest + j] = Float16(k.elements[src + j])
+                            live.pages[p].valuesF16[dest + j] = Float16(v.elements[src + j])
+                        }
+                    case .int8:
+                        for h in 0..<g.kvHeads {
+                            let hOff = h * g.width
+                            var maxK: Float = 0, maxV: Float = 0
+                            for d in 0..<g.width {
+                                maxK = max(maxK, abs(k.elements[src + hOff + d]))
+                                maxV = max(maxV, abs(v.elements[src + hOff + d]))
+                            }
+                            let kScale = maxK > 0 ? maxK / 127.0 : 0
+                            let vScale = maxV > 0 ? maxV / 127.0 : 0
+                            let scaleIdx = rowIndex * g.kvHeads + h
+                            live.pages[p].keyScales[scaleIdx] = kScale
+                            live.pages[p].valueScales[scaleIdx] = vScale
+                            let invK = kScale > 0 ? 1.0 / kScale : 0
+                            let invV = vScale > 0 ? 1.0 / vScale : 0
+                            for d in 0..<g.width {
+                                live.pages[p].keysI8[dest + hOff + d] = Int8(
+                                    max(-127, min(127, Int((k.elements[src + hOff + d] * invK).rounded()))))
+                                live.pages[p].valuesI8[dest + hOff + d] = Int8(
+                                    max(-127, min(127, Int((v.elements[src + hOff + d] * invV).rounded()))))
+                            }
+                        }
                     }
                 }
             }

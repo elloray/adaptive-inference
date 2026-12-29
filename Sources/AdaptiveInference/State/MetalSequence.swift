@@ -6,6 +6,8 @@ import Metal
 struct MetalSequence: Sendable {
     private enum Kernel: String, CaseIterable {
         case attention = "adaptive_prefix_attention"
+        case attentionSplitK = "adaptive_prefix_attention_splitk"
+        case attentionMerge = "adaptive_prefix_attention_merge"
         case append = "adaptive_append_kv"
         case sum = "adaptive_running_sum"
         case recurrent = "adaptive_recurrence"
@@ -15,11 +17,16 @@ struct MetalSequence: Sendable {
         case convolution = "adaptive_causal_conv"
         case retainHistory = "adaptive_retain_history"
     }
+    /// Threshold of visible KV tokens above which single-row decode switches
+    /// to parallel Split-K FlashDecoding across Apple GPU cores.
+    static let splitKThreshold = 512
+    static let splitKChunk = 128
     let metal: MetalExecutor
     private let functions: [Kernel: any MTLComputePipelineState]
     let residentRows: MetalRows?
 
     private let parameters: [String: MetalRows.Weight]
+    private let residencyLeases: [ResidentBufferLease]
 
     static func filterNames(_ program: TensorProgram) -> Set<String> {
         Set(program.steps.filter { handles($0.kernel) }.flatMap { $0.kernel.parameters })
@@ -31,15 +38,19 @@ struct MetalSequence: Sendable {
         // operator. Materialize exactly one buffer per parameter identity.
         let names = resident ? Set(program.weights.keys) : Self.filterNames(program)
         var weights = [String: MetalRows.Weight]()
+        var leases = [ResidentBufferLease]()
         for name in names {
             try Task.checkCancellation()
             guard let m = program.weights[name], m.elements.count <= Int(UInt32.max),
                 m.elements.count <= metal.device.maxBufferLength / 4
             else { throw AdmissionFailure.insufficientMemory }
-            weights[name] = try MetalRows.Weight(
-                storage: MetalAllocation(metal.copy(m.elements)), rows: m.rows, columns: m.columns)
+            let buf = try metal.copy(m.elements)
+            leases.append(metal.leaseResident(buf))
+            weights[name] = MetalRows.Weight(
+                storage: MetalAllocation(buf), rows: m.rows, columns: m.columns)
         }
         parameters = weights
+        residencyLeases = leases
         residentRows = resident ? try MetalRows(metal, weights: weights) : nil
         let layers = program.steps.compactMap { step -> RecurrentLayer? in
             if case .recurrent(let layer) = step.kernel { return layer }
@@ -124,7 +135,7 @@ struct MetalSequence: Sendable {
                     encoder.dispatchThreadgroups(
                         .init(width: 1, height: 1, depth: 1),
                         threadsPerThreadgroup: .init(width: count, height: 1, depth: 1))
-                } else if op == .attention {
+                } else if op == .attention || op == .attentionSplitK || op == .attentionMerge {
                     encoder.dispatchThreadgroups(
                         .init(width: count, height: 1, depth: 1),
                         threadsPerThreadgroup: .init(width: 32, height: 1, depth: 1))
@@ -147,8 +158,26 @@ struct MetalSequence: Sendable {
                 y = try ResidentTensor(rows: x.rows, columns: x.columns, order: outputOrder, metal: metal)
                 let shape = [g.heads, g.kvHeads, g.width, span, start, x.rows].map { UInt32($0) } + [orders]
                 let k = inputs[1].buffer, v = inputs[2].buffer
-                try dispatch(
-                    .attention, count: x.rows * g.heads, buffers: [x.buffer, k, v, state, y.buffer], shape: shape)
+                let visibleHistory = min(start + 1, span)
+                if x.rows == 1 && visibleHistory >= Self.splitKThreshold {
+                    // Split-K FlashDecoding: partition long KV history across parallel
+                    // threadgroups per head and combine via exact online softmax merge.
+                    let splits = min(visibleHistory, min(32, max(2, (visibleHistory + Self.splitKChunk - 1) / Self.splitKChunk)))
+                    let partialOut = try metal.acquirePooledBuffer(bytes: try product([g.heads, splits, g.width, 4]))
+                    let partialStats = try metal.acquirePooledBuffer(bytes: try product([g.heads, splits, 2, 4]))
+                    partialOut.markInFlight(on: command)
+                    partialStats.markInFlight(on: command)
+                    let splitShape = shape + [UInt32(splits)]
+                    try dispatch(
+                        .attentionSplitK, count: g.heads * splits,
+                        buffers: [x.buffer, k, v, state, partialOut.buffer, partialStats.buffer], shape: splitShape)
+                    try dispatch(
+                        .attentionMerge, count: g.heads,
+                        buffers: [partialOut.buffer, partialStats.buffer, y.buffer], shape: splitShape)
+                } else {
+                    try dispatch(
+                        .attention, count: x.rows * g.heads, buffers: [x.buffer, k, v, state, y.buffer], shape: shape)
+                }
                 // No query can observe a partially published chunk. The next
                 // encoder writes at most once to each slot even if the
                 // prompt spans multiple revolutions of a local cache.
@@ -314,6 +343,84 @@ struct MetalSequence: Sendable {
                 float value=acc[c/32]/sum;
                 check_value(value,invalid);
                 y[activation_index(base+c,rows,width,orders&8)]=value;
+            }
+        }
+
+        // Split-K FlashDecoding stage 1: each threadgroup computes one KV slice
+        // for one query head and writes unnormalized weighted values + (max, sum).
+        kernel void adaptive_prefix_attention_splitk(
+            device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+            device const float *v [[buffer(2)]], device const float *history [[buffer(3)]],
+            device float *partialOut [[buffer(4)]], device float *partialStats [[buffer(5)]],
+            device atomic_uint *invalid [[buffer(6)]], constant uint *p [[buffer(7)]],
+            uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+            uint heads=p[0], kvHeads=p[1], d=p[2], span=p[3], start=p[4], splits=p[7];
+            uint n=kvHeads*d, plane=span*n;
+            uint head=group/splits, split=group%splits;
+            uint kv=(head/(heads/kvHeads))*d, qBase=head*d;
+            uint end=start+1, first=end>span?end-span:0;
+            uint total=end-first;
+            uint chunk=(total+splits-1)/splits;
+            uint tBegin=first+split*chunk;
+            uint tEnd=min(end, tBegin+chunk);
+            float acc[8]={0.0f};
+            float high=-INFINITY, sum=0.0f, scale=rsqrt(float(d));
+            for (uint t=tBegin; t<tEnd; ++t) {
+                bool old=t<start;
+                uint localRow=old ? t%span : 0;
+                uint offset=localRow*n+kv;
+                float partial=0.0f;
+                for (uint c=lane; c<d; c+=32) {
+                    float key=old ? history[offset+c] : k[kv+c];
+                    partial+=(q[qBase+c]*scale)*key;
+                }
+                float dot=simd_sum(partial);
+                if (lane==0) check_value(dot,invalid);
+                float next=max(high,dot), a=exp(high-next), b=exp(dot-next);
+                for (uint c=lane; c<d; c+=32) {
+                    float value=old ? history[plane+offset+c] : v[kv+c];
+                    acc[c/32]=acc[c/32]*a+value*b;
+                }
+                sum=sum*a+b;
+                high=next;
+            }
+            uint outBase=group*d;
+            for (uint c=lane; c<d; c+=32) partialOut[outBase+c]=acc[c/32];
+            if (lane==0) {
+                partialStats[group*2]=high;
+                partialStats[group*2+1]=sum;
+            }
+        }
+
+        // Split-K FlashDecoding stage 2: online softmax reduction across splits.
+        kernel void adaptive_prefix_attention_merge(
+            device const float *partialOut [[buffer(0)]], device const float *partialStats [[buffer(1)]],
+            device float *y [[buffer(2)]], device atomic_uint *invalid [[buffer(6)]],
+            constant uint *p [[buffer(7)]], uint head [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_simdgroup]]) {
+            uint d=p[2], splits=p[7];
+            float acc[8]={0.0f};
+            float high=-INFINITY, sum=0.0f;
+            for (uint s=0; s<splits; ++s) {
+                uint idx=head*splits+s;
+                float sSum=partialStats[idx*2+1];
+                if (sSum<=0.0f) continue;
+                float sMax=partialStats[idx*2];
+                float next=max(high,sMax);
+                float a=sum>0.0f ? exp(high-next) : 0.0f;
+                float b=exp(sMax-next);
+                uint base=idx*d;
+                for (uint c=lane; c<d; c+=32) {
+                    acc[c/32]=acc[c/32]*a+partialOut[base+c]*b;
+                }
+                sum=sum*a+sSum*b;
+                high=next;
+            }
+            uint yBase=head*d;
+            for (uint c=lane; c<d; c+=32) {
+                float value=acc[c/32]/sum;
+                check_value(value,invalid);
+                y[yBase+c]=value;
             }
         }
 

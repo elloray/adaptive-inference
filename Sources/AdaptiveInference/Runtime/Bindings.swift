@@ -148,4 +148,18 @@ public actor BoundFunction {
         return Output(
             values: result, storage: storage, logicalBytes: logical, hostStagingBytes: bytes, repacked: pack)
     }
+
+    /// Zero-copy unified-memory invocation: binds caller-owned `MTLBuffer`s
+    /// directly to Core AI without staging through host `[Float]` arrays.
+    public func runZeroCopyMetal(
+        inputBuffer: sending any MTLBuffer, outputBuffer: sending any MTLBuffer
+    ) async throws {
+        guard !running else { throw AdmissionFailure.busy }
+        running = true
+        defer { running = false }
+        try await CoreAIZeroCopyBridge.runMetal(
+            function: fn, inputName: inputName, outputName: outputName,
+            inputBuffer: inputBuffer, outputBuffer: outputBuffer,
+            inputDescriptor: input, outputDescriptor: output)
+    }
 }

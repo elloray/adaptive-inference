@@ -52,6 +52,18 @@ public enum Calibrator {
     }
 
     public static func fit<M: Workload>(
+        _ model: M, sets: [CalibrationSet<M.Input>], preset: CalibrationPreset,
+        power: Meter? = nil, excluded: [String: String] = [:],
+        screen: (@Sendable ([M.Input]) async throws -> [String: String])? = nil,
+        equivalent: @Sendable (M.Output, M.Output) throws -> Bool
+    ) async throws -> Calibration {
+        try await fit(
+            model, sets: sets, rounds: preset.rounds, minimumMS: preset.minimumWindowMS,
+            warmupMS: preset.warmupMS, minimumWarmups: preset.minimumWarmups,
+            power: power, excluded: excluded, screen: screen, equivalent: equivalent)
+    }
+
+    public static func fit<M: Workload>(
         _ model: M, sets: [CalibrationSet<M.Input>], rounds: Int = 3,
         minimumMS: Double = 2000, warmupMS: Double = 450, minimumWarmups: Int = 12,
         power: Meter? = nil, excluded: [String: String] = [:],

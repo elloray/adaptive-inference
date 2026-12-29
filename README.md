@@ -1,7 +1,8 @@
 # Adaptive Inference
 
-Adaptive is a native Swift package for running local models on Apple silicon.
-Give the engine a supported model and a goal, then supply ordinary inputs.
+Adaptive is a native Swift package for running local models across Apple
+silicon — macOS 27, iOS 27 (iPhone 18 Pro+ / A20 Pro), and iPadOS 27 (M-series
+iPad). Give the engine a supported model and a goal, then supply ordinary inputs.
 The engine checks which routes fit the request and current hardware, uses a
 matching local plan if one exists, and returns both the output and a decision
 receipt. Model interpretation stays in the importer. The planner never sees
@@ -49,7 +50,7 @@ See [tensor calls and streams](docs/API.md#tensor-calls-and-streams).
 | [Encoder and decoder package](docs/ENCODER-DECODER.md) | `call(.encoderDecoder(source:prompt:continuation:))`, `stream()` | Joint placement of encoding, prefill and continuation, with a prefix or retained cross-attention memory. |
 | [Shared and routed experts](docs/MOE.md) | `.mixture` in a Swift program or `moe` in an editable manifest | CPU, all-GPU or concurrent Core ML shared experts and Metal routed experts. |
 | Swift `TensorProgram` or `TensorGraph` | `Adaptive.load(model: program)` or `Engine.run(Matrix)` | Same region search, plus optional prebuilt Core AI variants for `TensorGraph` |
-| [Dense Qwen2, Qwen3, Llama or Mistral](docs/API.md#text) | `generate(Prompt)` | Shared causal graph, full and sliding KV, recomputation, fused projections and compatible device routes |
+| [Dense Qwen2, Qwen3, Llama or Mistral](docs/API.md#text) | `generate(Prompt)`, `DenseDecoder.openCompact(at:mode:)` | Shared causal graph, FP16/Int8 `PagedKV` with `O(1)` rollback, zero-copy `mmap` FP16 / Q8 / Q4 compact weights, GPU `lm_head` argmax, mobile routes (`cpu/f16-kv`, `gpu/f16-kv`, `gpu/q4-head`), and speculative decoding |
 | Supported quantized Qwen3-ASR export | `transcribe(Waveform)` | Accelerate features, joint encoder and decoder preferences, prefill strategy, one state owner per utterance |
 | Custom model | `Workload` and `Engine.run` | Application-defined operations with a common qualification and scheduling protocol |
 
@@ -88,15 +89,72 @@ and separate ideas for future work from measured results.
 If you use the earlier Python package, see [the migration guide](docs/MIGRATION.md)
 for CLI changes, state ownership, existing asset reuse and plan compatibility.
 
+## Mobile heterogeneous engine (iPhone 18 Pro+ & iPadOS 27)
+
+On iOS 27 and iPadOS 27, `AdaptiveInference` adds a mobile-first runtime and
+scheduler tailored for iPhone 18 Pro+ (Apple A20 Pro, 12 GB WMCM, GPU Neural
+Accelerators, Dual 32-core ANE) and M-series iPads:
+
+- **Hardware & telemetry**: `SiliconCapabilities` detects Apple Silicon tiers
+  (A20 Pro / Apple11+, M-series iPad, Mac Apple Silicon) and computes
+  jetsam-safe memory budgets. Live `Resources` tracking combines `UIDevice`
+  battery/Low Power Mode, `os_proc_available_memory()`,
+  `DispatchSourceMemoryPressure`, and instantaneous CPU load deltas.
+- **Metal 4 MPP & zero-copy storage**: `Metal4MPPExecutor` uses Metal 4
+  `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) for FP16/FP32
+  projections with fused bias/activation, batched Q/K/V and gate/up dispatch,
+  multi-row Q4/Q8/FP16 SIMD GEMV, and Split-K FlashDecoding for long contexts
+  (`>= 512` tokens). Supporting infrastructure includes `MetalBufferPool`
+  (`MTLHeap`), refcounted `MTLResidencySet` leases, OS-versioned
+  `MetalBinaryCache`, `ShapeBucket` canonical shape bucketing for ANE/Core ML,
+  and Accelerate AMX BLAS (`ACCELERATE_NEW_LAPACK`).
+- **Low-memory LLM runtime & speculative decoding**:
+  `DenseDecoder.openCompact(at:mode:)` opens a `CompactDenseDecoder` in
+  `.mappedFP16` (page-aligned `mmap` zero-copy `MTLBuffer` weights and
+  demand-paged embeddings), `.quantizedQ8(groupSize:)`, or
+  `.quantizedQ4(groupSize:)` without materializing FP32 layer copies.
+  `MetalLanguageHead` runs FP16/Q8/Q4 vocabulary projection and argmax on GPU,
+  `CompactTextSession` provides `O(1)` `PagedKV` rollback, and
+  `HeterogeneousSpeculativeDecoder` (via `CompactDenseDecoder.makeSpeculativeDecoder`
+  or `DenseDecoder.makeSpeculativeDecoder`) pairs a lightweight draft model
+  with a target verifier.
+- **Mobile scheduling, DP placement & lifecycle**:
+  `AdaptationPolicy.mobileAdaptive` (default on iOS; `.strictDesktop` default
+  on macOS) reacts to `ThermalTier` transitions, Low Power Mode, and 120Hz
+  ProMotion UI GPU contention (`GPUContentionMonitor`) to steer work between
+  GPU Neural Accelerators and Dual ANE. `PrebakedPlanRegistry` and
+  power-decoupled plan lookup enable 0 ms cold start alongside `SiliconPriors`,
+  `CalibrationPreset` (`.mobileMicroProbe`, `.overnightCharging`),
+  `BackgroundCalibrationCoordinator` (`BGProcessingTask`), and `O(N * D^2)`
+  coarse DP graph placement (`TensorGraph.dpCoarsePlacement` /
+  `Dataflow.dpOptimalPlacement`). `ExecutionLifecycle` gates foreground/background
+  Metal submissions, drains in-flight GPU work via `beginBackgroundTask`, and
+  triggers memory-warning cache eviction, while `CrashSentinel` quarantines
+  failed ANE/Metal/Core ML compilations across app launches.
+
+```swift
+import AdaptiveInference
+
+let compact = try DenseDecoder.openCompact(at: modelURL, mode: .quantizedQ4())
+let output = try await compact.generate(Prompt(promptTokens, maximum: 64), kvPrecision: .float16)
+print(output.tokens)
+```
+
 ## Build and run
 
-The package targets Apple silicon on macOS 27 with the Core AI SDK and Swift
-6.2 or newer. The release library and CLI use the system frameworks directly.
-They require no external Swift packages, DeepJIT, Python, PyTorch or daemon.
+The package targets Apple silicon on macOS 27 and iOS/iPadOS 27 (`platforms: [.macOS("27.0"), .iOS("27.0")]`)
+with the Core AI SDK and Swift 6.2 or newer. The release library and CLI use
+the system frameworks directly. They require no external Swift packages,
+DeepJIT, Python, PyTorch or daemon.
 
 ```sh
+# macOS 27 release CLI and test suite
 swift build -c release --product adaptive-inference
 swift test --no-parallel
+
+# iOS 27 / iPadOS 27 library cross-compilation check
+xcodebuild -scheme AdaptiveInference -destination 'generic/platform=iOS' build
+
 BIN="$(swift build -c release --show-bin-path)/adaptive-inference"
 "$BIN" profile
 "$BIN" inspect "$MODEL"
@@ -179,12 +237,20 @@ the input formats, energy measurements, cache and concurrency contracts.
 
 ## Validation
 
-The Swift package and release CLI were checked on an Apple M4 running macOS
-27.0.1. The checks include synthetic graphs, an encoder and decoder package,
-expert routing, native and explicit state, and a small generated text model.
+The Swift package, release CLI, and iOS library target were checked on an Apple
+M4 running macOS 27.3 and the iOS 27.3 SDK (`343` tests passing via
+`swift test --no-parallel`, `swift build -c release --product adaptive-inference`,
+and `xcodebuild -scheme AdaptiveInference -destination 'generic/platform=iOS' build`,
+all with zero warnings and zero errors). The checks cover synthetic graphs,
+DP coarse placement, an encoder and decoder package, expert routing, native and
+explicit state, `CompactDenseDecoder` (`.mappedFP16`, `.quantizedQ8`,
+`.quantizedQ4`), Metal 4 MPP projections and GPU `lm_head` argmax, speculative
+decoding, mobile lifecycle/sentinel guards, and generated text models.
 Hardware-specific tests require the corresponding fixtures or environment
-flags. These correctness checks do not establish device overlap, physical
-zero-copy transfers, latency improvements or energy savings.
+flags. These correctness and compilation checks do not establish physical
+iPhone 18 Pro+ (A20 Pro) thermal, battery, GPU Neural Accelerator, Dual ANE
+overlap, physical zero-copy transfers, latency improvements or energy savings,
+which require on-device profiling.
 
 - [Swift capabilities and limits](docs/CAPABILITIES.zh.md) maps the 40 research items to code and tests.
 - [Local results](docs/RESULTS.zh.md) separates accuracy, latency, energy and negative results.

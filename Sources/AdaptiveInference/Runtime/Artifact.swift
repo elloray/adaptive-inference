@@ -69,7 +69,7 @@ public enum Publication: String, Sendable, Codable {
 
 /// Stable digest for a regular file or a directory package. Empty directories
 /// do not matter. File names participate and no links or device files are followed.
-func fingerprintAsset(_ url: URL) throws -> String {
+func fingerprintAsset(_ url: URL, useFastCache: Bool = false) throws -> String {
     struct Member: Encodable {
         let path: String
         let sha256: String
@@ -85,7 +85,10 @@ func fingerprintAsset(_ url: URL) throws -> String {
             }
         } else {
             try require(info.isRegularFile == true, "invalid asset member")
-            items.append(try Member(path: path, sha256: Evidence.digest(file: item)))
+            let hash = useFastCache
+                ? try FastDigestCache.shared.digest(file: item)
+                : try Evidence.digest(file: item)
+            items.append(Member(path: path, sha256: hash))
         }
     }
     try walk(url, path: "")
@@ -119,7 +122,11 @@ public struct Artifact: Sendable {
     ) throws -> Self {
         let bundle = package?.source
         let url = try bundle.map { try AssetInventory.checkedURL(root, $0.member, kind: .program) } ?? root
-        let content = try fingerprintAsset(url)
+        #if os(iOS)
+        let content = try fingerprintAsset(url, useFastCache: true)
+        #else
+        let content = try fingerprintAsset(url, useFastCache: false)
+        #endif
         let digest = try bundle?.fingerprint(content) ?? content
         try require(expectedDigest == nil || digest == expectedDigest, "untrusted model content")
         let summary = try ProgramSummary(asset: url)
@@ -131,8 +138,16 @@ public struct Artifact: Sendable {
     }
 
     public func verify() throws {
+        #if os(iOS)
+        try verify(fast: true)
+        #else
+        try verify(fast: false)
+        #endif
+    }
+
+    public func verify(fast: Bool) throws {
         try bundle?.verify(url)
-        let content = try fingerprintAsset(url)
+        let content = try fingerprintAsset(url, useFastCache: fast)
         let current = try bundle?.fingerprint(content) ?? content
         try require(current == digest, "changed model content")
     }

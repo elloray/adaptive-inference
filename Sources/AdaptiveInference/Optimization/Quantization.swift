@@ -1,8 +1,68 @@
 import Foundation
 import Metal
 
+/// Persistent GPU-resident quantized weights backed by RAII `ResidentBufferLease`,
+/// automatically releasing residency set entries on deallocation to prevent leaks.
+public final class ResidentPackedWeights: @unchecked Sendable {
+    public let rows, columns, bits, groupSize: Int
+    private let bytesLease: ResidentBufferLease
+    private let scalesLease: ResidentBufferLease
+    var bytesBuffer: any MTLBuffer { bytesLease.buffer }
+    var scalesBuffer: any MTLBuffer { scalesLease.buffer }
+    private let executor: MetalExecutor
+
+    public init(_ packed: PackedWeights, on executor: MetalExecutor) throws {
+        self.rows = packed.rows
+        self.columns = packed.columns
+        self.bits = packed.bits
+        self.groupSize = packed.groupSize
+        self.executor = executor
+        self.bytesLease = executor.leaseResident(try executor.copy(packed.bytes))
+        self.scalesLease = executor.leaseResident(try executor.copy(packed.scales))
+    }
+
+    public func project(_ input: Matrix) throws -> Matrix {
+        try autoreleasepool { try submit(input) }
+    }
+
+    public func projectHalf(_ input: HalfMatrix) async throws -> HalfMatrix {
+        try await executor.mpp().projectQuantized(input, weights: self)
+    }
+
+    private func submit(_ input: Matrix) throws -> Matrix {
+        try require(input.columns == columns, "packed projection dimensions")
+        let count = try product([input.rows, rows])
+        try require(max(count, rows * columns, input.elements.count) <= Int(UInt32.max), "Metal index overflow")
+        let pipeline = try executor.compute("packed_linear_simd", source: PackedWeights.shader)
+        let xPool = try executor.acquirePooledBuffer(bytes: try product([input.elements.count, 4]))
+        _ = input.elements.withUnsafeBytes { memcpy(xPool.buffer.contents(), $0.baseAddress!, $0.count) }
+        let yPool = try executor.acquirePooledBuffer(bytes: try product([count, 4]))
+        let command = try executor.commandBuffer()
+        guard let enc = command.makeComputeCommandEncoder() else { throw AdaptiveError("no compute encoder") }
+        enc.setComputePipelineState(pipeline)
+        enc.setBuffer(xPool.buffer, offset: 0, index: 0)
+        enc.setBuffer(bytesBuffer, offset: 0, index: 1)
+        enc.setBuffer(scalesBuffer, offset: 0, index: 2)
+        enc.setBuffer(yPool.buffer, offset: 0, index: 3)
+        let lanes = pipeline.threadExecutionWidth
+        let simdGroups = min(4, max(1, pipeline.maxTotalThreadsPerThreadgroup / max(1, lanes)))
+        var shape = SIMD4<UInt32>(
+            UInt32(columns), UInt32(rows), UInt32(groupSize), UInt32(bits) | (UInt32(simdGroups) << 8))
+        enc.setBytes(&shape, length: 16, index: 4)
+        enc.dispatchThreadgroups(
+            MTLSize(width: (rows + simdGroups - 1) / simdGroups, height: input.rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: lanes * simdGroups, height: 1, depth: 1))
+        enc.endEncoding()
+        xPool.markInFlight(on: command)
+        yPool.markInFlight(on: command)
+        try executor.finish(command)
+        let data = UnsafeBufferPointer(start: yPool.buffer.contents().assumingMemoryBound(to: Float.self), count: count)
+        return try withExtendedLifetime((xPool, yPool)) { try Matrix(rows: input.rows, columns: rows, Array(data)) }
+    }
+}
+
 /// Symmetric group quantization. 4-bit values use two's complement, low nibble first.
-/// The GPU kernel unpacks each value inside the dot product, without a dense weight copy.
+/// The GPU kernel unpacks each value inside a SIMD-group reduction without a dense weight copy.
 public struct PackedWeights: Sendable {
     public let rows, columns, bits, groupSize: Int
     public let bytes: [UInt8]
@@ -42,6 +102,10 @@ public struct PackedWeights: Sendable {
         self.groupSize = groupSize
     }
 
+    public func prepareResident(on executor: MetalExecutor) throws -> ResidentPackedWeights {
+        try ResidentPackedWeights(self, on: executor)
+    }
+
     public func unpack() throws -> Matrix {
         let groups = (columns - 1) / groupSize + 1
         var values = [Float]()
@@ -59,52 +123,53 @@ public struct PackedWeights: Sendable {
     }
 
     public func project(_ input: Matrix, on executor: MetalExecutor) throws -> Matrix {
-        try autoreleasepool { try submit(input, on: executor) }
+        try prepareResident(on: executor).project(input)
     }
 
-    private func submit(_ input: Matrix, on executor: MetalExecutor) throws -> Matrix {
-        try require(input.columns == columns, "packed projection dimensions")
-        let count = try product([input.rows, rows])
-        try require(max(count, rows * columns, input.elements.count) <= Int(UInt32.max), "Metal index overflow")
-        let pipeline = try executor.compute("packed_linear", source: Self.shader)
-        let x = try executor.copy(input.elements), q = try executor.copy(bytes), s = try executor.copy(scales)
-        let y = try executor.buffer(count * 4)
-        let command = try executor.commandBuffer()
-        guard let enc = command.makeComputeCommandEncoder() else { throw AdaptiveError("no compute encoder") }
-        enc.setComputePipelineState(pipeline)
-        for (i, b) in [x, q, s, y].enumerated() { enc.setBuffer(b, offset: 0, index: i) }
-        var shape = SIMD4<UInt32>(UInt32(columns), UInt32(rows), UInt32(groupSize), UInt32(bits))
-        enc.setBytes(&shape, length: 16, index: 4)
-        enc.dispatchThreads(
-            .init(width: count, height: 1, depth: 1),
-            threadsPerThreadgroup: .init(
-                width: min(128, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-        enc.endEncoding()
-        try executor.finish(command)
-        let data = UnsafeBufferPointer(start: y.contents().assumingMemoryBound(to: Float.self), count: count)
-        return try withExtendedLifetime(y) { try Matrix(rows: input.rows, columns: rows, Array(data)) }
-    }
-
-    private static let shader = """
+    static let shader = """
         #include <metal_stdlib>
         using namespace metal;
-        kernel void packed_linear(device const float* x [[buffer(0)]], device const uchar* q [[buffer(1)]],
-            device const float* scale [[buffer(2)]], device float* y [[buffer(3)]],
-            constant uint4& spec [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
-            uint k = spec.x, n = spec.y, group = spec.z, bits = spec.w;
-            uint row = tid / n, col = tid % n, groups = (k-1)/group+1;
-            float sum = 0;
-            for (uint j = 0; j < k; ++j) {
-                uint index = col*k+j;
-                int value;
-                if (bits == 8) { value = int(as_type<char>(q[index])); }
-                else {
-                    uint nibble = (uint(q[index/2]) >> (4*(index&1))) & 15;
-                    value = nibble > 7 ? int(nibble)-16 : int(nibble);
+
+        // Multi-row SIMD-group quantized linear projection: 4 simdgroups per
+        // threadgroup share the input row in L1 while each simdgroup reduces
+        // one output channel using simd_sum.
+        kernel void packed_linear_simd(
+            device const float* x [[buffer(0)]],
+            device const uchar* q [[buffer(1)]],
+            device const float* scale [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant uint4& spec [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]],
+            uint lanes [[threads_per_simdgroup]])
+        {
+            uint k = spec.x, n = spec.y, group = spec.z;
+            uint bits = spec.w & 0xFFu;
+            uint sg = max(1u, spec.w >> 8u);
+            uint col = tgid.x * sg + simd_id;
+            uint row = tgid.y;
+            if (col >= n) return;
+            uint groups = (k - 1u) / group + 1u;
+            uint xBase = row * k;
+            uint wBase = col * k;
+            uint sBase = col * groups;
+            float sum = 0.0f;
+            if (bits == 8u) {
+                for (uint j = lane; j < k; j += lanes) {
+                    int value = int(as_type<char>(q[wBase + j]));
+                    sum = fma(x[xBase + j] * float(value), scale[sBase + j / group], sum);
                 }
-                sum += x[row*k+j] * float(value) * scale[col*groups+j/group];
+            } else {
+                for (uint j = lane; j < k; j += lanes) {
+                    uint index = wBase + j;
+                    uint nibble = (uint(q[index >> 1u]) >> (4u * (index & 1u))) & 15u;
+                    int value = nibble > 7u ? int(nibble) - 16 : int(nibble);
+                    sum = fma(x[xBase + j] * float(value), scale[sBase + j / group], sum);
+                }
             }
-            y[tid] = sum;
+            sum = simd_sum(sum);
+            if (lane == 0u) y[row * n + col] = sum;
         }
         """
 }
@@ -114,11 +179,7 @@ extension MetalExecutor {
     func compute(_ function: String, source: String) throws -> any MTLComputePipelineState {
         try pipelines.withLock { cache in
             if let existing = cache[function] { return existing }
-            let library = try device.makeLibrary(source: source, options: nil)
-            guard let fn = library.makeFunction(name: function) else {
-                throw AdaptiveError("missing Metal function")
-            }
-            let pipeline = try device.makeComputePipelineState(function: fn)
+            let pipeline = try binaryCache.pipeline(function: function, source: source, mathMode: .safe)
             cache[function] = pipeline
             return pipeline
         }

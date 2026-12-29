@@ -77,19 +77,22 @@ extension Adaptive {
     }
 
     public static func calibrate(
-        model: EncoderDecoder, samples: [CalibrationSet<FunctionInput>], power: Calibrator.Meter? = nil
+        model: EncoderDecoder, samples: [CalibrationSet<FunctionInput>], power: Calibrator.Meter? = nil,
+        preset: CalibrationPreset = .defaultForCurrentPlatform
     ) async throws -> Calibration {
         let closed = try await Calibrator.fit(
-            model, sets: samples, power: power, screen: model.screenEncoders, equivalent: model.equivalent)
+            model, sets: samples, preset: preset, power: power, screen: model.screenEncoders,
+            equivalent: model.equivalent)
         return try await OpenStreamCalibration.enrich(
             closed, model: model.decoder, sets: samples, power: power, pair: model)
     }
 
-    static func tune(_ model: EncoderDecoder, samples: TuningInputs, power: Calibrator.Meter?) async throws
-        -> Calibration
-    {
+    static func tune(
+        _ model: EncoderDecoder, samples: TuningInputs, power: Calibrator.Meter?,
+        preset: CalibrationPreset = .defaultForCurrentPlatform
+    ) async throws -> Calibration {
         guard case .graph(let sets) = samples else { throw AdaptiveError("expected encoder-decoder graph samples") }
-        return try await calibrate(model: model, samples: sets, power: power)
+        return try await calibrate(model: model, samples: sets, power: power, preset: preset)
     }
 }
 

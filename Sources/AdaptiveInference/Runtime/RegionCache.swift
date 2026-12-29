@@ -5,7 +5,8 @@ import Foundation
 /// unit setting permits CPU fallback and does not attest physical placement.
 actor ANERegion {
     private let model: MLModel
-    private let rows, inputWidth, outputWidth: Int
+    nonisolated let rows: Int
+    private let inputWidth, outputWidth: Int
 
     private init(model: sending MLModel, region: TensorRegion, rows: Int) {
         self.model = model
@@ -91,6 +92,13 @@ enum RegionExecutable: Sendable {
         }
     }
 
+    var compiledRows: Int {
+        switch self {
+        case .gpu(let block): block.rows
+        case .ane(let block): block.rows
+        }
+    }
+
     func run(_ input: ResidentTensor, metal: MetalExecutor) async throws -> ResidentResult {
         try Task.checkCancellation()
         do {
@@ -133,27 +141,67 @@ struct RegionCache: Sendable {
         let blocks: [RegionExecutable]
         let setupMS: Double
     }
+    private final class EvictionToken: @unchecked Sendable {
+        let id: UUID
+        init(_ id: UUID) { self.id = id }
+        deinit { ExecutionLifecycle.shared.unregisterMemoryWarningHandler(id) }
+    }
     private let pool: PreparationPool<Key, Entry>
     private let grouped: Bool
-    private static let limit = 192 << 20
-    private static let capacity = 16
+    let halfPrecisionGPU: Bool
+    private let limit: Int
+    private let capacity: Int
+    private let evictionToken: EvictionToken?
+    private static let defaultLimit = 192 << 20
+    private static let defaultCapacity = 16
+
+    /// On iOS 27 (iPhone 18 Pro+ / iPadOS 27), compiled MPSGraph GPU regions
+    /// default to FP16 constants & intermediates to halve unified-memory traffic.
+    static var defaultHalfPrecisionGPU: Bool {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }
 
     /// A visible forward path should fit together. A partial residency
     /// cannot recover a one-time setup cost over repeated requests.
-    static func canRetain(_ path: GeneratedPath) -> Bool {
+    static func canRetain(_ path: GeneratedPath, limit: Int = defaultLimit, capacity: Int = defaultCapacity) -> Bool {
         path.blocks.count <= capacity && path.blocks.reduce(0) { $0 + $1.weightBytes } <= limit
     }
 
-    static func canRetainGroup(_ path: GeneratedPath, shapes: Int) -> Bool {
+    static func canRetainGroup(
+        _ path: GeneratedPath, shapes: Int, limit: Int = defaultLimit, capacity: Int = defaultCapacity
+    ) -> Bool {
         shapes > 0 && shapes <= capacity && path.blocks.reduce(0) { $0 + $1.weightBytes } <= limit / shapes
     }
 
     /// A forward pass may share arbitrary intervals. Streaming reuses whole
     /// sets of blocks for a shape, so an LRU eviction cannot leave a partial
     /// decoder that recompiles earlier layers while evicting later ones.
-    init(grouped: Bool = false) throws {
+    init(
+        grouped: Bool = false, limit: Int? = nil, capacity: Int? = nil,
+        halfPrecisionGPU: Bool = RegionCache.defaultHalfPrecisionGPU
+    ) throws {
         self.grouped = grouped
-        pool = try PreparationPool(capacity: Self.capacity, budget: Self.limit, cost: { $0.bytes })
+        self.halfPrecisionGPU = halfPrecisionGPU
+        let budgets = SiliconCapabilities.current().recommendedBudgets(availableBytes: Resources.current().available)
+        let resolvedLimit = limit ?? min(Self.defaultLimit, budgets.regionCacheBytes)
+        let resolvedCapacity = capacity ?? budgets.regionCacheCapacity
+        self.limit = resolvedLimit
+        self.capacity = resolvedCapacity
+        let pool = try PreparationPool<Key, Entry>(
+            capacity: resolvedCapacity, budget: resolvedLimit, cost: { $0.bytes })
+        self.pool = pool
+        let id = ExecutionLifecycle.shared.registerMemoryWarningHandler {
+            Task(priority: .utility) { _ = await pool.evictUnpinned() }
+        }
+        evictionToken = EvictionToken(id)
+    }
+
+    func evictUnpinned() async -> Int {
+        await pool.evictUnpinned()
     }
 
     func resident(rows: Int) async -> Set<String> {
@@ -175,11 +223,12 @@ struct RegionCache: Sendable {
             // Large paths can be retained by their live request, but cannot
             // crowd all other models out of this logical parameter budget.
             let entry: Entry
-            if key.bytes > Self.limit {
-                entry = try await Self.build(blocks, rows: rows, metal: metal)
+            let useFP16 = halfPrecisionGPU
+            if key.bytes > limit {
+                entry = try await Self.build(blocks, rows: rows, metal: metal, halfPrecisionGPU: useFP16)
             } else {
                 entry = try await pool.withValue(key) {
-                    try await Self.build(blocks, rows: rows, metal: metal)
+                    try await Self.build(blocks, rows: rows, metal: metal, halfPrecisionGPU: useFP16)
                 } use: { value, _ in value }
             }
             result.append(contentsOf: entry.blocks)
@@ -188,7 +237,9 @@ struct RegionCache: Sendable {
         return (result, setup)
     }
 
-    private static func build(_ blocks: [GeneratedBlock], rows: Int, metal: MetalExecutor?) async throws -> Entry {
+    private static func build(
+        _ blocks: [GeneratedBlock], rows: Int, metal: MetalExecutor?, halfPrecisionGPU: Bool
+    ) async throws -> Entry {
         let start = ContinuousClock.now
         var result = [RegionExecutable]()
         for block in blocks {
@@ -196,7 +247,10 @@ struct RegionCache: Sendable {
             switch block.target {
             case .gpu:
                 guard let metal else { throw AdmissionFailure.unavailable }
-                result.append(.gpu(try GPURegion(block.region, rows: rows, metal: metal, order: block.order)))
+                result.append(.gpu(
+                    try GPURegion(
+                        block.region, rows: rows, metal: metal, order: block.order,
+                        halfPrecision: halfPrecisionGPU)))
             case .ane, .fusedANE, .tileANE, .fusedTileANE:
                 result.append(.ane(
                     try await ANERegion.prepare(
