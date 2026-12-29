@@ -27,7 +27,8 @@ let model = try await Adaptive.load(model: modelURL, goal: .energy)
 let result = try await model.generate(Prompt(promptTokens, maximum: 64))
 
 print(result.output.text)
-print(result.receipt.decision.route, result.receipt.decision.reason)
+let decision = result.receipt.decision
+print(decision.route, decision.measuredGoal?.rawValue ?? "unmeasured", decision.reason)
 ```
 
 其中，`modelURL` 指向受支持的本地模型，`promptTokens` 为经过该模型分词的输入。可以保留 `model`，在后续请求中继续使用。同一个入口也支持语音识别与张量推理。
@@ -49,7 +50,7 @@ flowchart LR
 2. **选择执行方式。** 比较整模型执行与分段协作的成本，将内存、准备和数据传递的开销一并计算。如果切分得不偿失，就保留完整路线。
 3. **在设备上持续适应。** 复用本地校准结果，感知持续性能退化和资源压力，并返回实际选路与决策依据。
 
-应用可以选择三种目标：`.performance` 优化平均请求延迟，`.energy` 优化每次请求的实测芯片能耗，`.balanced` 兼顾两者。没有可比能耗数据时，可以依据延迟选路。没有匹配的校准计划时，从参考路线开始，也可测试成本模型推荐的候选路线；预测收益不等同于实测收益。[决策与校准文档](docs/API.md#reading-a-decision)说明了三种情况如何区分。
+应用可以选择三种目标：`.performance` 优化平均请求延迟，`.energy` 优化每次请求的实测芯片能耗，`.balanced` 兼顾两者。没有可比能耗数据时，可以依据延迟选路。没有匹配的校准计划时，从参考路线开始，也可测试成本模型推荐的候选路线；预测收益不等同于实测收益。回执中的 `measuredGoal` 表示有实测依据的目标；没有实测依据时为 `nil`。[决策与校准文档](docs/API.md#reading-a-decision)说明了三种情况如何区分。
 
 框架能够让文本生成留在 GPU 上，以减少同步与内存开销；符合条件时也可由 ANE 处理提示词、GPU 完成解码。针对移动端，它提供前后台切换、温度和内存保护机制。这些是已有执行能力，不代表每个模型都会加速或更省电。模型与输入默认在本地处理，记录请求须由应用显式开启。
 

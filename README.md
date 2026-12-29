@@ -27,7 +27,8 @@ let model = try await Adaptive.load(model: modelURL, goal: .energy)
 let result = try await model.generate(Prompt(promptTokens, maximum: 64))
 
 print(result.output.text)
-print(result.receipt.decision.route, result.receipt.decision.reason)
+let decision = result.receipt.decision
+print(decision.route, decision.measuredGoal?.rawValue ?? "unmeasured", decision.reason)
 ```
 
 Here `modelURL` points to a supported local model, and `promptTokens` contains its tokenized input. Retain the returned model handle across requests. The same entry point also supports speech recognition and tensor models.
@@ -49,7 +50,7 @@ flowchart LR
 2. **Choose how to run it.** Compare feasible whole-model and split execution paths, taking memory, preparation, and transfer costs into account. Retain the simpler path when a split is not worth the cost.
 3. **Keep learning from the device.** Reuse local calibration, respond to sustained regressions and resource pressure, and report the selected route and the evidence behind it.
 
-Three goals are available: `.performance` minimizes mean request latency, `.energy` minimizes measured chip energy per request, and `.balanced` considers both. Without comparable energy measurements, Adaptive can use latency evidence instead. Without a matching plan, it starts from a reference path and may test candidates suggested by a cost model; forecasts are not measured savings. The [decision and calibration guide](docs/API.md#reading-a-decision) explains how to tell them apart.
+Three goals are available: `.performance` minimizes mean request latency, `.energy` minimizes measured chip energy per request, and `.balanced` considers both. Without comparable energy measurements, Adaptive can use latency evidence instead. Without a matching plan, it starts from a reference path and may test candidates suggested by a cost model; forecasts are not measured savings. The receipt’s `measuredGoal` reports the objective backed by measurements, or `nil` when unmeasured. The [decision and calibration guide](docs/API.md#reading-a-decision) explains how to tell them apart.
 
 The runtime can keep text generation on the GPU to reduce synchronization and memory overhead, or combine eligible ANE prompt processing with GPU decoding. It also provides mobile lifecycle, thermal, and memory safeguards. These are execution capabilities, not promises that every workload will run faster or use less energy. Models and user inputs stay local by default; request recording is opt-in.
 
