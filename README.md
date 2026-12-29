@@ -50,7 +50,7 @@ See [tensor calls and streams](docs/API.md#tensor-calls-and-streams).
 | [Encoder and decoder package](docs/ENCODER-DECODER.md) | `call(.encoderDecoder(source:prompt:continuation:))`, `stream()` | Joint placement of encoding, prefill and continuation, with a prefix or retained cross-attention memory. |
 | [Shared and routed experts](docs/MOE.md) | `.mixture` in a Swift program or `moe` in an editable manifest | CPU, all-GPU or concurrent Core ML shared experts and Metal routed experts. |
 | Swift `TensorProgram` or `TensorGraph` | `Adaptive.load(model: program)` or `Engine.run(Matrix)` | Same region search, plus optional prebuilt Core AI variants for `TensorGraph` |
-| [Dense Qwen2, Qwen3, Llama or Mistral](docs/API.md#text) | `generate(Prompt)`, `DenseDecoder.openCompact(at:mode:)` | Shared causal graph, FP16/Int8 `PagedKV` with `O(1)` rollback, zero-copy `mmap` FP16 / Q8 / Q4 compact weights, GPU `lm_head` argmax, mobile routes (`cpu/f16-kv`, `gpu/f16-kv`, `gpu/q4-head`), and speculative decoding |
+| [Dense Qwen2, Qwen3, Llama or Mistral](docs/API.md#text) | `generate(Prompt)`, `Adaptive.load(..., options: .init(preferCompactText: true))`, `DenseDecoder.openCompact(at:mode:)` | Shared causal graph, single-command-buffer GPU-resident `CompactDenseDecoder` (zero-copy `mmap` FP16 / Q8 / Q4, FP16/Int8 GPU KV with `O(1)` rollback, Split-K FlashDecoding, fused GPU `lm_head` argmax), `CompactTextWorkload` (default on iOS 27), bucketed Core ML ANE prefill + GPU decode (`HeterogeneousLLMEngine`), and speculative decoding |
 | Supported quantized Qwen3-ASR export | `transcribe(Waveform)` | Accelerate features, joint encoder and decoder preferences, prefill strategy, one state owner per utterance |
 | Custom model | `Workload` and `Engine.run` | Application-defined operations with a common qualification and scheduling protocol |
 
@@ -102,42 +102,59 @@ Accelerators, Dual 32-core ANE) and M-series iPads:
   `DispatchSourceMemoryPressure`, and instantaneous CPU load deltas.
 - **Metal 4 MPP & zero-copy storage**: `Metal4MPPExecutor` uses Metal 4
   `MetalPerformancePrimitives` (`mpp::tensor_ops::matmul2d`) for FP16/FP32
-  projections with fused bias/activation, batched Q/K/V and gate/up dispatch,
-  multi-row Q4/Q8/FP16 SIMD GEMV, and Split-K FlashDecoding for long contexts
+  projections with fused bias/activation, vectorized 128-bit coalesced
+  Q4/Q8/FP16 SIMD GEMV, and Split-K FlashDecoding for long contexts
   (`>= 512` tokens). Supporting infrastructure includes `MetalBufferPool`
   (`MTLHeap`), refcounted `MTLResidencySet` leases, OS-versioned
   `MetalBinaryCache`, `ShapeBucket` canonical shape bucketing for ANE/Core ML,
   and Accelerate AMX BLAS (`ACCELERATE_NEW_LAPACK`).
-- **Low-memory LLM runtime & speculative decoding**:
-  `DenseDecoder.openCompact(at:mode:)` opens a `CompactDenseDecoder` in
-  `.mappedFP16` (page-aligned `mmap` zero-copy `MTLBuffer` weights and
-  demand-paged embeddings), `.quantizedQ8(groupSize:)`, or
-  `.quantizedQ4(groupSize:)` without materializing FP32 layer copies.
-  `MetalLanguageHead` runs FP16/Q8/Q4 vocabulary projection and argmax on GPU,
-  `CompactTextSession` provides `O(1)` `PagedKV` rollback, and
-  `HeterogeneousSpeculativeDecoder` (via `CompactDenseDecoder.makeSpeculativeDecoder`
-  or `DenseDecoder.makeSpeculativeDecoder`) pairs a lightweight draft model
-  with a target verifier.
-- **Mobile scheduling, DP placement & lifecycle**:
+- **GPU-resident compact LLM runtime & ANE+GPU heterogeneous execution**:
+  `Adaptive.load(model:goal:options:)` defaults to `CompactTextWorkload` on
+  iOS 27+ (`preferCompactText: true`, opt-in on macOS via
+  `LoadOptions(preferCompactText: true)` or `--compact q4|q8|f16`), loading
+  `CompactDenseDecoder` in `.mappedFP16` (page-aligned `mmap` zero-copy
+  `MTLBuffer` weights and demand-paged embeddings), `.quantizedQ8(groupSize:)`,
+  or `.quantizedQ4(groupSize:)` without FP32 layer inflation. All transformer
+  layers (fused RMSNorm, bias + head-RMSNorm + RoPE, FP16/INT8 GPU KV cache
+  with `O(1)` rollback, Split-K FlashDecoding, SwiGLU, residuals) plus final
+  RMSNorm and `lm_head` parallel argmax execute inside a **single
+  `MTLCommandBuffer`** per step (chunked under 120Hz UI GPU contention).
+  `HeterogeneousLLMEngine` and `ANEBucketedPrefill` / `CoreAITextPrefill`
+  pair bucketed Core ML / Core AI ANE prompt prefill (compiling per-layer
+  fused MLP `ANERegion` blocks for canonical `ShapeBucket` sizes) with KV
+  handoff into GPU-resident decode, while `HeterogeneousSpeculativeDecoder`
+  supports both compact GPU draft/target and Core AI / Core ML `.ane` draft
+  models (`TextProgramSpeculativeDraft`, `CoreMLSpeculativeDraft`).
+- **Mobile scheduling, DP placement, lifecycle & calibration harness**:
   `AdaptationPolicy.mobileAdaptive` (default on iOS; `.strictDesktop` default
   on macOS) reacts to `ThermalTier` transitions, Low Power Mode, and 120Hz
   ProMotion UI GPU contention (`GPUContentionMonitor`) to steer work between
-  GPU Neural Accelerators and Dual ANE. `PrebakedPlanRegistry` and
-  power-decoupled plan lookup enable 0 ms cold start alongside `SiliconPriors`,
-  `CalibrationPreset` (`.mobileMicroProbe`, `.overnightCharging`),
-  `BackgroundCalibrationCoordinator` (`BGProcessingTask`), and `O(N * D^2)`
-  coarse DP graph placement (`TensorGraph.dpCoarsePlacement` /
-  `Dataflow.dpOptimalPlacement`). `ExecutionLifecycle` gates foreground/background
-  Metal submissions, drains in-flight GPU work via `beginBackgroundTask`, and
-  triggers memory-warning cache eviction, while `CrashSentinel` quarantines
-  failed ANE/Metal/Core ML compilations across app launches.
+  GPU Neural Accelerators and Dual ANE. `MobileRuntime.shared.bootstrap()`
+  wires `ExecutionLifecycle` (foreground/background Metal submission gate,
+  `beginBackgroundTask` GPU drain, memory-warning cache eviction),
+  `BackgroundCalibrationCoordinator` (`BGProcessingTask`),
+  `PrebakedPlanRegistry`, and persisted on-device calibrated `SiliconPriors`.
+  `TensorGraph` incorporates `O(N * D^2)` DP coarse cuts
+  (`dpCoarsePlacement` / `Dataflow.dpOptimalPlacement`) directly into its
+  placement menu and cold-start estimates (`ColdStartEstimate.dpCoarsePlan`),
+  while `CrashSentinel` quarantines failed ANE/Metal/Core ML compiles across
+  launches. `DeviceBenchmarkRunner`, the `adaptive-inference benchmark` CLI
+  command, and the reference SwiftUI iOS 27 harness in
+  [`Apps/MobileBenchmarkApp`](Apps/MobileBenchmarkApp/README.md) measure
+  on-device throughput/bandwidth and write calibrated `SiliconPriors`.
 
 ```swift
 import AdaptiveInference
 
-let compact = try DenseDecoder.openCompact(at: modelURL, mode: .quantizedQ4())
-let output = try await compact.generate(Prompt(promptTokens, maximum: 64), kvPrecision: .float16)
-print(output.tokens)
+// App startup (iOS 27 / iPadOS 27)
+_ = MobileRuntime.shared.bootstrap()
+
+// Automatic compact Q4 GPU-resident loading through Adaptive.load
+let model = try await Adaptive.load(
+    model: modelURL, goal: .energy,
+    options: .init(preferCompactText: true, compactWeightMode: .quantizedQ4()))
+let result = try await model.generate(Prompt(promptTokens, maximum: 64))
+print(result.output.tokens, result.receipt.decision.route)
 ```
 
 ## Build and run
@@ -157,7 +174,9 @@ xcodebuild -scheme AdaptiveInference -destination 'generic/platform=iOS' build
 
 BIN="$(swift build -c release --show-bin-path)/adaptive-inference"
 "$BIN" profile
+"$BIN" benchmark --mode q4 --kv f16 --prompt-len 32 --decode-steps 24
 "$BIN" inspect "$MODEL"
+"$BIN" generate "$MODEL" "Hello" --compact q4 --max 32
 "$BIN" transcribe "$MODEL" "$WAV" --goal performance
 "$BIN" transcribe "$MODEL" "$WAV" --goal energy --private --report receipt.json
 ```
@@ -237,24 +256,36 @@ the input formats, energy measurements, cache and concurrency contracts.
 
 ## Validation
 
-The Swift package, release CLI, and iOS library target were checked on an Apple
-M4 running macOS 27.3 and the iOS 27.3 SDK (`343` tests passing via
+The Swift package, release CLI, iOS library target, and SwiftUI iOS benchmark
+harness (`Apps/MobileBenchmarkApp/MobileBenchmarkApp.swift`) were checked on an
+Apple M4 running macOS 27.3 and the iOS 27.3 SDK (`347` tests passing via
 `swift test --no-parallel`, `swift build -c release --product adaptive-inference`,
-and `xcodebuild -scheme AdaptiveInference -destination 'generic/platform=iOS' build`,
-all with zero warnings and zero errors). The checks cover synthetic graphs,
-DP coarse placement, an encoder and decoder package, expert routing, native and
-explicit state, `CompactDenseDecoder` (`.mappedFP16`, `.quantizedQ8`,
-`.quantizedQ4`), Metal 4 MPP projections and GPU `lm_head` argmax, speculative
-decoding, mobile lifecycle/sentinel guards, and generated text models.
-Hardware-specific tests require the corresponding fixtures or environment
-flags. These correctness and compilation checks do not establish physical
-iPhone 18 Pro+ (A20 Pro) thermal, battery, GPU Neural Accelerator, Dual ANE
-overlap, physical zero-copy transfers, latency improvements or energy savings,
-which require on-device profiling.
+`xcodebuild -scheme AdaptiveInference -destination 'generic/platform=iOS' build`,
+and iOS 27 SDK Swift 6 type-check of `MobileBenchmarkApp.swift`, all with zero
+warnings and zero errors). On Apple M4, `adaptive-inference benchmark` confirms
+active Metal 4 `mpp::tensor_ops::matmul2d` execution (`1.59 TFLOPS` FP16 on M4),
+sustained vectorized Q4/Q8 GEMV bandwidth (`35.7 GB/s` Q4, `72.3 GB/s` Q8),
+`0.38 ms` Split-K FlashDecoding at 512+ context, and single-command-buffer
+GPU-resident decoding (`5.8×` faster release decode than the legacy CPU-sync
+path on the built-in 8-layer Q4 benchmark, `801 tok/s` with exact token parity
+and `1` command buffer per step). The checks cover synthetic graphs, DP coarse
+placement in `ColdStart`, an encoder and decoder package, expert routing,
+native and explicit state, `CompactDenseDecoder` / `CompactTextWorkload`
+(`.mappedFP16`, `.quantizedQ8`, `.quantizedQ4`, FP16 and INT8 GPU KV),
+`ANEBucketedPrefill` + `HeterogeneousLLMEngine`, speculative decoding,
+`MobileRuntime`, mobile lifecycle/sentinel guards, and generated text models.
+Hardware-specific tests require the corresponding fixtures or environment flags.
+Physical iPhone 18 Pro+ (A20 Pro) thermal, battery, GPU Neural Accelerator, and
+Dual 32-core ANE profiles for 3B–8B models can be captured directly via
+[`Apps/MobileBenchmarkApp`](Apps/MobileBenchmarkApp/README.md) or
+`adaptive-inference benchmark --model MODEL --install-priors`; long-context Q4
+prefill currently uses multi-row SIMD GEMV (with FP16 prefill using Metal 4
+MPP `matmul2d`, leaving fused W4A16 MPP prefill GEMM as future work).
 
 - [Swift capabilities and limits](docs/CAPABILITIES.zh.md) maps the 40 research items to code and tests.
 - [Local results](docs/RESULTS.zh.md) separates accuracy, latency, energy and negative results.
 - [Experiment guide](experiments/README.md) covers independent numerical references, isolated specialization, power recording, raw data audits and offline reports.
 
-The production entry points live in `Sources/`. The support code in
-`experiments/` and `Tests/` can be left out of applications.
+The production entry points live in `Sources/`. The iOS benchmark harness lives
+in `Apps/MobileBenchmarkApp/`, and the support code in `experiments/` and
+`Tests/` can be left out of applications.

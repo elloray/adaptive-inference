@@ -69,6 +69,10 @@ public extension Adaptive {
             return try await tune(package, samples: samples, options: options, power: power)
         case .text:
             try require(options.preference == nil, "text calibration uses registered backends")
+            if options.preferCompactText {
+                let model = try openCompactText(at: root, options: options)
+                return try await tune(model, samples: samples, power: power, preset: preset)
+            }
             let model = try await openText(at: root, options: options)
             return try await tune(model, samples: samples, power: power, preset: preset)
         }
@@ -153,6 +157,24 @@ public extension Adaptive {
         return try await Calibrator.fit(model, sets: sets, preset: preset, power: power, screen: model.screen) {
             $0.tokens == $1.tokens
         }
+    }
+
+    internal static func tune(
+        _ model: CompactTextWorkload, samples: TuningInputs,
+        power: Calibrator.Meter?,
+        preset: CalibrationPreset = .defaultForCurrentPlatform
+    ) async throws -> Calibration {
+        guard case .text(let sets) = samples else { throw AdaptiveError("expected text samples") }
+        return try await Calibrator.fit(model, sets: sets, preset: preset, power: power) {
+            $0.tokens == $1.tokens
+        }
+    }
+
+    internal static func openCompactText(at root: URL, options: LoadOptions) throws -> CompactTextWorkload {
+        let compact = try CompactDenseDecoder(
+            at: root, mode: options.compactWeightMode, metal: try? MetalExecutor(),
+            trustedDigest: options.digest, budget: options.budget)
+        return try CompactTextWorkload(compact, budget: options.stateBudget)
     }
 
     /// A model can supply optional prompt specializations in programs/*. Each

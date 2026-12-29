@@ -297,7 +297,41 @@ public struct TensorGraph: Workload {
             // rows, so one row suffices for structural exploration.
             let choices = try graph.placements(
                 on: menus, limit: maxPlacements - placements.count + 2, shapes: ["input": [1, inputWidth]])
-            for choice in choices {
+            var allChoices = choices
+            // Also evaluate the globally optimal O(N * D^2) DP coarse cut using Apple
+            // Silicon Roofline priors so non-greedy heterogeneous splits enter the menu.
+            if placements.count < maxPlacements {
+                let caps = SiliconCapabilities.current(device: metal?.device)
+                let priors = SiliconPriors.forCapabilities(caps)
+                let stepByName = Dictionary(uniqueKeysWithValues: steps.map { ($0.name, $0) })
+                let nodeByName = Dictionary(uniqueKeysWithValues: nodes.map { ($0.name, $0) })
+                if let dpChoice = try? graph.dpOptimalPlacement(
+                    implementations: menus,
+                    stageCost: { name, backend in
+                        let macs = unit.multiplyAccumulates[name] ?? 0
+                        let outBytes = unit.bytes[name] ?? 0
+                        let inBytes = (nodeByName[name]?.inputs ?? []).reduce(0) { $0 + (unit.bytes[$1] ?? 0) }
+                        var wBytes = 0
+                        if case .projection(let w) = stepByName[name]?.kernel {
+                            wBytes = (weights[w]?.elements.count ?? 0) * 2
+                        }
+                        return priors.estimateStageMS(
+                            backend: backend, macs: macs, bytesMoved: outBytes + inBytes + wBytes,
+                            precision: .float16)
+                    },
+                    transitionCost: { prevName, _, _, _ in
+                        let bytes = unit.bytes[prevName] ?? 0
+                        return priors.crossBackendFenceMS
+                            + (Double(bytes) / (max(1.0, priors.memoryBandwidthGBs) * 1e9)) * 1000.0
+                    },
+                    maxTransitions: 2
+                ) {
+                    if !allChoices.contains(dpChoice.assignment) {
+                        allChoices.append(dpChoice.assignment)
+                    }
+                }
+            }
+            for choice in allChoices {
                 let gpu = Set(linear.filter { choice[$0] == .metal })
                 if gpu.isEmpty || gpu.count == linear.count { continue }
                 let id: String
@@ -307,6 +341,7 @@ public struct TensorGraph: Workload {
                     id = "split-" + linear.indices.filter { gpu.contains(linear[$0]) }
                         .map { String($0) }.joined(separator: "-")
                 }
+                if placements[id] != nil { continue }
                 try register(id, gpu: gpu)
                 mixed.insert(id)
             }
@@ -689,7 +724,7 @@ extension TensorGraph {
     }
 
     /// Analytical coarse-grained placement result produced by `dpCoarsePlacement`.
-    public struct CoarsePlacementPlan: Equatable, Sendable {
+    public struct CoarsePlacementPlan: Codable, Equatable, Sendable {
         public let assignment: [String: Backend]
         public let totalCost: Double
         public let transitions: Int
@@ -782,9 +817,11 @@ extension TensorGraph {
         let request = RequestClass("forward", shape: [rows, program.inputWidth])
         let table = try ColdCosts(self, request: request)
         let ready = await residentBlocks(rows: rows)
-        return try table.rank(
+        var estimate = try table.rank(
             resources: resources, resident: resident, expectedUses: expectedUses,
             residentBlocks: ready, policy: policy)
+        estimate.dpCoarsePlan = try? dpCoarsePlacement(rows: rows)
+        return estimate
     }
 }
 

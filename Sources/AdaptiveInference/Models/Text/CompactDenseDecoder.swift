@@ -102,11 +102,15 @@ public final class CompactDenseDecoder: Sendable {
 
     private struct Block: Sendable {
         let inputScale, postScale: [Float]
+        let inputScaleBuf, postScaleBuf: ResidentBufferLease
         let q, k, v: CompactLinear
         let qBias, kBias, vBias: [Float]?
+        let qBiasBuf, kBiasBuf, vBiasBuf: ResidentBufferLease?
         let qNorm, kNorm: [Float]?
+        let qNormBuf, kNormBuf: ResidentBufferLease?
         let output, gate, up, down: CompactLinear
         let outputBias, gateBias, upBias, downBias: [Float]?
+        let outputBiasBuf, gateBiasBuf, upBiasBuf, downBiasBuf: ResidentBufferLease?
     }
 
     public let identity: String
@@ -125,15 +129,21 @@ public final class CompactDenseDecoder: Sendable {
     public var intermediateWidth: Int { blocks[0].up.rows }
     public let eos: Int?
     public let stopTokens: Set<Int>
+    /// True when the single-command-buffer GPU-resident pipeline (fused RMSNorm,
+    /// RoPE, GPU FP16/INT8 KV, Split-K FlashDecoding, SwiGLU, and device argmax)
+    /// is available for this model on the current Metal device.
+    public var supportsGPUResidentPipeline: Bool { gpuKernels != nil && attention.width <= 256 }
 
     let theta, epsilon: Float
-    private let metal: MetalExecutor
+    let metal: MetalExecutor
     private let mpp: Metal4MPPExecutor
+    private let gpuKernels: CompactGPUKernels?
     private let vocabulary: Vocabulary
     private let embedding: MappedWeightBuffer
     private let headLinear: CompactLinear
     private let gpuHead: MetalLanguageHead
     private let finalScale: [Float]
+    private let finalScaleBuf: ResidentBufferLease
     private let blocks: [Block]
 
     public init(
@@ -157,6 +167,7 @@ public final class CompactDenseDecoder: Sendable {
         self.weightMode = mode
         self.metal = executor
         self.mpp = mppExecutor
+        self.gpuKernels = try? CompactGPUKernels(executor)
         self.vocabulary = try Vocabulary(AssetInventory.checkedURL(root, "tokenizer.json"), prepareEncoding: true)
 
         let g = layout.attention
@@ -267,6 +278,14 @@ public final class CompactDenseDecoder: Sendable {
 
         let normScale = try vector("model.norm.weight", w)
         self.finalScale = normScale
+        func residentVector(_ values: [Float]) throws -> ResidentBufferLease {
+            executor.leaseResident(try executor.copy(values))
+        }
+        func optionalResidentVector(_ values: [Float]?) throws -> ResidentBufferLease? {
+            guard let values else { return nil }
+            return try residentVector(values)
+        }
+        self.finalScaleBuf = try residentVector(normScale)
 
         // Load vocabulary head once and share the exact GPU allocation with `MetalLanguageHead`
         // so large vocabularies (e.g., 152K tokens) are never duplicated in unified memory.
@@ -312,26 +331,42 @@ public final class CompactDenseDecoder: Sendable {
             func bias(_ id: String, _ width: Int, _ enabled: Bool) throws -> [Float]? {
                 try enabled ? vector(prefix + id + ".bias", width) : nil
             }
+            let inScale = try vector(prefix + "input_layernorm.weight", w)
+            let pScale = try vector(prefix + "post_attention_layernorm.weight", w)
             let qW = try linear("self_attn.q_proj", g.queryWidth, w)
             let kW = try linear("self_attn.k_proj", g.kvWidth, w)
             let vW = try linear("self_attn.v_proj", g.kvWidth, w)
+            let qB = try bias("self_attn.q_proj", g.queryWidth, layout.qkvBias)
+            let kB = try bias("self_attn.k_proj", g.kvWidth, layout.qkvBias)
+            let vB = try bias("self_attn.v_proj", g.kvWidth, layout.qkvBias)
+            let qN = layout.headNorm ? try vector(prefix + "self_attn.q_norm.weight", g.width) : nil
+            let kN = layout.headNorm ? try vector(prefix + "self_attn.k_norm.weight", g.width) : nil
+            let oB = try bias("self_attn.o_proj", w, layout.outputBias)
+            let gB = try bias("mlp.gate_proj", f, layout.mlpBias)
+            let uB = try bias("mlp.up_proj", f, layout.mlpBias)
+            let dB = try bias("mlp.down_proj", w, layout.mlpBias)
             loadedBlocks.append(try Block(
-                inputScale: vector(prefix + "input_layernorm.weight", w),
-                postScale: vector(prefix + "post_attention_layernorm.weight", w),
+                inputScale: inScale,
+                postScale: pScale,
+                inputScaleBuf: residentVector(inScale),
+                postScaleBuf: residentVector(pScale),
                 q: qW, k: kW, v: vW,
-                qBias: bias("self_attn.q_proj", g.queryWidth, layout.qkvBias),
-                kBias: bias("self_attn.k_proj", g.kvWidth, layout.qkvBias),
-                vBias: bias("self_attn.v_proj", g.kvWidth, layout.qkvBias),
-                qNorm: layout.headNorm ? vector(prefix + "self_attn.q_norm.weight", g.width) : nil,
-                kNorm: layout.headNorm ? vector(prefix + "self_attn.k_norm.weight", g.width) : nil,
+                qBias: qB, kBias: kB, vBias: vB,
+                qBiasBuf: optionalResidentVector(qB),
+                kBiasBuf: optionalResidentVector(kB),
+                vBiasBuf: optionalResidentVector(vB),
+                qNorm: qN, kNorm: kN,
+                qNormBuf: optionalResidentVector(qN),
+                kNormBuf: optionalResidentVector(kN),
                 output: linear("self_attn.o_proj", w, g.queryWidth),
                 gate: linear("mlp.gate_proj", f, w),
                 up: linear("mlp.up_proj", f, w),
                 down: linear("mlp.down_proj", w, f),
-                outputBias: bias("self_attn.o_proj", w, layout.outputBias),
-                gateBias: bias("mlp.gate_proj", f, layout.mlpBias),
-                upBias: bias("mlp.up_proj", f, layout.mlpBias),
-                downBias: bias("mlp.down_proj", w, layout.mlpBias)))
+                outputBias: oB, gateBias: gB, upBias: uB, downBias: dB,
+                outputBiasBuf: optionalResidentVector(oB),
+                gateBiasBuf: optionalResidentVector(gB),
+                upBiasBuf: optionalResidentVector(uB),
+                downBiasBuf: optionalResidentVector(dB)))
         }
         try require(consumed == parameters.names, "unexpected compact dense decoder parameters")
         self.blocks = loadedBlocks
@@ -404,6 +439,206 @@ public final class CompactDenseDecoder: Sendable {
         return try x.adding(bias)
     }
 
+    /// Encodes and runs all transformer layers completely GPU-resident (zero
+    /// per-layer CPU↔GPU round-trips). When `includeArgmax` is true, also encodes
+    /// final RMSNorm + `lm_head` + parallel GPU argmax inside the exact same
+    /// `MTLCommandBuffer`, reading back only 8 bytes `(token, logit)`.
+    private func runGPUResident(
+        _ ids: [Int], at start: Int, kv: [CompactGPUKVLayer], includeArgmax: Bool
+    ) async throws -> (hidden: Matrix?, argmax: (token: Int, logit: Float)?, commandBuffers: Int) {
+        guard let kernels = gpuKernels, attention.width <= 256 else {
+            throw AdmissionFailure.unavailable
+        }
+        try require(
+            !ids.isEmpty && start >= 0 && ids.count <= context - start
+                && ids.allSatisfy { (0..<vocabSize).contains($0) }
+                && kv.count == blocks.count,
+            "invalid GPU-resident compact request")
+        for layerKV in kv {
+            try require(layerKV.length == start, "inconsistent GPU KV layer position")
+            try layerKV.ensureCapacity(for: start + ids.count)
+        }
+        // If a sliding-window layer has span < ids.count, chunk prefill by minSpan so
+        // attention never reads overwritten history slots.
+        let minSpan = kv.map(\.span).min() ?? ids.count
+        if ids.count > minSpan {
+            var offset = 0
+            var totalCB = 0
+            var collectedHidden = [Float]()
+            var finalArgmax: (token: Int, logit: Float)? = nil
+            while offset < ids.count {
+                let end = min(ids.count, offset + minSpan)
+                let slice = Array(ids[offset..<end])
+                let isLast = end == ids.count
+                let sub = try await runGPUResident(
+                    slice, at: start + offset, kv: kv, includeArgmax: includeArgmax && isLast)
+                totalCB += sub.commandBuffers
+                if !includeArgmax, let h = sub.hidden {
+                    collectedHidden.append(contentsOf: h.elements)
+                }
+                if isLast { finalArgmax = sub.argmax }
+                offset = end
+            }
+            let merged = includeArgmax ? nil : try Matrix(rows: ids.count, columns: width, collectedHidden)
+            return (merged, finalArgmax, totalCB)
+        }
+
+        let rows = ids.count
+        let hiddenElems = try product([rows, width])
+        let qElems = try product([rows, attention.queryWidth])
+        let kvElems = try product([rows, attention.kvWidth])
+        let ffnElems = try product([rows, intermediateWidth])
+
+        let xPool = try metal.acquirePooledBuffer(bytes: try product([hiddenElems, 2]))
+        let embedded = try embed(ids)
+        let xHalfPtr = xPool.buffer.contents().assumingMemoryBound(to: Float16.self)
+        for i in 0..<hiddenElems { xHalfPtr[i] = Metal4MPPExecutor.clampHalf(embedded.elements[i]) }
+
+        let normPool = try metal.acquirePooledBuffer(bytes: try product([hiddenElems, 2]))
+        let qPool = try metal.acquirePooledBuffer(bytes: try product([qElems, 2]))
+        let kPool = try metal.acquirePooledBuffer(bytes: try product([kvElems, 2]))
+        let vPool = try metal.acquirePooledBuffer(bytes: try product([kvElems, 2]))
+        let attnPool = try metal.acquirePooledBuffer(bytes: try product([qElems, 2]))
+        let projPool = try metal.acquirePooledBuffer(bytes: try product([hiddenElems, 2]))
+        let gatePool = try metal.acquirePooledBuffer(bytes: try product([ffnElems, 2]))
+        let upPool = try metal.acquirePooledBuffer(bytes: try product([ffnElems, 2]))
+        let ffnPool = try metal.acquirePooledBuffer(bytes: try product([ffnElems, 2]))
+        let scratch = [xPool, normPool, qPool, kPool, vPool, attnPool, projPool, gatePool, upPool, ffnPool]
+
+        let finalValPool = includeArgmax ? try metal.acquirePooledBuffer(bytes: 4) : nil
+        let finalIdPool = includeArgmax ? try metal.acquirePooledBuffer(bytes: 4) : nil
+
+        // Under 120Hz ProMotion UI GPU contention, chunk layers into smaller command
+        // buffers so WindowServer / SpringBoard can preempt without dropping frames.
+        let chunkLayers = GPUContentionMonitor.shared.isContended() ? 8 : blocks.count
+        var layerIndex = 0
+        var cbCount = 0
+
+        while layerIndex < blocks.count {
+            try Task.checkCancellation()
+            let chunkEnd = min(blocks.count, layerIndex + max(1, chunkLayers))
+            let isFinalChunk = chunkEnd == blocks.count
+            let command = try metal.commandBuffer()
+            var chunkInFlight = scratch
+            if let finalValPool { chunkInFlight.append(finalValPool) }
+            if let finalIdPool { chunkInFlight.append(finalIdPool) }
+
+            for idx in layerIndex..<chunkEnd {
+                let layer = blocks[idx]
+                // 1. Input RMSNorm -> normPool
+                try kernels.encodeRMSNorm(
+                    on: command, input: xPool.buffer, gain: layer.inputScaleBuf.buffer,
+                    output: normPool.buffer, rows: rows, width: width, epsilon: epsilon)
+                // 2. Q / K / V projections
+                try mpp.encodeProjection(
+                    on: command, input: normPool.buffer, rows: rows, target: layer.q.batchTarget,
+                    output: qPool.buffer, inFlight: &chunkInFlight)
+                try mpp.encodeProjection(
+                    on: command, input: normPool.buffer, rows: rows, target: layer.k.batchTarget,
+                    output: kPool.buffer, inFlight: &chunkInFlight)
+                try mpp.encodeProjection(
+                    on: command, input: normPool.buffer, rows: rows, target: layer.v.batchTarget,
+                    output: vPool.buffer, inFlight: &chunkInFlight)
+                // 3. Fused Bias + Head-RMSNorm + RoPE (Q/K) & optional V bias
+                try kernels.encodeBiasHeadNormRope(
+                    on: command, buffer: qPool.buffer, bias: layer.qBiasBuf?.buffer,
+                    headGain: layer.qNormBuf?.buffer, rows: rows, heads: attention.heads,
+                    headDim: attention.width, start: start, theta: theta, epsilon: epsilon,
+                    applyRope: true)
+                try kernels.encodeBiasHeadNormRope(
+                    on: command, buffer: kPool.buffer, bias: layer.kBiasBuf?.buffer,
+                    headGain: layer.kNormBuf?.buffer, rows: rows, heads: attention.kvHeads,
+                    headDim: attention.width, start: start, theta: theta, epsilon: epsilon,
+                    applyRope: true)
+                if let vBiasBuf = layer.vBiasBuf?.buffer {
+                    try kernels.encodeBiasHeadNormRope(
+                        on: command, buffer: vPool.buffer, bias: vBiasBuf, headGain: nil,
+                        rows: rows, heads: attention.kvHeads, headDim: attention.width,
+                        start: start, theta: theta, epsilon: epsilon, applyRope: false)
+                }
+                // 4. Causal Attention (or Split-K FlashDecoding for long contexts) + KV Append
+                try kernels.encodeAttentionAndAppend(
+                    on: command, metal: metal, q: qPool.buffer, k: kPool.buffer, v: vPool.buffer,
+                    out: attnPool.buffer, layerKV: kv[idx], attention: attention,
+                    start: start, rows: rows, inFlight: &chunkInFlight)
+                // 5. Output projection + bias + residual add into xPool
+                try mpp.encodeProjection(
+                    on: command, input: attnPool.buffer, rows: rows, target: layer.output.batchTarget,
+                    output: projPool.buffer, inFlight: &chunkInFlight)
+                try kernels.encodeBiasResidual(
+                    on: command, residual: xPool.buffer, delta: projPool.buffer,
+                    bias: layer.outputBiasBuf?.buffer, rows: rows, width: width)
+                // 6. Post-attention RMSNorm -> normPool
+                try kernels.encodeRMSNorm(
+                    on: command, input: xPool.buffer, gain: layer.postScaleBuf.buffer,
+                    output: normPool.buffer, rows: rows, width: width, epsilon: epsilon)
+                // 7. Gate & Up projections + fused SwiGLU
+                try mpp.encodeProjection(
+                    on: command, input: normPool.buffer, rows: rows, target: layer.gate.batchTarget,
+                    output: gatePool.buffer, inFlight: &chunkInFlight)
+                try mpp.encodeProjection(
+                    on: command, input: normPool.buffer, rows: rows, target: layer.up.batchTarget,
+                    output: upPool.buffer, inFlight: &chunkInFlight)
+                try kernels.encodeSwiGLU(
+                    on: command, gate: gatePool.buffer, up: upPool.buffer,
+                    gateBias: layer.gateBiasBuf?.buffer, upBias: layer.upBiasBuf?.buffer,
+                    output: ffnPool.buffer, rows: rows, width: intermediateWidth)
+                // 8. Down projection + bias + residual add into xPool
+                try mpp.encodeProjection(
+                    on: command, input: ffnPool.buffer, rows: rows, target: layer.down.batchTarget,
+                    output: projPool.buffer, inFlight: &chunkInFlight)
+                try kernels.encodeBiasResidual(
+                    on: command, residual: xPool.buffer, delta: projPool.buffer,
+                    bias: layer.downBiasBuf?.buffer, rows: rows, width: width)
+            }
+
+            if isFinalChunk && includeArgmax, let outVal = finalValPool, let outId = finalIdPool {
+                // Fuse final RMSNorm + lm_head + device-side parallel argmax into the SAME command buffer!
+                let lastRowOffset = (rows - 1) * width * 2
+                try kernels.encodeRMSNorm(
+                    on: command, input: xPool.buffer, inputOffset: lastRowOffset,
+                    gain: finalScaleBuf.buffer, output: normPool.buffer, outputOffset: 0,
+                    rows: 1, width: width, epsilon: epsilon)
+                try mpp.encodeLMHeadArgmax(
+                    on: command, hidden: normPool.buffer, hiddenOffset: 0,
+                    target: headLinear.batchTarget, outVal: outVal.buffer, outId: outId.buffer,
+                    inFlight: &chunkInFlight)
+            }
+
+            for pool in chunkInFlight { pool.markInFlight(on: command) }
+            try await metal.finishAsync(command)
+            cbCount += 1
+            for idx in layerIndex..<chunkEnd {
+                kv[idx].commitLength(start + rows)
+            }
+            layerIndex = chunkEnd
+        }
+
+        if includeArgmax, let outVal = finalValPool, let outId = finalIdPool {
+            let token = Int(outId.buffer.contents().load(as: UInt32.self))
+            let logit = outVal.buffer.contents().load(as: Float.self)
+            return withExtendedLifetime((scratch, outVal, outId)) { (nil, (token, logit), cbCount) }
+        }
+
+        let outPtr = xPool.buffer.contents().assumingMemoryBound(to: Float16.self)
+        var out = [Float](repeating: 0, count: hiddenElems)
+        for i in 0..<hiddenElems { out[i] = Float(outPtr[i]) }
+        let matrix = try withExtendedLifetime(scratch) { try Matrix(rows: rows, columns: width, out) }
+        return (matrix, nil, cbCount)
+    }
+
+    func stepGPU(_ ids: [Int], at start: Int, kv: [CompactGPUKVLayer]) async throws -> (hidden: Matrix, commandBuffers: Int) {
+        let res = try await runGPUResident(ids, at: start, kv: kv, includeArgmax: false)
+        guard let hidden = res.hidden else { throw AdaptiveError("missing GPU hidden output") }
+        return (hidden, res.commandBuffers)
+    }
+
+    func stepNextTokenGPU(_ ids: [Int], at start: Int, kv: [CompactGPUKVLayer]) async throws -> (token: Int, logit: Float, commandBuffers: Int) {
+        let res = try await runGPUResident(ids, at: start, kv: kv, includeArgmax: true)
+        guard let hit = res.argmax else { throw AdaptiveError("missing GPU argmax output") }
+        return (hit.token, hit.logit, res.commandBuffers)
+    }
+
     func stepHidden(_ ids: [Int], at start: Int, pages: [PagedKV]) throws -> Matrix {
         try require(
             !ids.isEmpty && start >= 0 && ids.count <= context - start
@@ -442,18 +677,21 @@ public final class CompactDenseDecoder: Sendable {
     }
 
     public func session(
-        precision: KVStoragePrecision = .float16, pageSize: Int = 16, budget: MemoryBudget? = nil
+        precision: KVStoragePrecision = .float16, pageSize: Int = 16, budget: MemoryBudget? = nil,
+        gpuResident: Bool = true
     ) throws -> CompactTextSession {
         try CompactTextSession(
             model: self, pageSize: pageSize,
             budget: budget ?? MemoryBudget(bytes: Resources.current().available / 2),
-            precision: precision)
+            precision: precision,
+            gpuResident: gpuResident && supportsGPUResidentPipeline)
     }
 
     /// End-to-end greedy generation using zero-FP32-bloat weights, FP16/INT8
-    /// `PagedKV`, and GPU device-side `MetalLanguageHead` argmax.
+    /// KV cache, and single-command-buffer GPU-resident execution + argmax.
     public func generate(
-        _ prompt: Prompt, kvPrecision: KVStoragePrecision = .float16, budget: MemoryBudget? = nil
+        _ prompt: Prompt, kvPrecision: KVStoragePrecision = .float16, budget: MemoryBudget? = nil,
+        gpuResident: Bool = true
     ) async throws -> Generation {
         try require(
             !prompt.tokens.isEmpty && prompt.maximum > 0
@@ -461,10 +699,16 @@ public final class CompactDenseDecoder: Sendable {
                 && prompt.maximum - 1 <= context - prompt.tokens.count
                 && prompt.tokens.allSatisfy { (0..<vocabSize).contains($0) },
             "invalid compact generation prompt")
-        let session = try self.session(precision: kvPrecision, budget: budget)
+        let useGPU = gpuResident && supportsGPUResidentPipeline
+        let session = try self.session(precision: kvPrecision, budget: budget, gpuResident: useGPU)
         let prefillStart = ContinuousClock.now
-        let firstHidden = try await session.prefillHidden(prompt.tokens)
-        var (token, _) = try await nextToken(from: firstHidden)
+        var token: Int
+        if useGPU {
+            (token, _) = try await session.prefillNextToken(prompt.tokens)
+        } else {
+            let firstHidden = try await session.prefillHidden(prompt.tokens)
+            (token, _) = try await nextToken(from: firstHidden)
+        }
         let prefillMS = milliseconds(.now - prefillStart)
 
         var output = [Int]()
@@ -477,8 +721,12 @@ public final class CompactDenseDecoder: Sendable {
             output.append(token)
             if stopTokens.contains(token) || step + 1 == prompt.maximum { break }
             let tick = ContinuousClock.now
-            let hidden = try await session.decodeHidden(token)
-            (token, _) = try await nextToken(from: hidden)
+            if useGPU {
+                (token, _) = try await session.decodeNextToken(token)
+            } else {
+                let hidden = try await session.decodeHidden(token)
+                (token, _) = try await nextToken(from: hidden)
+            }
             decodeMS.append(milliseconds(.now - tick))
         }
         return Generation(
@@ -487,100 +735,234 @@ public final class CompactDenseDecoder: Sendable {
     }
 }
 
-/// Stateful KV-cached session for `CompactDenseDecoder` with `O(1)` rollback.
+/// Stateful KV-cached session for `CompactDenseDecoder` with `O(1)` rollback,
+/// single-command-buffer GPU-resident execution, and ANE↔GPU KV handoff.
 public actor CompactTextSession {
     private let model: CompactDenseDecoder
     public let precision: KVStoragePrecision
-    private let cache: [PagedKV]
+    public let isGPUResident: Bool
+    private let cpuCache: [PagedKV]?
+    private let gpuCache: [CompactGPUKVLayer]?
     public private(set) var position = 0
     public private(set) var valid = false
+    /// Total Metal command buffers submitted by this session's GPU-resident pipeline.
+    public private(set) var gpuCommandBuffersSubmitted = 0
 
     init(
         model: CompactDenseDecoder, pageSize: Int, budget: MemoryBudget,
-        precision: KVStoragePrecision = .float16
+        precision: KVStoragePrecision = .float16, gpuResident: Bool = true
     ) throws {
         self.model = model
         self.precision = precision
-        self.cache = try model.windows.map { window in
-            try PagedKV(
-                attention: model.attention, pageSize: pageSize, limit: model.context,
-                budget: budget, window: window, precision: precision)
+        let useGPU = gpuResident && model.supportsGPUResidentPipeline
+        self.isGPUResident = useGPU
+        if useGPU {
+            self.cpuCache = nil
+            self.gpuCache = try model.windows.map { window in
+                try CompactGPUKVLayer(
+                    attention: model.attention, limit: model.context, window: window,
+                    precision: precision, metal: model.metal, budget: budget)
+            }
+        } else {
+            self.gpuCache = nil
+            self.cpuCache = try model.windows.map { window in
+                try PagedKV(
+                    attention: model.attention, pageSize: pageSize, limit: model.context,
+                    budget: budget, window: window, precision: precision)
+            }
         }
     }
 
     public func reset() {
-        for page in cache { page.reset() }
+        if let cpuCache { for page in cpuCache { page.reset() } }
+        if let gpuCache { for layer in gpuCache { layer.reset() } }
         position = 0
         valid = false
     }
 
     public func canRollback(to targetPosition: Int) -> Bool {
         guard valid && targetPosition >= 0 && targetPosition <= position else { return false }
-        return cache.allSatisfy { $0.canRollback(to: targetPosition) }
+        if let gpuCache {
+            return gpuCache.allSatisfy { $0.canRollback(to: targetPosition) }
+        }
+        return cpuCache?.allSatisfy { $0.canRollback(to: targetPosition) } ?? false
     }
 
     public func rollback(to targetPosition: Int) throws {
         try require(valid && targetPosition >= 0 && targetPosition <= position, "invalid compact rollback target")
-        try require(
-            cache.allSatisfy { $0.canRollback(to: targetPosition) },
-            "sliding-window KV layer wrapped; full prefill required")
-        for page in cache { try page.rollback(to: targetPosition) }
+        if let gpuCache {
+            try require(
+                gpuCache.allSatisfy { $0.canRollback(to: targetPosition) },
+                "sliding-window GPU KV layer wrapped; full prefill required")
+            for layer in gpuCache { try layer.rollback(to: targetPosition) }
+        } else if let cpuCache {
+            try require(
+                cpuCache.allSatisfy { $0.canRollback(to: targetPosition) },
+                "sliding-window KV layer wrapped; full prefill required")
+            for page in cpuCache { try page.rollback(to: targetPosition) }
+        }
         position = targetPosition
         if targetPosition == 0 { valid = false }
     }
 
-    public func prefillHidden(_ ids: [Int]) throws -> Matrix {
+    /// Imports prefilled per-layer KV tensors (`[length * kvWidth]` each) produced
+    /// by an ANE/Core AI prefill engine so decoding continues seamlessly on Metal 4 GPU.
+    public func importPrefilledKV(keys: [[Float]], values: [[Float]], length: Int) throws {
+        try require(
+            keys.count == model.layers && values.count == model.layers
+                && length > 0 && length <= model.context,
+            "invalid prefilled KV handoff dimensions")
+        reset()
+        if let gpuCache {
+            for idx in 0..<model.layers {
+                try gpuCache[idx].importKV(keys: keys[idx], values: values[idx], rows: length)
+            }
+        } else if let cpuCache {
+            let kvWidth = model.attention.kvWidth
+            for idx in 0..<model.layers {
+                let kMat = try Matrix(rows: length, columns: kvWidth, keys[idx])
+                let vMat = try Matrix(rows: length, columns: kvWidth, values[idx])
+                let dummyQ = try Matrix(
+                    rows: length, columns: model.attention.queryWidth,
+                    [Float](repeating: 0, count: try product([length, model.attention.queryWidth])))
+                _ = try cpuCache[idx].prefill(query: dummyQ, key: kMat, value: vMat)
+            }
+        }
+        position = length
+        valid = true
+    }
+
+    /// Exports retained per-layer KV tensors (`[retainedRows * kvWidth]` each)
+    /// from GPU KV memory for verification or cross-device migration.
+    public func exportGPUKV() throws -> (keys: [[Float]], values: [[Float]], length: Int) {
+        guard let gpuCache else { throw AdaptiveError("session is not GPU-resident") }
+        var keys = [[Float]]()
+        var values = [[Float]]()
+        keys.reserveCapacity(gpuCache.count)
+        values.reserveCapacity(gpuCache.count)
+        for layer in gpuCache {
+            let exported = try layer.exportKV()
+            keys.append(exported.keys)
+            values.append(exported.values)
+        }
+        return (keys, values, position)
+    }
+
+    /// Single-command-buffer GPU prefill + device-side `lm_head` argmax.
+    public func prefillNextToken(_ ids: [Int]) async throws -> (token: Int, logit: Float) {
         try require(
             !ids.isEmpty && ids.count <= model.context && ids.allSatisfy { (0..<model.vocabSize).contains($0) },
             "invalid prompt")
         reset()
-        return try applyHidden(ids)
+        if let gpuCache {
+            do {
+                let res = try await model.stepNextTokenGPU(ids, at: 0, kv: gpuCache)
+                gpuCommandBuffersSubmitted += res.commandBuffers
+                position = ids.count
+                valid = true
+                return (res.token, res.logit)
+            } catch {
+                reset()
+                throw error
+            }
+        }
+        let hidden = try await applyHidden(ids)
+        return try await model.nextToken(from: hidden)
     }
 
-    public func decodeHidden(_ token: Int) throws -> Matrix {
+    /// Single-command-buffer GPU decode + device-side `lm_head` argmax.
+    public func decodeNextToken(_ token: Int) async throws -> (token: Int, logit: Float) {
         try require(
             valid && position < model.context && (0..<model.vocabSize).contains(token), "decode rejected")
-        return try applyHidden([token])
+        if let gpuCache {
+            do {
+                let res = try await model.stepNextTokenGPU([token], at: position, kv: gpuCache)
+                gpuCommandBuffersSubmitted += res.commandBuffers
+                position += 1
+                valid = true
+                return (res.token, res.logit)
+            } catch {
+                if gpuCache.contains(where: { $0.length != position }) {
+                    valid = false
+                    reset()
+                    throw AdaptiveError("partial compact GPU KV write, prefill again. \(error)")
+                }
+                throw error
+            }
+        }
+        let hidden = try await applyHidden([token])
+        return try await model.nextToken(from: hidden)
     }
 
-    public func decodeBatchHidden(_ ids: [Int]) throws -> Matrix {
+    public func prefillHidden(_ ids: [Int]) async throws -> Matrix {
+        try require(
+            !ids.isEmpty && ids.count <= model.context && ids.allSatisfy { (0..<model.vocabSize).contains($0) },
+            "invalid prompt")
+        reset()
+        return try await applyHidden(ids)
+    }
+
+    public func decodeHidden(_ token: Int) async throws -> Matrix {
+        try require(
+            valid && position < model.context && (0..<model.vocabSize).contains(token), "decode rejected")
+        return try await applyHidden([token])
+    }
+
+    public func decodeBatchHidden(_ ids: [Int]) async throws -> Matrix {
         try require(
             valid && position > 0 && !ids.isEmpty && ids.count <= model.context - position
                 && ids.allSatisfy { (0..<model.vocabSize).contains($0) },
             "batch decode rejected")
-        return try applyHidden(ids)
+        return try await applyHidden(ids)
     }
 
-    public func prefill(_ ids: [Int]) throws -> Matrix {
-        try model.logits(prefillHidden(ids))
+    public func prefill(_ ids: [Int]) async throws -> Matrix {
+        try model.logits(await prefillHidden(ids))
     }
 
-    public func decode(_ token: Int) throws -> Matrix {
-        try model.logits(decodeHidden(token))
+    public func decode(_ token: Int) async throws -> Matrix {
+        try model.logits(await decodeHidden(token))
     }
 
-    public func decodeBatch(_ ids: [Int]) throws -> Matrix {
-        try model.logits(decodeBatchHidden(ids))
+    public func decodeBatch(_ ids: [Int]) async throws -> Matrix {
+        try model.logits(await decodeBatchHidden(ids))
     }
 
-    public func prefillAllLogits(_ ids: [Int]) throws -> Matrix {
-        try model.allLogits(prefillHidden(ids))
+    public func prefillAllLogits(_ ids: [Int]) async throws -> Matrix {
+        try model.allLogits(await prefillHidden(ids))
     }
 
-    public func decodeBatchAllLogits(_ ids: [Int]) throws -> Matrix {
-        try model.allLogits(decodeBatchHidden(ids))
+    public func decodeBatchAllLogits(_ ids: [Int]) async throws -> Matrix {
+        try model.allLogits(await decodeBatchHidden(ids))
     }
 
-    private func applyHidden(_ ids: [Int]) throws -> Matrix {
+    private func applyHidden(_ ids: [Int]) async throws -> Matrix {
+        if let gpuCache {
+            do {
+                let res = try await model.stepGPU(ids, at: position, kv: gpuCache)
+                gpuCommandBuffersSubmitted += res.commandBuffers
+                position += ids.count
+                valid = true
+                return res.hidden
+            } catch {
+                if gpuCache.contains(where: { $0.length != position }) {
+                    valid = false
+                    reset()
+                    throw AdaptiveError("partial compact GPU KV write, prefill again. \(error)")
+                }
+                throw error
+            }
+        }
+        guard let cpuCache else { throw AdaptiveError("missing compact KV cache") }
         do {
-            let hidden = try model.stepHidden(ids, at: position, pages: cache)
+            let hidden = try model.stepHidden(ids, at: position, pages: cpuCache)
             position += ids.count
             valid = true
             return hidden
         } catch {
-            if cache.contains(where: { $0.length != position }) {
+            if cpuCache.contains(where: { $0.length != position }) {
                 valid = false
-                for page in cache { page.invalidate() }
+                for page in cpuCache { page.invalidate() }
                 throw AdaptiveError("partial compact KV write, prefill again. \(error)")
             }
             throw error

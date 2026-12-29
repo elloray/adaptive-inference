@@ -32,6 +32,22 @@ public actor TextSession {
         valid = false
     }
 
+    /// Exports per-layer retained KV tensors (`[retainedRows * kvWidth]` FP32 each)
+    /// for ANE/CPU prefill -> GPU decode state handoff.
+    public func exportKV() throws -> (keys: [[Float]], values: [[Float]], length: Int) {
+        try require(valid && position > 0, "cannot export empty text session KV")
+        var keys = [[Float]]()
+        var values = [[Float]]()
+        keys.reserveCapacity(cache.count)
+        values.reserveCapacity(cache.count)
+        for page in cache {
+            let exported = try page.exportKV()
+            keys.append(exported.keys)
+            values.append(exported.values)
+        }
+        return (keys, values, position)
+    }
+
     /// Returns true if every layer's KV cache can roll back in `O(1)` to `targetPosition`.
     public func canRollback(to targetPosition: Int) -> Bool {
         guard valid && targetPosition >= 0 && targetPosition <= position else { return false }

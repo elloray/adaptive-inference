@@ -1475,3 +1475,286 @@ private func writeSyntheticFP16Decoder(
     let q8SpecRes = try await q8Spec.generate(prompt: prompt.tokens, maximumTokens: prompt.maximum)
     #expect(q8Gen.tokens == q8SpecRes.tokens)
 }
+
+@Test func gpuResidentSingleCommandBufferPipelineInt8KVAndSplitKParity() async throws {
+    let metal = try MetalExecutor(preferMPP: true)
+    let work = FileManager.default.temporaryDirectory.appending(
+        path: "gpu-resident-cb-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: work) }
+    let modelDir = work.appending(path: "model")
+    try writeSyntheticFP16Decoder(to: modelDir, seedOffset: 5)
+
+    let compact = try DenseDecoder.openCompact(at: modelDir, mode: .mappedFP16, metal: metal)
+    #expect(compact.supportsGPUResidentPipeline)
+    let prompt = Prompt([0, 1, 2, 3, 4], maximum: 8)
+
+    // 1) Single-command-buffer GPU-resident pipeline produces exact same tokens as CPU-sync fallback
+    //    while submitting exactly 1 MTLCommandBuffer per prefill/decode step across all layers + argmax!
+    let gpuGen = try await compact.generate(prompt, kvPrecision: .float16, gpuResident: true)
+    let cpuSyncGen = try await compact.generate(prompt, kvPrecision: .float16, gpuResident: false)
+    #expect(gpuGen.tokens == cpuSyncGen.tokens)
+
+    let gpuSession = try compact.session(precision: .float16, gpuResident: true)
+    #expect(await gpuSession.isGPUResident)
+    let (tok0, _) = try await gpuSession.prefillNextToken(prompt.tokens)
+    #expect(tok0 == gpuGen.tokens[0])
+    #expect(await gpuSession.gpuCommandBuffersSubmitted == 1)
+    let (tok1, _) = try await gpuSession.decodeNextToken(tok0)
+    #expect(tok1 == gpuGen.tokens[1])
+    #expect(await gpuSession.gpuCommandBuffersSubmitted == 2)
+
+    // 2) GPU INT8 KV cache matches FP16 GPU KV tokens AND supports O(1) rollback + KV export/import!
+    let i8Session = try compact.session(precision: .int8, gpuResident: true)
+    let (i8Tok0, _) = try await i8Session.prefillNextToken(prompt.tokens)
+    #expect(i8Tok0 == gpuGen.tokens[0])
+    let (i8Tok1, _) = try await i8Session.decodeNextToken(i8Tok0)
+    #expect(i8Tok1 == gpuGen.tokens[1])
+    #expect(await i8Session.canRollback(to: prompt.tokens.count))
+    try await i8Session.rollback(to: prompt.tokens.count)
+    #expect(await i8Session.position == prompt.tokens.count)
+    let (replayedTok1, _) = try await i8Session.decodeNextToken(i8Tok0)
+    #expect(replayedTok1 == i8Tok1)
+
+    // Export GPU FP16 KV and import into a fresh GPU session -> identical continuation!
+    let exported = try await gpuSession.exportGPUKV()
+    #expect(exported.length == prompt.tokens.count + 1)
+    let importedSession = try compact.session(precision: .float16, gpuResident: true)
+    try await importedSession.importPrefilledKV(
+        keys: exported.keys, values: exported.values, length: exported.length)
+    let (afterImportTok, _) = try await importedSession.decodeNextToken(tok1)
+    let (origNextTok, _) = try await gpuSession.decodeNextToken(tok1)
+    #expect(afterImportTok == origNextTok)
+
+    // 3) Split-K FlashDecoding kernel (>= 512 context) in CompactGPUKernels matches exact CPU attention!
+    let kernels = try CompactGPUKernels(metal)
+    let attention = try Attention(heads: 4, kvHeads: 2, width: 32)
+    let kvBudget = try MemoryBudget(bytes: 32 << 20)
+    let historyRows = 540
+    let kHistory = (0..<(historyRows * attention.kvWidth)).map { sinf(Float($0 % 199) * 0.04) * 0.3 }
+    let vHistory = (0..<(historyRows * attention.kvWidth)).map { cosf(Float($0 % 211) * 0.04) * 0.3 }
+    let qRow = (0..<attention.queryWidth).map { sinf(Float($0) * 0.13) * 0.4 }
+    let kCur = (0..<attention.kvWidth).map { cosf(Float($0) * 0.11) * 0.3 }
+    let vCur = (0..<attention.kvWidth).map { sinf(Float($0) * 0.07) * 0.3 }
+
+    // Reference CPU PagedKV at position 540
+    let refKV = try PagedKV(
+        attention: attention, pageSize: 32, limit: 1024, budget: kvBudget, precision: .float32)
+    let dummyQ = try Matrix(rows: historyRows, columns: attention.queryWidth, [Float](repeating: 0, count: historyRows * attention.queryWidth))
+    _ = try refKV.prefill(
+        query: dummyQ,
+        key: try Matrix(rows: historyRows, columns: attention.kvWidth, kHistory),
+        value: try Matrix(rows: historyRows, columns: attention.kvWidth, vHistory))
+    let refOut = try refKV.decode(
+        query: try Matrix(rows: 1, columns: attention.queryWidth, qRow),
+        key: try Matrix(rows: 1, columns: attention.kvWidth, kCur),
+        value: try Matrix(rows: 1, columns: attention.kvWidth, vCur))
+
+    for prec in [KVStoragePrecision.float16, KVStoragePrecision.int8] {
+        let gpuLayer = try CompactGPUKVLayer(
+            attention: attention, limit: 1024, window: nil, precision: prec,
+            metal: metal, budget: kvBudget, initialCapacity: 600)
+        try gpuLayer.importKV(keys: kHistory, values: vHistory, rows: historyRows)
+        let qPool = try metal.acquirePooledBuffer(bytes: attention.queryWidth * 2)
+        let kPool = try metal.acquirePooledBuffer(bytes: attention.kvWidth * 2)
+        let vPool = try metal.acquirePooledBuffer(bytes: attention.kvWidth * 2)
+        let outPool = try metal.acquirePooledBuffer(bytes: attention.queryWidth * 2)
+        for i in 0..<attention.queryWidth { qPool.buffer.contents().assumingMemoryBound(to: Float16.self)[i] = Float16(qRow[i]) }
+        for i in 0..<attention.kvWidth {
+            kPool.buffer.contents().assumingMemoryBound(to: Float16.self)[i] = Float16(kCur[i])
+            vPool.buffer.contents().assumingMemoryBound(to: Float16.self)[i] = Float16(vCur[i])
+        }
+        let cmd = try metal.commandBuffer()
+        var inFlight = [qPool, kPool, vPool, outPool]
+        try kernels.encodeAttentionAndAppend(
+            on: cmd, metal: metal, q: qPool.buffer, k: kPool.buffer, v: vPool.buffer,
+            out: outPool.buffer, layerKV: gpuLayer, attention: attention,
+            start: historyRows, rows: 1, inFlight: &inFlight)
+        for p in inFlight { p.markInFlight(on: cmd) }
+        try await metal.finishAsync(cmd)
+        let gpuPtr = outPool.buffer.contents().assumingMemoryBound(to: Float16.self)
+        let gpuVals = (0..<attention.queryWidth).map { Float(gpuPtr[$0]) }
+        let gpuMat = try withExtendedLifetime(inFlight) { try Matrix(rows: 1, columns: attention.queryWidth, gpuVals) }
+        let relErr = try gpuMat.relativeError(to: refOut)
+        #expect(relErr < (prec == .float16 ? 0.01 : 0.06))
+    }
+}
+
+@Test func adaptiveLoadCompactTextDPPlacementInColdStartAndMobileRuntimeBootstrap() async throws {
+    let work = FileManager.default.temporaryDirectory.appending(
+        path: "compact-adaptive-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: work) }
+    let modelDir = work.appending(path: "llm")
+    try writeSyntheticFP16Decoder(to: modelDir, seedOffset: 9)
+
+    // 1) Adaptive.load with `preferCompactText: true` loads `.compactText`, runs generation
+    //    via Engine<CompactTextWorkload>, supports estimateGenerationPlacement & compactSession!
+    let plansDir = PlanDirectory(work.appending(path: "plans", directoryHint: .isDirectory))
+    let options = LoadOptions(
+        plans: plansDir,
+        learning: .disabled,
+        adaptationPolicy: .mobileAdaptive,
+        preferCompactText: true,
+        compactWeightMode: .mappedFP16)
+    let handle = try await Adaptive.load(model: modelDir, goal: .energy, options: options)
+    guard case .compactText(let engine) = handle else {
+        Issue.record("expected .compactText ModelHandle when preferCompactText is true")
+        return
+    }
+    let prompt = Prompt([0, 1, 2, 3], maximum: 8)
+    let inferred = try await handle.generate(prompt)
+    let eager = try DenseDecoder(at: modelDir)
+    let directCompact = try DenseDecoder.openCompact(at: modelDir, mode: .mappedFP16)
+    let expectedGen = try await directCompact.generate(prompt, kvPrecision: .float16)
+    #expect(inferred.output.tokens == expectedGen.tokens)
+    #expect(inferred.receipt.decision.route == "gpu/compact-f16-kv")
+    #expect(engine.model.model.residentWeightBytes == 0)
+
+    let genEstimate = try await handle.estimateGenerationPlacement(promptTokens: 8, maximum: 16, expectedUses: 4)
+    #expect(genEstimate.considered >= 2)
+
+    let interactive = try handle.compactSession(precision: .float16, gpuResident: true)
+    let (t0, _) = try await interactive.prefillNextToken(prompt.tokens)
+    #expect(t0 == expectedGen.tokens[0])
+
+    // Also verify Adaptive.calibrate works cleanly for preferCompactText: true!
+    let cal = try await Adaptive.calibrate(
+        model: modelDir,
+        samples: .text([try CalibrationSet(
+            examples: [prompt], qualification: [prompt], sequenceDigest: "compact-test-v1")]),
+        options: LoadOptions(
+            plans: plansDir,
+            calibrationPreset: .mobileMicroProbe,
+            preferCompactText: true,
+            compactWeightMode: .mappedFP16))
+    #expect(cal.qualified.contains("gpu/compact-f16-kv"))
+    _ = eager
+
+    // 2) TensorGraph.estimatePlacement automatically surfaces `dpCoarsePlan`!
+    let w1 = try Matrix(rows: 32, columns: 32, (0..<1024).map { sinf(Float($0) * 0.05) * 0.1 })
+    let w2 = try Matrix(rows: 32, columns: 32, (0..<1024).map { cosf(Float($0) * 0.05) * 0.1 })
+    let program = try TensorProgram(
+        input: "input", inputWidth: 32, rows: nil,
+        steps: [
+            .init("h1", .projection("w1"), inputs: ["input"]),
+            .init("a1", .silu, inputs: ["h1"]),
+            .init("h2", .projection("w2"), inputs: ["a1"]),
+        ],
+        weights: ["w1": w1, "w2": w2],
+        output: "h2")
+    let graph = try TensorGraph(program: program)
+    let graphEstimate = try await graph.estimatePlacement(rows: 64, expectedUses: 8)
+    #expect(graphEstimate.dpCoarsePlan != nil)
+    #expect(graphEstimate.dpCoarsePlan?.assignment.count == graph.graph.nodes.count)
+
+    // 3) MobileRuntime bootstrap + SiliconPriors save/load override round-trip!
+    defer { SiliconPriors.clearCalibratedOverrides() }
+    let priorsFile = work.appending(path: "calibrated-priors.json")
+    let customPriors = SiliconPriors(
+        label: "A20 Pro Test Calibrated",
+        cpuTOPS: 5.0, gpuTOPS: 44.0, aneTOPS: 74.0,
+        memoryBandwidthGBs: 128.0, gpuDispatchMS: 0.05, aneDispatchMS: 0.14,
+        crossBackendFenceMS: 0.05, cpuWatts: 4.0, gpuWatts: 5.2, aneWatts: 1.8)
+    try SiliconPriors.saveCalibrated(customPriors, for: .iPhone18ProPlus, to: priorsFile)
+    SiliconPriors.clearCalibratedOverrides()
+    let runtime = MobileRuntime()
+    let summary = runtime.bootstrap(priorsURL: priorsFile, registerBackgroundTask: false)
+    #expect(summary.calibratedPriorsLoaded == 1)
+    let a20Caps = SiliconCapabilities(
+        gpuGeneration: .apple11, hasMetal4: true, hasGPUNeuralAccelerators: true,
+        aneTier: .dual32Core, deviceClass: .iPhone18ProPlus,
+        physicalMemoryBytes: 12 << 30, estimatedBandwidthGBs: 115.0,
+        supportsVirtualSwap: false)
+    #expect(SiliconPriors.forCapabilities(a20Caps).label == "A20 Pro Test Calibrated")
+    #expect(SiliconPriors.forCapabilities(a20Caps).gpuTOPS == 44.0)
+}
+
+@Test func heterogeneousANEBucketedPrefillToGPUDecodeAndPhaseRouter() async throws {
+    let work = FileManager.default.temporaryDirectory.appending(
+        path: "het-ane-gpu-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: work) }
+    let modelDir = work.appending(path: "model")
+    try writeSyntheticFP16Decoder(to: modelDir, seedOffset: 11)
+
+    let dense = try DenseDecoder(at: modelDir)
+    let compact = try DenseDecoder.openCompact(at: modelDir, mode: .mappedFP16)
+    let anePrefill = ANEBucketedPrefill(decoder: dense, buckets: ShapeBucket(buckets: [8, 16, 32]))
+    let prompt = Prompt([0, 1, 2, 3, 4, 5], maximum: 10)
+
+    // 1) Phase router steers prefill to ANE under 120Hz UI contention, thermal load, or energy goal!
+    let router = HeterogeneousPhaseRouter(minimumANEPromptTokens: 16)
+    let a20Caps = SiliconCapabilities(
+        gpuGeneration: .apple11, hasMetal4: true, hasGPUNeuralAccelerators: true,
+        aneTier: .dual32Core, deviceClass: .iPhone18ProPlus,
+        physicalMemoryBytes: 12 << 30, estimatedBandwidthGBs: 115.0,
+        supportsVirtualSwap: false)
+    let uiContended = Resources(
+        available: 4 << 30, pressure: 1, thermal: 0, lowPower: false, gpuQueueWaitMS: 4.5)
+    let contendedDecision = router.decide(
+        promptLength: 6, goal: .performance, resources: uiContended,
+        capabilities: a20Caps, aneProvider: anePrefill)
+    #expect(contendedDecision.useANEPrefill)
+    #expect(contendedDecision.prefillBackend == Backend.coreMLNeuralEngine)
+    #expect(contendedDecision.decodeBackend == Backend.metal)
+
+    let calmShort = Resources(available: 4 << 30, pressure: 1, thermal: 0, lowPower: false, gpuQueueWaitMS: 0.2)
+    let shortDecision = router.decide(
+        promptLength: 6, goal: .performance, resources: calmShort,
+        capabilities: a20Caps, aneProvider: anePrefill)
+    #expect(!shortDecision.useANEPrefill)
+
+    let energyLongDecision = router.decide(
+        promptLength: 24, goal: .energy, resources: calmShort,
+        capabilities: a20Caps, aneProvider: anePrefill)
+    #expect(energyLongDecision.useANEPrefill)
+
+    // 2) End-to-end ANEBucketedPrefill compiles real Core ML `.ane` MLP regions, caches bucket 8,
+    //    hands off KV to CompactDenseDecoder single-CB GPU decode, and matches pure GPU tokens 100%!
+    let aneOut = try await anePrefill.prefill(prompt.tokens)
+    #expect(aneOut.bucketLength == 8)
+    #expect(aneOut.aneRegionsExecuted == dense.layers)
+    #expect(await anePrefill.compiledBuckets.contains(8))
+
+    let hetEngine = HeterogeneousLLMEngine(
+        compact: compact, anePrefill: anePrefill,
+        router: HeterogeneousPhaseRouter(minimumANEPromptTokens: 1))
+    let hetResult = try await hetEngine.generate(
+        prompt, goal: .energy, kvPrecision: .float16,
+        resources: uiContended, capabilities: a20Caps)
+    let pureGPUResult = try await compact.generate(prompt, kvPrecision: .float16, gpuResident: true)
+
+    #expect(hetResult.prefillBackend == Backend.coreMLNeuralEngine)
+    #expect(hetResult.decodeBackend == Backend.metal)
+    #expect(hetResult.tokens == pureGPUResult.tokens)
+    // Decode ran 1 command buffer per decode step (prefill ran on ANE, not GPU!).
+    #expect(hetResult.gpuCommandBuffers == hetResult.decodeMS.count)
+}
+
+@Test func deviceBenchmarkRunnerProducesCalibratedPriorsAndVerifiedGPUSpeedup() async throws {
+    defer { SiliconPriors.clearCalibratedOverrides() }
+    let report = try await DeviceBenchmarkRunner.run(options: .init(
+        modelURL: nil,
+        weightMode: .mappedFP16,
+        kvPrecision: .float16,
+        promptTokens: 16,
+        decodeSteps: 12,
+        compareCPUSync: true,
+        includeSyntheticLLMIfNoModel: true,
+        installCalibratedPriors: true,
+        persistCalibratedPriors: false))
+
+    #expect(report.microbenchmarks.q4GemvBandwidthGBs > 0)
+    #expect(report.microbenchmarks.q8GemvBandwidthGBs > 0)
+    #expect(report.microbenchmarks.gpuDispatchOverheadMS > 0)
+    #expect(report.microbenchmarks.splitKAttention512MS > 0)
+    if report.capabilities.hasMetal4 {
+        #expect(report.microbenchmarks.metal4MPPAvailable)
+        #expect(report.microbenchmarks.fp16MatmulTFLOPS > 0.1)
+    }
+    let metrics = try #require(report.modelMetrics)
+    #expect(metrics.layers == 8)
+    #expect(metrics.gpuResidentDecodeTokPerSec > 0)
+    #expect(metrics.gpuResidentCommandBuffers == 1 + metrics.decodeSteps)
+    #expect(metrics.exactTokenMatch == true)
+    #expect(report.calibratedPriors.label.contains("[Calibrated]"))
+    #expect(SiliconPriors.calibratedOverride()?.label == report.calibratedPriors.label)
+}

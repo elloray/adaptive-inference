@@ -218,6 +218,117 @@ public struct DenseDecoder: Sendable {
         return (cos + cos, sin + sin)
     }
 
+    /// Builds one row-independent, ANE-fusible `TensorRegion` per layer covering
+    /// the entire FFN/MLP sub-block (`postNorm -> fused(gate_proj, up_proj) ->
+    /// SiLU -> multiply -> down_proj -> residual add`).
+    func mlpRegions() throws -> [TensorRegion] {
+        let f = intermediateWidth
+        return try blocks.map { layer in
+            var steps = [TensorProgram.Step]()
+            var weights = [String: Matrix]()
+            var widths = [String: Int]()
+
+            weights["postScale"] = try Matrix(rows: 1, columns: width, layer.postScale)
+            steps.append(.init("post", .normalize(.rmsNorm, gain: "postScale", bias: nil, epsilon: epsilon), inputs: ["x"]))
+            widths["post"] = width
+
+            weights["gate"] = layer.gate
+            steps.append(.init("gate_raw", .projection("gate"), inputs: ["post"]))
+            widths["gate_raw"] = f
+            var gateNode = "gate_raw"
+            if let gb = layer.gateBias {
+                weights["gateBias"] = try Matrix(rows: 1, columns: f, gb)
+                steps.append(.init("gate_b", .bias("gateBias"), inputs: [gateNode]))
+                widths["gate_b"] = f
+                gateNode = "gate_b"
+            }
+            steps.append(.init("gate_act", .silu, inputs: [gateNode]))
+            widths["gate_act"] = f
+
+            weights["up"] = layer.up
+            steps.append(.init("up_raw", .projection("up"), inputs: ["post"]))
+            widths["up_raw"] = f
+            var upNode = "up_raw"
+            if let ub = layer.upBias {
+                weights["upBias"] = try Matrix(rows: 1, columns: f, ub)
+                steps.append(.init("up_b", .bias("upBias"), inputs: [upNode]))
+                widths["up_b"] = f
+                upNode = "up_b"
+            }
+
+            steps.append(.init("hidden", .multiply, inputs: ["gate_act", upNode]))
+            widths["hidden"] = f
+
+            weights["down"] = layer.down
+            steps.append(.init("down_raw", .projection("down"), inputs: ["hidden"]))
+            widths["down_raw"] = width
+            var downNode = "down_raw"
+            if let db = layer.downBias {
+                weights["downBias"] = try Matrix(rows: 1, columns: width, db)
+                steps.append(.init("down_b", .bias("downBias"), inputs: [downNode]))
+                widths["down_b"] = width
+                downNode = "down_b"
+            }
+
+            steps.append(.init("out", .add, inputs: ["x", downNode]))
+            widths["out"] = width
+
+            return TensorRegion(
+                input: "x", output: "out", inputWidth: width, outputWidth: width,
+                steps: steps, weights: weights, widths: widths)
+        }
+    }
+
+    /// Runs a full prompt prefill while capturing per-layer K/V tensors for
+    /// cross-device GPU decode handoff, optionally executing each layer's MLP
+    /// block via a caller-provided asynchronous accelerator (e.g. Core ML ANE).
+    func prefillWithAccelerator(
+        _ ids: [Int],
+        mlpOverride: (@Sendable (Int, Matrix) async throws -> Matrix?)?
+    ) async throws -> (keys: [[Float]], values: [[Float]], logits: Matrix, acceleratedLayers: Int) {
+        try require(
+            !ids.isEmpty && ids.count <= context && ids.allSatisfy { (0..<vocabSize).contains($0) },
+            "invalid accelerated prefill prompt")
+        var x = try embed(ids)
+        var layerKeys = [[Float]]()
+        var layerValues = [[Float]]()
+        layerKeys.reserveCapacity(blocks.count)
+        layerValues.reserveCapacity(blocks.count)
+        var accelerated = 0
+
+        for (index, layer) in blocks.enumerated() {
+            try Task.checkCancellation()
+            let norm = try x.rmsNorm(gain: layer.inputScale, epsilon: epsilon)
+            let packed = try ProjectionDevice.cpu.fused(norm, weights: layer.qkv)
+            let q = try positioned(packed[0], bias: layer.biases?[0], gain: layer.qNorm, start: 0)
+            let k = try positioned(packed[1], bias: layer.biases?[1], gain: layer.kNorm, start: 0)
+            let v = try packed[2].offset(layer.biases?[2])
+            layerKeys.append(k.elements)
+            layerValues.append(v.elements)
+
+            let attended = try attention.evaluate(
+                query: q, key: k, value: v, causalOffset: 0, window: windows[index],
+                strategy: .init(heads: .individual, tile: 128))
+            x = try x.combine(
+                ProjectionDevice.cpu.project(attended, weights: layer.output).offset(layer.outputBias), +)
+
+            if let mlpOverride, let nextX = try await mlpOverride(index, x) {
+                x = nextX
+                accelerated += 1
+            } else {
+                let post = try x.rmsNorm(gain: layer.postScale, epsilon: epsilon)
+                let activation = try ProjectionDevice.cpu.project(post, weights: layer.gate)
+                    .offset(layer.gateBias).silu()
+                let hidden = try activation.combine(
+                    ProjectionDevice.cpu.project(post, weights: layer.up).offset(layer.upBias), *)
+                x = try x.combine(
+                    ProjectionDevice.cpu.project(hidden, weights: layer.down).offset(layer.downBias), +)
+            }
+        }
+        let finalLogits = try logits(x, device: .cpu)
+        return (layerKeys, layerValues, finalLogits, accelerated)
+    }
+
     func stepHidden(
         _ ids: [Int], at start: Int, pages: [PagedKV]?, on device: ProjectionDevice,
         fused: Bool

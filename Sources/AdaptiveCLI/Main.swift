@@ -16,9 +16,11 @@ private let help = """
     adaptive-inference transcribe MODEL AUDIO.wav [--goal performance|energy|balanced]
         [--plan FILE] [--mode dynamic|frozen|fixed|direct] [--encoder UNIT]
         [--decoder UNIT] [--prefill greedy|padded|overlap] [--digest SHA256] [--report FILE] [--private | --token-fingerprint]
-    adaptive-inference generate MODEL PROMPT [--max N] [--route ID]
+    adaptive-inference generate MODEL PROMPT [--max N] [--route ID] [--compact q4|q8|f16]
         [--goal performance|energy|balanced] [--plan FILE] [--digest SHA256] [--program-index-digest SHA256]
         [--report FILE] [--private | --token-fingerprint]
+    adaptive-inference benchmark [--model MODEL] [--mode q4|q8|f16] [--kv f16|i8]
+        [--prompt-len N] [--decode-steps N] [--save FILE] [--install-priors]
     adaptive-inference plan MEASUREMENTS.json [--save FILE]
     adaptive-inference specialize MODEL.aimodel [--unit UNIT] [--digest SHA256]
     adaptive-inference prime MODEL.aimodel [--unit UNIT] [--digest SHA256]
@@ -49,6 +51,7 @@ private struct Arguments {
     var flags = [String: String]()
     var quiet = false
     var fingerprint = false
+    var installPriors = false
     init(_ args: [String]) throws {
         command = args.first ?? "help"
         var next = 1
@@ -57,6 +60,9 @@ private struct Arguments {
             next += 1
             if item == "--private" {
                 quiet = true
+            } else if item == "--install-priors" {
+                guard command == "benchmark", !installPriors else { throw AdaptiveError(help) }
+                installPriors = true
             } else if item == "--token-fingerprint" {
                 guard ["generate", "transcribe"].contains(command), !fingerprint else {
                     throw AdaptiveError(help)
@@ -174,6 +180,36 @@ struct CLI {
         if args.command == "profile" {
             try args.validate(0, ["save"])
             try write(HardwareProfile.current(), file: args.url("save"))
+            return
+        }
+        if args.command == "benchmark" {
+            try args.validate(0, ["model", "mode", "kv", "prompt-len", "decode-steps", "save"])
+            let weightMode: CompactWeightMode
+            switch args.flags["mode"] ?? "q4" {
+            case "q4": weightMode = .quantizedQ4()
+            case "q8": weightMode = .quantizedQ8()
+            case "f16": weightMode = .mappedFP16
+            default: throw AdaptiveError("invalid --mode (expected q4, q8, or f16)")
+            }
+            let kvPrecision: KVStoragePrecision
+            switch args.flags["kv"] ?? "f16" {
+            case "f16": kvPrecision = .float16
+            case "i8": kvPrecision = .int8
+            default: throw AdaptiveError("invalid --kv (expected f16 or i8)")
+            }
+            let promptLen = Int(args.flags["prompt-len"] ?? "32") ?? 32
+            let decodeSteps = Int(args.flags["decode-steps"] ?? "24") ?? 24
+            let report = try await DeviceBenchmarkRunner.run(options: .init(
+                modelURL: args.url("model"),
+                weightMode: weightMode,
+                kvPrecision: kvPrecision,
+                promptTokens: promptLen,
+                decodeSteps: decodeSteps,
+                compareCPUSync: true,
+                includeSyntheticLLMIfNoModel: true,
+                installCalibratedPriors: args.installPriors,
+                persistCalibratedPriors: args.installPriors))
+            try write(report, file: args.url("save"), diagnostic: false)
             return
         }
         guard let first = args.names.first else { throw AdaptiveError(help) }
@@ -365,26 +401,46 @@ struct CLI {
                 2,
                 [
                     "digest", "program-index-digest", "max", "goal", "plan", "route", "report", "learning",
-                    "power-file",
+                    "power-file", "compact",
                 ])
             let maximum = Int(args.flags["max"] ?? "16") ?? 0
             let goal = try args.option("goal", Goal.performance)
+            let compactMode: CompactWeightMode?
+            switch args.flags["compact"] {
+            case nil: compactMode = nil
+            case "q4": compactMode = .quantizedQ4()
+            case "q8": compactMode = .quantizedQ8()
+            case "f16": compactMode = .mappedFP16
+            default: throw AdaptiveError("invalid --compact mode (expected q4, q8, or f16)")
+            }
             let settings = LoadOptions(
                 digest: digest, programIndexDigest: args.flags["program-index-digest"], plan: args.url("plan"),
                 plans: plans,
                 mode: args.flags["route"].map { .fixed($0) } ?? .dynamic,
-                learning: try args.learning(), calibrationPower: try args.power())
+                learning: try args.learning(), calibrationPower: try args.power(),
+                preferCompactText: compactMode != nil,
+                compactWeightMode: compactMode ?? .quantizedQ4())
             let opened = ContinuousClock.now
             let handle = try await Adaptive.load(model: root, goal: goal, options: settings)
-            guard case .text(let engine) = handle else { throw AdaptiveError("expected text model") }
             let start = ContinuousClock.now
-            let tokens = try engine.model.model.tokenize(args.names[1])
+            let tokens: [Int]
+            let modelID: String
+            switch handle {
+            case .text(let engine):
+                tokens = try engine.model.model.tokenize(args.names[1])
+                modelID = engine.model.identity.model
+            case .compactText(let engine):
+                tokens = try engine.model.model.tokenize(args.names[1])
+                modelID = engine.model.identity.model
+            default:
+                throw AdaptiveError("expected text model")
+            }
             let item = try await handle.generate(Prompt(tokens, maximum: maximum))
             let elapsed = milliseconds(.now - start)
             if !args.quiet { print(item.output.text) }
             try write(
                 Performance(
-                    model: engine.model.identity.model, route: item.receipt.decision.route,
+                    model: modelID, route: item.receipt.decision.route,
                     receipt: item.receipt, loadMS: milliseconds(start - opened), requestMS: elapsed,
                     tokens: item.output.tokens.count, featuresMS: nil, encoderMS: nil,
                     prefillMS: item.output.prefillMS, decodeMS: item.output.decodeMS.reduce(0, +),

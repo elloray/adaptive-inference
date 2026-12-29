@@ -286,9 +286,196 @@ public final class Metal4MPPExecutor: Sendable {
     }
 
     @inline(__always)
-    private static func clampHalf(_ x: Float) -> Float16 {
+    static func clampHalf(_ x: Float) -> Float16 {
         let limit = Float(Float16.greatestFiniteMagnitude)
         return Float16(min(limit, max(-limit, x)))
+    }
+
+    /// Encodes a single FP16-activation projection directly onto a caller-owned
+    /// `MTLCommandBuffer` without committing or reading back to CPU. Uses Metal 4
+    /// `mpp::tensor_ops::matmul2d` for multi-row FP16 projections and vectorized
+    /// multi-row SIMD GEMV for single/few-token decode or Q4/Q8 weights.
+    func encodeProjection(
+        on command: any MTLCommandBuffer,
+        input: any MTLBuffer,
+        inputOffset: Int = 0,
+        rows m: Int,
+        target: BatchTarget,
+        output: any MTLBuffer,
+        outputOffset: Int = 0,
+        inFlight: inout [PooledMetalBuffer]
+    ) throws {
+        let k = target.columns, n = target.rows
+        try require(m > 0 && k > 0 && n > 0, "empty GPU-resident projection shape")
+        let inElems = try product([m, k])
+        let outElems = try product([m, n])
+        let wElems = try product([n, k])
+        try require(max(inElems, outElems, wElems) <= Int(UInt32.max), "GPU-resident projection index overflow")
+        let inBytes = try product([inElems, 2])
+        let outBytes = try product([outElems, 2])
+        try require(
+            inputOffset >= 0 && inputOffset.isMultiple(of: 2) && inputOffset + inBytes <= input.length
+                && outputOffset >= 0 && outputOffset.isMultiple(of: 2) && outputOffset + outBytes <= output.length,
+            "GPU-resident projection buffer out of bounds")
+
+        var useMPPFP16 = false
+        var dummyBiasPool: PooledMetalBuffer?
+        if case .fp16(let weightBuffer, let weightOffset, _, _) = target {
+            let wBytes = try product([wElems, 2])
+            try require(
+                weightOffset >= 0 && weightOffset.isMultiple(of: 2)
+                    && weightOffset + wBytes <= weightBuffer.length,
+                "GPU-resident FP16 weight buffer out of bounds")
+            if m >= 8, let pipeline = matmulF16Pipeline,
+                pipeline.maxTotalThreadsPerThreadgroup >= pipeline.threadExecutionWidth * 4
+            {
+                useMPPFP16 = true
+                let biasPool = try metal.acquirePooledBuffer(bytes: 2)
+                biasPool.buffer.contents().storeBytes(of: Float16(0), as: Float16.self)
+                dummyBiasPool = biasPool
+                inFlight.append(biasPool)
+            }
+        }
+
+        guard let encoder = command.makeComputeCommandEncoder() else {
+            throw AdaptiveError("no GPU-resident projection encoder")
+        }
+        defer { encoder.endEncoding() }
+
+        switch target {
+        case .fp16(let weightBuffer, let weightOffset, _, _):
+            if useMPPFP16, let pipeline = matmulF16Pipeline, let biasPool = dummyBiasPool {
+                var spec = SIMD4<UInt32>(UInt32(m), UInt32(n), UInt32(k), 0)
+                var hasBias: UInt32 = 0
+                encoder.setComputePipelineState(pipeline)
+                encoder.setBuffer(input, offset: inputOffset, index: 0)
+                encoder.setBuffer(weightBuffer, offset: weightOffset, index: 1)
+                encoder.setBuffer(output, offset: outputOffset, index: 2)
+                encoder.setBuffer(biasPool.buffer, offset: 0, index: 3)
+                encoder.setBytes(&spec, length: 16, index: 4)
+                encoder.setBytes(&hasBias, length: 4, index: 5)
+                let simdWidth = pipeline.threadExecutionWidth
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (n + 31) / 32, height: (m + 63) / 64, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: simdWidth * 4, height: 1, depth: 1))
+            } else {
+                let simdWidth = gemvF16Pipeline.threadExecutionWidth
+                let simdGroups = min(4, max(1, gemvF16Pipeline.maxTotalThreadsPerThreadgroup / max(1, simdWidth)))
+                var spec = SIMD4<UInt32>(UInt32(k), UInt32(n), UInt32(simdGroups), UInt32(m))
+                encoder.setComputePipelineState(gemvF16Pipeline)
+                encoder.setBuffer(input, offset: inputOffset, index: 0)
+                encoder.setBuffer(weightBuffer, offset: weightOffset, index: 1)
+                encoder.setBuffer(output, offset: outputOffset, index: 2)
+                encoder.setBytes(&spec, length: 16, index: 3)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: (n + simdGroups - 1) / simdGroups, height: m, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: simdWidth * simdGroups, height: 1, depth: 1))
+            }
+        case .packed(let weights):
+            let pipeline = weights.bits == 4 ? gemvQ4F16Pipeline : gemvQ8F16Pipeline
+            let simdWidth = pipeline.threadExecutionWidth
+            let simdGroups = min(4, max(1, pipeline.maxTotalThreadsPerThreadgroup / max(1, simdWidth)))
+            var spec = SIMD4<UInt32>(UInt32(k), UInt32(n), UInt32(weights.groupSize), UInt32(simdGroups))
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(input, offset: inputOffset, index: 0)
+            encoder.setBuffer(weights.bytesBuffer, offset: 0, index: 1)
+            encoder.setBuffer(weights.scalesBuffer, offset: 0, index: 2)
+            encoder.setBuffer(output, offset: outputOffset, index: 3)
+            encoder.setBytes(&spec, length: 16, index: 4)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (n + simdGroups - 1) / simdGroups, height: m, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: simdWidth * simdGroups, height: 1, depth: 1))
+        }
+    }
+
+    /// Encodes `lm_head` vocabulary projection + parallel device-side argmax directly
+    /// onto a caller-owned `MTLCommandBuffer` reading an FP16 hidden row already on GPU.
+    func encodeLMHeadArgmax(
+        on command: any MTLCommandBuffer,
+        hidden: any MTLBuffer,
+        hiddenOffset: Int = 0,
+        target: BatchTarget,
+        outVal: any MTLBuffer,
+        outId: any MTLBuffer,
+        inFlight: inout [PooledMetalBuffer]
+    ) throws {
+        let width = target.columns, vocabSize = target.rows
+        try require(width > 0 && vocabSize > 0, "empty GPU-resident lm_head shape")
+        let weightElems = try product([vocabSize, width])
+        try require(weightElems <= Int(UInt32.max), "GPU-resident lm_head index overflow")
+        let inBytes = try product([width, 2])
+        try require(
+            hiddenOffset >= 0 && hiddenOffset.isMultiple(of: 2) && hiddenOffset + inBytes <= hidden.length
+                && outVal.length >= 4 && outId.length >= 4,
+            "GPU-resident lm_head buffer out of bounds")
+
+        let pipeline: any MTLComputePipelineState
+        switch target {
+        case .fp16(let weightBuffer, let weightOffset, _, _):
+            let wBytes = try product([weightElems, 2])
+            try require(
+                weightOffset >= 0 && weightOffset.isMultiple(of: 2)
+                    && weightOffset + wBytes <= weightBuffer.length,
+                "GPU-resident FP16 lm_head buffer out of bounds")
+            pipeline = lmHeadArgmaxF16Pipeline
+        case .packed(let weights):
+            try require(weights.bits == 4 || weights.bits == 8, "unsupported quantized lm_head bits")
+            pipeline = weights.bits == 4 ? lmHeadArgmaxQ4Pipeline : lmHeadArgmaxQ8Pipeline
+        }
+
+        let w1 = pipeline.threadExecutionWidth
+        let simdGroups = min(4, max(1, pipeline.maxTotalThreadsPerThreadgroup / max(1, w1)))
+        let groups = (vocabSize + simdGroups - 1) / simdGroups
+        let partialVals = try metal.acquirePooledBuffer(bytes: max(4, groups * 4))
+        let partialIds = try metal.acquirePooledBuffer(bytes: max(4, groups * 4))
+        inFlight.append(partialVals)
+        inFlight.append(partialIds)
+
+        do {
+            guard let enc1 = command.makeComputeCommandEncoder() else {
+                throw AdaptiveError("no GPU-resident lm_head encoder")
+            }
+            defer { enc1.endEncoding() }
+            enc1.setComputePipelineState(pipeline)
+            switch target {
+            case .fp16(let weightBuffer, let weightOffset, _, _):
+                var spec = SIMD4<UInt32>(UInt32(width), UInt32(vocabSize), UInt32(groups), UInt32(simdGroups))
+                enc1.setBuffer(hidden, offset: hiddenOffset, index: 0)
+                enc1.setBuffer(weightBuffer, offset: weightOffset, index: 1)
+                enc1.setBuffer(partialVals.buffer, offset: 0, index: 2)
+                enc1.setBuffer(partialIds.buffer, offset: 0, index: 3)
+                enc1.setBytes(&spec, length: 16, index: 4)
+            case .packed(let weights):
+                var spec = SIMD4<UInt32>(UInt32(width), UInt32(vocabSize), UInt32(weights.groupSize), UInt32(simdGroups))
+                enc1.setBuffer(hidden, offset: hiddenOffset, index: 0)
+                enc1.setBuffer(weights.bytesBuffer, offset: 0, index: 1)
+                enc1.setBuffer(weights.scalesBuffer, offset: 0, index: 2)
+                enc1.setBuffer(partialVals.buffer, offset: 0, index: 3)
+                enc1.setBuffer(partialIds.buffer, offset: 0, index: 4)
+                enc1.setBytes(&spec, length: 16, index: 5)
+            }
+            enc1.dispatchThreadgroups(
+                MTLSize(width: groups, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: w1 * simdGroups, height: 1, depth: 1))
+        }
+
+        do {
+            guard let enc2 = command.makeComputeCommandEncoder() else {
+                throw AdaptiveError("no GPU-resident argmax reduce encoder")
+            }
+            defer { enc2.endEncoding() }
+            var count = UInt32(groups)
+            enc2.setComputePipelineState(argmaxReducePipeline)
+            enc2.setBuffer(partialVals.buffer, offset: 0, index: 0)
+            enc2.setBuffer(partialIds.buffer, offset: 0, index: 1)
+            enc2.setBuffer(outVal, offset: 0, index: 2)
+            enc2.setBuffer(outId, offset: 0, index: 3)
+            enc2.setBytes(&count, length: 4, index: 4)
+            let w2 = argmaxReducePipeline.threadExecutionWidth
+            enc2.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: w2, height: 1, depth: 1))
+        }
     }
 
     enum BatchTarget {
@@ -830,8 +1017,8 @@ public final class Metal4MPPExecutor: Sendable {
         }
 
         kernel void adaptive_mpp_matmul_f16_nt(
-            device const half *aPtr [[buffer(0)]],
-            device const half *bPtr [[buffer(1)]],
+            device half *aPtr [[buffer(0)]],
+            device half *bPtr [[buffer(1)]],
             device half *cPtr [[buffer(2)]],
             device const half *biasPtr [[buffer(3)]],
             constant uint4 &spec [[buffer(4)]],
@@ -844,12 +1031,11 @@ public final class Metal4MPPExecutor: Sendable {
             uint act = spec.w;
 
             // Row-major [M, K] -> extents(K, M); row-major B[N, K] (NT) -> extents(K, N).
-            auto A = tensor<device const half, dextents<int32_t, 2>, tensor_inline>(
+            // Metal 4 MPP cooperative tensor requires non-const element types in `tensor<>`.
+            auto A = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
                 aPtr, dextents<int32_t, 2>(K, M));
-            auto B = tensor<device const half, dextents<int32_t, 2>, tensor_inline>(
+            auto B = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
                 bPtr, dextents<int32_t, 2>(K, N));
-            auto C = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-                cPtr, dextents<int32_t, 2>(N, M));
 
             constexpr auto desc = matmul2d_descriptor(
                 64, 32, static_cast<int>(dynamic_extent), false, true, false);
@@ -859,7 +1045,6 @@ public final class Metal4MPPExecutor: Sendable {
             int32_t col0 = int32_t(tgid.x) * 32;
             auto mA = A.slice(0, row0);
             auto mB = B.slice(0, col0);
-            auto mC = C.slice(col0, row0);
 
             auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
             #pragma clang loop unroll(full)
@@ -868,26 +1053,25 @@ public final class Metal4MPPExecutor: Sendable {
             }
             op.run(mA, mB, cT);
 
-            if (hasBias != 0u || act != 0u) {
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-                    if (cT.is_valid_element(i)) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    int32_t col = col0 + int32_t(idx[0]);
+                    int32_t row = row0 + int32_t(idx[1]);
+                    if (row < M && col < N) {
                         float v = cT[i];
-                        if (hasBias != 0u) {
-                            auto idx = cT.get_multidimensional_index(i);
-                            int32_t col = col0 + int32_t(idx[0]);
-                            if (col < N) v += float(biasPtr[col]);
-                        }
-                        cT[i] = apply_act(v, act);
+                        if (hasBias != 0u) v += float(biasPtr[col]);
+                        if (act != 0u) v = apply_act(v, act);
+                        cPtr[row * N + col] = half(clamp(v, -65504.0f, 65504.0f));
                     }
                 }
             }
-            cT.store(mC);
         }
 
         kernel void adaptive_mpp_matmul_f32_nt(
-            device const float *aPtr [[buffer(0)]],
-            device const float *bPtr [[buffer(1)]],
+            device float *aPtr [[buffer(0)]],
+            device float *bPtr [[buffer(1)]],
             device float *cPtr [[buffer(2)]],
             constant uint4 &spec [[buffer(3)]],
             uint2 tgid [[threadgroup_position_in_grid]])
@@ -896,9 +1080,9 @@ public final class Metal4MPPExecutor: Sendable {
             int32_t N = int32_t(spec.y);
             int32_t K = int32_t(spec.z);
 
-            auto A = tensor<device const float, dextents<int32_t, 2>, tensor_inline>(
+            auto A = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
                 aPtr, dextents<int32_t, 2>(K, M));
-            auto B = tensor<device const float, dextents<int32_t, 2>, tensor_inline>(
+            auto B = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
                 bPtr, dextents<int32_t, 2>(K, N));
             auto C = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
                 cPtr, dextents<int32_t, 2>(N, M));
@@ -946,11 +1130,24 @@ public final class Metal4MPPExecutor: Sendable {
             uint xBase = row * K;
             uint wBase = outCol * K;
             float acc = 0.0f;
-            for (uint j = lane; j < K; j += lanes) {
-                acc = fma(float(x[xBase + j]), float(w[wBase + j]), acc);
+            if ((K & 3u) == 0u) {
+                uint K4 = K >> 2u;
+                device const half4 *x4 = (device const half4 *)(x + xBase);
+                device const half4 *w4 = (device const half4 *)(w + wBase);
+                for (uint j = lane; j < K4; j += lanes) {
+                    acc += dot(float4(x4[j]), float4(w4[j]));
+                }
+            } else {
+                for (uint j = lane; j < K; j += lanes) {
+                    acc = fma(float(x[xBase + j]), float(w[wBase + j]), acc);
+                }
             }
             acc = simd_sum(acc);
             if (lane == 0u) y[row * N + outCol] = half(acc);
+        }
+
+        inline int unpack_s4(uint nib) {
+            return (int(nib) << 28) >> 28;
         }
 
         kernel void adaptive_gemv_q4_f16(
@@ -974,19 +1171,38 @@ public final class Metal4MPPExecutor: Sendable {
             uint sBase = outCol * groups;
 
             float acc = 0.0f;
-            for (uint j = lane * 2u; j < K; j += lanes * 2u) {
-                uint idx0 = wBase + j;
-                uint byteIdx0 = idx0 >> 1u;
-                uchar packed0 = q[byteIdx0];
-                uint nib0 = (packed0 >> (4u * (idx0 & 1u))) & 15u;
-                int v0 = nib0 > 7u ? int(nib0) - 16 : int(nib0);
-                acc = fma(float(x[xBase + j]) * float(v0), scales[sBase + j / groupSize], acc);
-                if (j + 1u < K) {
-                    uint idx1 = idx0 + 1u;
-                    uchar packed1 = (idx0 & 1u) == 0u ? packed0 : q[idx1 >> 1u];
-                    uint nib1 = (packed1 >> (4u * (idx1 & 1u))) & 15u;
-                    int v1 = nib1 > 7u ? int(nib1) - 16 : int(nib1);
-                    acc = fma(float(x[xBase + j + 1u]) * float(v1), scales[sBase + (j + 1u) / groupSize], acc);
+            if ((K & 7u) == 0u && (groupSize & 7u) == 0u && popcount(groupSize) == 1u) {
+                device const half4 *x4 = (device const half4 *)(x + xBase);
+                device const uchar4 *q4 = (device const uchar4 *)(q + (wBase >> 1u));
+                uint shift = ctz(groupSize >> 3u);
+                uint total8 = K >> 3u;
+                for (uint b = lane; b < total8; b += lanes) {
+                    uchar4 p = q4[b];
+                    float4 v0 = float4(
+                        float(unpack_s4(p.x & 15u)), float(unpack_s4(p.x >> 4u)),
+                        float(unpack_s4(p.y & 15u)), float(unpack_s4(p.y >> 4u)));
+                    float4 v1 = float4(
+                        float(unpack_s4(p.z & 15u)), float(unpack_s4(p.z >> 4u)),
+                        float(unpack_s4(p.w & 15u)), float(unpack_s4(p.w >> 4u)));
+                    uint xIdx = b << 1u;
+                    float prod = dot(float4(x4[xIdx]), v0) + dot(float4(x4[xIdx + 1u]), v1);
+                    acc = fma(prod, scales[sBase + (b >> shift)], acc);
+                }
+            } else {
+                for (uint j = lane * 2u; j < K; j += lanes * 2u) {
+                    uint idx0 = wBase + j;
+                    uint byteIdx0 = idx0 >> 1u;
+                    uchar packed0 = q[byteIdx0];
+                    uint nib0 = (packed0 >> (4u * (idx0 & 1u))) & 15u;
+                    int v0 = unpack_s4(nib0);
+                    acc = fma(float(x[xBase + j]) * float(v0), scales[sBase + j / groupSize], acc);
+                    if (j + 1u < K) {
+                        uint idx1 = idx0 + 1u;
+                        uchar packed1 = (idx0 & 1u) == 0u ? packed0 : q[idx1 >> 1u];
+                        uint nib1 = (packed1 >> (4u * (idx1 & 1u))) & 15u;
+                        int v1 = unpack_s4(nib1);
+                        acc = fma(float(x[xBase + j + 1u]) * float(v1), scales[sBase + (j + 1u) / groupSize], acc);
+                    }
                 }
             }
             acc = simd_sum(acc);
@@ -1014,8 +1230,18 @@ public final class Metal4MPPExecutor: Sendable {
             uint sBase = outCol * groups;
 
             float acc = 0.0f;
-            for (uint j = lane; j < K; j += lanes) {
-                acc = fma(float(x[xBase + j]) * float(q[wBase + j]), scales[sBase + j / groupSize], acc);
+            if ((K & 3u) == 0u && (groupSize & 3u) == 0u && popcount(groupSize) == 1u) {
+                device const half4 *x4 = (device const half4 *)(x + xBase);
+                device const char4 *q4 = (device const char4 *)(q + wBase);
+                uint shift = ctz(groupSize >> 2u);
+                uint total4 = K >> 2u;
+                for (uint b = lane; b < total4; b += lanes) {
+                    acc = fma(dot(float4(x4[b]), float4(q4[b])), scales[sBase + (b >> shift)], acc);
+                }
+            } else {
+                for (uint j = lane; j < K; j += lanes) {
+                    acc = fma(float(x[xBase + j]) * float(q[wBase + j]), scales[sBase + j / groupSize], acc);
+                }
             }
             acc = simd_sum(acc);
             if (lane == 0u) y[row * N + outCol] = half(acc);

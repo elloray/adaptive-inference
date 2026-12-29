@@ -78,6 +78,9 @@ public struct ColdStartEstimate: Codable, Sendable {
     public internal(set) var expertCandidates: [Candidate]?
     /// Feasible joint routes. Absent outside the automatic comparison budget.
     public internal(set) var encoderDecoderCandidates: [Candidate]?
+    /// Globally optimal `O(N * D^2)` coarse heterogeneous placement computed from
+    /// Apple Silicon Roofline priors when available for visible tensor graphs.
+    public internal(set) var dpCoarsePlan: TensorGraph.CoarsePlacementPlan?
 }
 
 struct ColdLayout {
@@ -128,21 +131,24 @@ struct ColdCosts: Sendable {
 
         func price(
             hardware: HardwareProfile, resources: Resources, warm: Bool, residentBlocks: Set<String>, uses: Int,
-            policy: AdaptationPolicy = .defaultForCurrentPlatform
+            policy: AdaptationPolicy = .defaultForCurrentPlatform, isBaseline: Bool = false
         ) -> Candidate? {
             guard peak <= resources.available else { return nil }
             if metal || ane {
                 let mobile = policy == .mobileAdaptive
                 let thermalTier = ThermalTier(rawThermal: resources.thermal)
-                let powerOK = mobile || (resources.powerSource == hardware.powerSource && resources.lowPower == hardware.lowPower)
+                let powerOK = isBaseline || mobile
+                    || (resources.powerSource == hardware.powerSource && resources.lowPower == hardware.lowPower)
                 let thermalOK: Bool
-                if mobile {
+                if isBaseline {
+                    thermalOK = true
+                } else if mobile {
                     // On mobile, preserve ANE candidates under `.serious`/`.critical` thermal load.
                     thermalOK = thermalTier.avoidsSustainedGPU ? (ane && !metal) : true
                 } else {
                     thermalOK = resources.thermal < 2 && !resources.lowPower
                 }
-                guard resources.pressure == 1, thermalOK, powerOK,
+                guard (isBaseline || resources.pressure == 1), thermalOK, powerOK,
                     !ane || hardware.neuralEngines > 0
                 else { return nil }
                 if metal {
@@ -401,7 +407,8 @@ struct ColdCosts: Sendable {
         let choices = bills.compactMap { bill in
             excluding.contains(bill.route) ? nil : bill.price(
                 hardware: hardware, resources: resources, warm: resident.contains(bill.route),
-                residentBlocks: residentBlocks, uses: expectedUses, policy: policy)
+                residentBlocks: residentBlocks, uses: expectedUses, policy: policy,
+                isBaseline: bill.route == baseline)
         }
         guard let host = choices.first(where: { $0.route == baseline }) else {
             throw AdmissionFailure.insufficientMemory

@@ -24,6 +24,12 @@ public struct LoadOptions: Sendable {
     public var adaptationPolicy: AdaptationPolicy
     /// Calibration timing window preset (default `.mobileMicroProbe` on iOS 27+).
     public var calibrationPreset: CalibrationPreset
+    /// Opens dense LLM packages via zero-FP32-bloat `CompactDenseDecoder` +
+    /// single-command-buffer GPU-resident pipeline (`CompactTextWorkload`).
+    /// Defaults to `true` on iOS 27+ (iPhone 18 Pro+ / iPad) and `false` on macOS.
+    public var preferCompactText: Bool
+    /// Weight storage mode when `preferCompactText` is enabled (default `.quantizedQ4()`).
+    public var compactWeightMode: CompactWeightMode
 
     public init(
         digest: String? = nil, programIndexDigest: String? = nil, programStore: ProgramStore? = nil,
@@ -34,7 +40,9 @@ public struct LoadOptions: Sendable {
         sharedPower: Calibrator.Meter? = nil, programProbes: ProgramProbes? = nil,
         coreAIComponent: CoreAIComponent? = nil,
         adaptationPolicy: AdaptationPolicy = .defaultForCurrentPlatform,
-        calibrationPreset: CalibrationPreset = .defaultForCurrentPlatform
+        calibrationPreset: CalibrationPreset = .defaultForCurrentPlatform,
+        preferCompactText: Bool? = nil,
+        compactWeightMode: CompactWeightMode = .quantizedQ4()
     ) {
         self.digest = digest
         self.programIndexDigest = programIndexDigest
@@ -53,6 +61,12 @@ public struct LoadOptions: Sendable {
         self.sharedPower = sharedPower
         self.adaptationPolicy = adaptationPolicy
         self.calibrationPreset = calibrationPreset
+        #if os(iOS)
+        self.preferCompactText = preferCompactText ?? true
+        #else
+        self.preferCompactText = preferCompactText ?? false
+        #endif
+        self.compactWeightMode = compactWeightMode
     }
 }
 
@@ -274,6 +288,7 @@ public struct CoreWorkload: Workload {
 public enum ModelHandle: Sendable {
     case speech(Engine<SpeechWorkload>)
     case text(Engine<TextWorkload>)
+    case compactText(Engine<CompactTextWorkload>)
     case graph(Engine<CoreWorkload>)
     case coreML(Engine<CoreMLWorkload>)
     case family(Engine<FamilyWorkload>)
@@ -288,6 +303,7 @@ public enum ModelHandle: Sendable {
         case .editable(let engine): return await engine.powerFeedback()
         case .encoderDecoder(let engine): return await engine.powerFeedback()
         case .text(let engine): return await engine.powerFeedback()
+        case .compactText(let engine): return await engine.powerFeedback()
         case .speech(let engine): return await engine.powerFeedback()
         }
     }
@@ -298,8 +314,22 @@ public enum ModelHandle: Sendable {
     }
 
     public func generate(_ prompt: Prompt, goal: Goal? = nil) async throws -> Inference<Generation> {
-        guard case .text(let engine) = self else { throw AdaptiveError("this model has no token input") }
-        return try await engine.run(prompt, goal: goal)
+        switch self {
+        case .text(let engine): return try await engine.run(prompt, goal: goal)
+        case .compactText(let engine): return try await engine.run(prompt, goal: goal)
+        default: throw AdaptiveError("this model has no token input")
+        }
+    }
+
+    /// Opens an interactive GPU-resident KV-cached session when the handle wraps
+    /// a `CompactTextWorkload`.
+    public func compactSession(
+        precision: KVStoragePrecision = .float16, gpuResident: Bool = true
+    ) throws -> CompactTextSession {
+        guard case .compactText(let engine) = self else {
+            throw AdaptiveError("expected a compact text model handle")
+        }
+        return try engine.model.model.session(precision: precision, gpuResident: gpuResident)
     }
 
     public func call(_ function: FunctionInput, goal: Goal? = nil) async throws -> Inference<[String: NDArray]>
@@ -401,6 +431,15 @@ extension Adaptive {
         }
         if files.fileExists(atPath: root.appending(path: "config.json").path) {
             try require(options.preference == nil, "select a registered text route")
+            if options.preferCompactText {
+                let model = try openCompactText(at: root, options: options)
+                let setup = try await options.enroll(
+                    root, identity: model.identity, baseline: model.baseline, mode: options.mode
+                ) { try await tune(model, samples: $0, power: options.enrollmentPower, preset: options.calibrationPreset) }
+                return try .compactText(
+                    setup.start(
+                        model, goal: goal, mode: options.mode, options: options, sample: LearningSample.text))
+            }
             let model = try await openText(at: root, options: options)
             let setup = try await options.enroll(
                 root, identity: model.identity, baseline: model.baseline, mode: options.mode

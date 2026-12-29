@@ -101,12 +101,19 @@ public extension ModelHandle {
     func estimateGenerationPlacement(
         promptTokens: Int, maximum: Int, expectedUses: Int = 1, resources: Resources = .current()
     ) async throws -> ColdStartEstimate {
-        guard case .text(let engine) = self, maximum > 0 else {
-            throw AdaptiveError("expected a text decoder and a positive generation limit")
-        }
+        try require(maximum > 0, "expected a positive generation limit")
         let request = RequestClass("generation", shape: [promptTokens], expectedSteps: maximum - 1)
-        let snapshot = try await engine.model.coldSnapshot(
-            request, scope: .request, resources: resources, cached: nil)
-        return try snapshot.rank(resources: resources, uses: expectedUses)
+        switch self {
+        case .text(let engine):
+            let snapshot = try await engine.model.coldSnapshot(
+                request, scope: .request, resources: resources, cached: nil)
+            return try snapshot.rank(resources: resources, uses: expectedUses)
+        case .compactText(let engine):
+            let snapshot = try await engine.model.coldSnapshot(
+                request, scope: .request, resources: resources, cached: nil)
+            return try snapshot.rank(resources: resources, uses: expectedUses)
+        default:
+            throw AdaptiveError("expected a text decoder")
+        }
     }
 }

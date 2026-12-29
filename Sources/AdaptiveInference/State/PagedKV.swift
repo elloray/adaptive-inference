@@ -158,6 +158,53 @@ public final class PagedKV: Sendable {
         }
     }
 
+    /// Exports retained single-lane KV rows (`[retainedRows * kvWidth]` FP32 each)
+    /// for cross-device KV handoff (e.g., ANE prefill -> GPU decode).
+    public func exportKV() throws -> (keys: [Float], values: [Float], rows: Int) {
+        let g = attention
+        let span = retained
+        return try state.withLock { live in
+            try require(live.valid && (live.batch <= 1 || live.length == 0), "KV export requires single-lane session")
+            let retainedRows = min(live.length, span)
+            guard retainedRows > 0 else { return ([], [], 0) }
+            let count = try product([retainedRows, g.kvWidth])
+            var outK = [Float](repeating: 0, count: count)
+            var outV = [Float](repeating: 0, count: count)
+            let first = live.length - retainedRows
+            for i in 0..<retainedRows {
+                let slot = (first + i) % span
+                let p = slot / pageSize
+                let rowIndex = slot % pageSize
+                let src = rowIndex * g.kvWidth
+                let dst = i * g.kvWidth
+                switch precision {
+                case .float32:
+                    for j in 0..<g.kvWidth {
+                        outK[dst + j] = live.pages[p].keysF32[src + j]
+                        outV[dst + j] = live.pages[p].valuesF32[src + j]
+                    }
+                case .float16:
+                    for j in 0..<g.kvWidth {
+                        outK[dst + j] = Float(live.pages[p].keysF16[src + j])
+                        outV[dst + j] = Float(live.pages[p].valuesF16[src + j])
+                    }
+                case .int8:
+                    for h in 0..<g.kvHeads {
+                        let scaleIdx = rowIndex * g.kvHeads + h
+                        let ks = live.pages[p].keyScales[scaleIdx]
+                        let vs = live.pages[p].valueScales[scaleIdx]
+                        let hOff = h * g.width
+                        for d in 0..<g.width {
+                            outK[dst + hOff + d] = Float(live.pages[p].keysI8[src + hOff + d]) * ks
+                            outV[dst + hOff + d] = Float(live.pages[p].valuesI8[src + hOff + d]) * vs
+                        }
+                    }
+                }
+            }
+            return (outK, outV, retainedRows)
+        }
+    }
+
     /// A single stream stores physical slots in exactly the Metal ring's
     /// order. Copy the occupied part of each plane, skipping CPU page tails.
     func pack(into staging: any MTLBuffer, offset: Int, position: Int) throws {

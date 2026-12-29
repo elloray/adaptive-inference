@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Physics-based Roofline and relative power priors for Apple Silicon targets.
 /// Explicitly separates A20 Pro (iPhone 18 Pro+: 7-core GPU w/ Neural Accelerators,
@@ -66,7 +67,79 @@ public struct SiliconPriors: Codable, Equatable, Sendable {
         gpuWatts: 9.0,
         aneWatts: 2.5)
 
+    private static let calibratedStore = Mutex<[SiliconCapabilities.DeviceClass: SiliconPriors]>([:])
+
+    /// Installs real-device benchmarked priors for a hardware tier so analytical
+    /// planners (`dpCoarsePlacement`, `ColdCosts`, `StreamCosts`, `HeterogeneousPhaseRouter`)
+    /// immediately use measured silicon numbers instead of static defaults.
+    public static func installCalibrated(
+        _ priors: SiliconPriors, for deviceClass: SiliconCapabilities.DeviceClass = SiliconCapabilities.current().deviceClass
+    ) {
+        calibratedStore.withLock { $0[deviceClass] = priors }
+    }
+
+    public static func calibratedOverride(
+        for deviceClass: SiliconCapabilities.DeviceClass = SiliconCapabilities.current().deviceClass
+    ) -> SiliconPriors? {
+        calibratedStore.withLock { $0[deviceClass] }
+    }
+
+    public static func clearCalibratedOverrides() {
+        calibratedStore.withLock { $0.removeAll() }
+    }
+
+    public static func defaultCalibrationURL() -> URL {
+        #if os(iOS)
+        let base = URL.applicationSupportDirectory
+        #else
+        let base = URL.cachesDirectory
+        #endif
+        return base.appending(path: "AdaptiveInference/calibrated-silicon-priors.json")
+    }
+
+    /// Persists calibrated priors to disk (backup-excluded) and activates them immediately.
+    public static func saveCalibrated(
+        _ priors: SiliconPriors,
+        for deviceClass: SiliconCapabilities.DeviceClass = SiliconCapabilities.current().deviceClass,
+        to url: URL? = nil
+    ) throws {
+        installCalibrated(priors, for: deviceClass)
+        let target = url ?? defaultCalibrationURL()
+        var parent = target.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? parent.setResourceValues(values)
+        var snapshot = calibratedStore.withLock { $0 }
+        snapshot[deviceClass] = priors
+        let encoded = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.key.rawValue, $0.value) })
+        let data = try JSONEncoder().encode(encoded)
+        try data.write(to: target, options: .atomic)
+    }
+
+    /// Loads previously persisted on-device calibrated priors into the live registry.
+    @discardableResult
+    public static func loadCalibrated(from url: URL? = nil) -> Int {
+        let target = url ?? defaultCalibrationURL()
+        guard let data = try? Data(contentsOf: target),
+            let decoded = try? JSONDecoder().decode([String: SiliconPriors].self, from: data)
+        else { return 0 }
+        var loaded = 0
+        calibratedStore.withLock { store in
+            for (raw, priors) in decoded {
+                if let cls = SiliconCapabilities.DeviceClass(rawValue: raw) {
+                    store[cls] = priors
+                    loaded += 1
+                }
+            }
+        }
+        return loaded
+    }
+
     public static func forCapabilities(_ caps: SiliconCapabilities) -> SiliconPriors {
+        if let calibrated = calibratedStore.withLock({ $0[caps.deviceClass] }) {
+            return calibrated
+        }
         switch caps.deviceClass {
         case .iPhone18ProPlus:
             return .a20Pro

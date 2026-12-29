@@ -18,6 +18,7 @@ struct ColdSnapshot: Sendable {
     let resident: Set<String>
     let blocks: Set<String>
     var alternatives: [ColdStartEstimate.Candidate] = []
+    var dpCoarsePlan: TensorGraph.CoarsePlacementPlan? = nil
 
     func rank(
         resources: Resources, uses: Int, excluding: Set<String> = [],
@@ -27,6 +28,7 @@ struct ColdSnapshot: Sendable {
             resources: resources, resident: resident, expectedUses: uses, excluding: excluding,
             residentBlocks: blocks, policy: policy)
         if !alternatives.isEmpty { result.unqualified = alternatives }
+        if let dpCoarsePlan { result.dpCoarsePlan = dpCoarsePlan }
         return result
     }
 }
@@ -49,7 +51,10 @@ extension TensorGraph: ColdStartSource {
         }
         let costs = try cached ?? ColdCosts(self, request: request)
         let blocks = await residentBlocks(rows: rows)
-        return ColdSnapshot(costs: costs, resident: residentRoutes(readyBlocks: blocks), blocks: blocks)
+        let dpPlan = try? dpCoarsePlacement(rows: rows)
+        return ColdSnapshot(
+            costs: costs, resident: residentRoutes(readyBlocks: blocks), blocks: blocks,
+            dpCoarsePlan: dpPlan)
     }
 }
 

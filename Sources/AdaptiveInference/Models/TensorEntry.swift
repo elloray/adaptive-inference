@@ -54,7 +54,7 @@ public extension ModelHandle {
                 output[String(name.dropFirst(prefix.count))] = value
             }
             return Inference(output: output, receipt: result.receipt)
-        case .speech, .text:
+        case .speech, .text, .compactText:
             throw AdaptiveError("expected a tensor model")
         }
     }
