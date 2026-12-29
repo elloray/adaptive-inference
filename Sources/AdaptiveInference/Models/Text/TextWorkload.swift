@@ -3,9 +3,11 @@ import Foundation
 public struct Prompt: Sendable {
     public let tokens: [Int]
     public let maximum: Int
-    public init(_ tokens: [Int], maximum: Int) {
+    public let sampling: SamplingConfig
+    public init(_ tokens: [Int], maximum: Int, sampling: SamplingConfig = .greedy) {
         self.tokens = tokens
         self.maximum = maximum
+        self.sampling = sampling
     }
 }
 

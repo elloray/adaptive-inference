@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import Metal
 import Synchronization
@@ -350,6 +351,8 @@ public final class PagedKV: Sendable {
 
             var output = [Float](repeating: 0, count: q.elements.count)
             let factor = 1 / sqrtf(Float(g.width))
+            let headLen = vDSP_Length(g.width)
+            var tmpKey = [Float](repeating: 0, count: g.width)
             var tmpValue = [Float](repeating: 0, count: g.width)
             for lane in 0..<batch {
                 for i in 0..<tokens {
@@ -377,10 +380,15 @@ public final class PagedKV: Sendable {
                             case .float16:
                                 for position in first..<(first + count) {
                                     let kv = position * g.kvWidth + channel
-                                    var dot: Float = 0
                                     for d in 0..<g.width {
-                                        dot += q.elements[j + d] * Float(page.keysF16[kv + d])
+                                        tmpKey[d] = Float(page.keysF16[kv + d])
                                         tmpValue[d] = Float(page.valuesF16[kv + d])
+                                    }
+                                    var dot: Float = 0
+                                    q.elements.withUnsafeBufferPointer { qp in
+                                        tmpKey.withUnsafeBufferPointer { kp in
+                                            vDSP_dotpr(qp.baseAddress! + j, 1, kp.baseAddress!, 1, &dot, headLen)
+                                        }
                                     }
                                     let score = dot * factor
                                     try require(score.isFinite, "non-finite attention score")
@@ -391,13 +399,21 @@ public final class PagedKV: Sendable {
                                     let kv = position * g.kvWidth + channel
                                     let scaleIdx = position * g.kvHeads + kvHead
                                     let kScale = page.keyScales[scaleIdx]
-                                    let vScale = page.valueScales[scaleIdx]
-                                    var dot: Float = 0
-                                    for d in 0..<g.width {
-                                        dot += q.elements[j + d] * (Float(page.keysI8[kv + d]) * kScale)
-                                        tmpValue[d] = Float(page.valuesI8[kv + d]) * vScale
+                                    var vScale = page.valueScales[scaleIdx]
+                                    page.keysI8.withUnsafeBufferPointer { kp in
+                                        vDSP_vflt8(kp.baseAddress! + kv, 1, &tmpKey, 1, headLen)
                                     }
-                                    let score = dot * factor
+                                    page.valuesI8.withUnsafeBufferPointer { vp in
+                                        vDSP_vflt8(vp.baseAddress! + kv, 1, &tmpValue, 1, headLen)
+                                    }
+                                    var dot: Float = 0
+                                    q.elements.withUnsafeBufferPointer { qp in
+                                        tmpKey.withUnsafeBufferPointer { kp in
+                                            vDSP_dotpr(qp.baseAddress! + j, 1, kp.baseAddress!, 1, &dot, headLen)
+                                        }
+                                    }
+                                    vDSP_vsmul(tmpValue, 1, &vScale, &tmpValue, 1, headLen)
+                                    let score = dot * kScale * factor
                                     try require(score.isFinite, "non-finite attention score")
                                     partial.add(score, value: tmpValue, at: 0)
                                 }
@@ -428,7 +444,12 @@ public final class PagedKV: Sendable {
                             try accumulateFloat(k.elements, v.elements, first: lane * tokens + skip, count: i + 1 - skip, into: &current)
                             all.merge(current)
                         }
-                        for d in 0..<g.width { output[j + d] = all.weighted[d] / all.sum }
+                        var invSum = 1.0 / all.sum
+                        output.withUnsafeMutableBufferPointer { op in
+                            all.weighted.withUnsafeBufferPointer { wp in
+                                vDSP_vsmul(wp.baseAddress!, 1, &invSum, op.baseAddress! + j, 1, headLen)
+                            }
+                        }
                     }
                 }
             }
@@ -461,9 +482,11 @@ public final class PagedKV: Sendable {
                         for h in 0..<g.kvHeads {
                             let hOff = h * g.width
                             var maxK: Float = 0, maxV: Float = 0
-                            for d in 0..<g.width {
-                                maxK = max(maxK, abs(k.elements[src + hOff + d]))
-                                maxV = max(maxV, abs(v.elements[src + hOff + d]))
+                            k.elements.withUnsafeBufferPointer { kp in
+                                vDSP_maxmgv(kp.baseAddress! + src + hOff, 1, &maxK, headLen)
+                            }
+                            v.elements.withUnsafeBufferPointer { vp in
+                                vDSP_maxmgv(vp.baseAddress! + src + hOff, 1, &maxV, headLen)
                             }
                             let kScale = maxK > 0 ? maxK / 127.0 : 0
                             let vScale = maxV > 0 ? maxV / 127.0 : 0

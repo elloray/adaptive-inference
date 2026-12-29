@@ -77,7 +77,7 @@ public final class MetalLanguageHead: Sendable {
             "invalid resident quantized GPU language head")
         self.vocabSize = residentPackedHead.rows
         self.width = residentPackedHead.columns
-        self.zeroCopyMapped = false
+        self.zeroCopyMapped = residentPackedHead.zeroCopyMapped
         self.finalScale = finalScale
         self.epsilon = epsilon
         self.metal = metal

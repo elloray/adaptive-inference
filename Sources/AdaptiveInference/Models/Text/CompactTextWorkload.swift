@@ -138,9 +138,11 @@ public struct CompactTextWorkload: Workload {
         try await admit(request, route: route, resources: .current())
         switch impl {
         case .gpuResident(let precision):
-            return try await model.generate(input, kvPrecision: precision, budget: budget, gpuResident: true)
+            return try await model.generate(
+                input, sampling: input.sampling, kvPrecision: precision, budget: budget, gpuResident: true)
         case .cpuFallback(let precision):
-            return try await model.generate(input, kvPrecision: precision, budget: budget, gpuResident: false)
+            return try await model.generate(
+                input, sampling: input.sampling, kvPrecision: precision, budget: budget, gpuResident: false)
         case .anePrefillGPUDecode(let precision):
             guard let anePrefill else { throw AdmissionFailure.unavailable }
             let engine = HeterogeneousLLMEngine(

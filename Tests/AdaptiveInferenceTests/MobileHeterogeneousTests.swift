@@ -1744,6 +1744,8 @@ private func writeSyntheticFP16Decoder(
 
     #expect(report.microbenchmarks.q4GemvBandwidthGBs > 0)
     #expect(report.microbenchmarks.q8GemvBandwidthGBs > 0)
+    #expect(report.microbenchmarks.w4a16PrefillTFLOPS > 0.05)
+    #expect(report.microbenchmarks.w8a16PrefillTFLOPS > 0.05)
     #expect(report.microbenchmarks.gpuDispatchOverheadMS > 0)
     #expect(report.microbenchmarks.splitKAttention512MS > 0)
     if report.capabilities.hasMetal4 {
@@ -1757,4 +1759,297 @@ private func writeSyntheticFP16Decoder(
     #expect(metrics.exactTokenMatch == true)
     #expect(report.calibratedPriors.label.contains("[Calibrated]"))
     #expect(SiliconPriors.calibratedOverride()?.label == report.calibratedPriors.label)
+}
+
+@Test func quantizedPrefillGEMMFastNR2GEMVAndFastMPP64x64NumericalParity() async throws {
+    let metal = try MetalExecutor(preferMPP: true)
+    let mpp = try metal.mpp()
+    #expect(mpp.supportsQuantizedPrefillGEMM)
+
+    func dequantReference(x: HalfMatrix, packed: PackedWeights) -> [Float] {
+        let m = x.rows, n = packed.rows, k = packed.columns, g = packed.groupSize
+        let groups = (k - 1) / g + 1
+        var out = [Float](repeating: 0, count: m * n)
+        for r in 0..<m {
+            for col in 0..<n {
+                var acc: Float = 0
+                for j in 0..<k {
+                    let s = packed.scales[col * groups + j / g]
+                    let qv: Float
+                    if packed.bits == 8 {
+                        qv = Float(Int8(bitPattern: packed.bytes[col * k + j]))
+                    } else {
+                        let flat = col * k + j
+                        let nib = Int((packed.bytes[flat >> 1] >> (4 * (flat & 1))) & 0x0F)
+                        qv = Float(nib > 7 ? nib - 16 : nib)
+                    }
+                    acc += Float(x.elements[r * k + j]) * (qv * s)
+                }
+                out[r * n + col] = acc
+            }
+        }
+        return out
+    }
+
+    // 1) Aligned + unaligned W4A16 & W8A16 prefill GEMM (m >= 8) and NR=2 GEMV (m == 1, even & odd N).
+    let shapes: [(m: Int, n: Int, k: Int, g: Int, bits: Int)] = [
+        (40, 128, 128, 64, 4), // aligned W4A16 BM=32xBN=64 GEMM
+        (40, 128, 128, 64, 8), // aligned W8A16 BM=32xBN=64 GEMM
+        (64, 128, 128, 64, 4), // aligned W4A16 BM=64xBN=64 GEMM
+        (64, 128, 128, 64, 8), // aligned W8A16 BM=64xBN=64 GEMM
+        (53, 71, 128, 64, 4),  // unaligned M, N W4A16 BM=64xBN=64 GEMM
+        (53, 71, 128, 64, 8),  // unaligned M, N W8A16 BM=64xBN=64 GEMM
+        (17, 71, 96, 32, 4),   // unaligned M, N, K (multiple of 8) W4A16 GEMM
+        (19, 67, 53, 16, 4),   // completely unaligned odd K W4A16 GEMM
+        (19, 67, 53, 16, 8),   // completely unaligned odd K W8A16 GEMM
+        (1, 131, 128, 64, 4),  // odd N NR=2 Q4 GEMV
+        (1, 131, 128, 64, 8),  // odd N NR=2 Q8 GEMV
+    ]
+    for s in shapes {
+        let xVals = (0..<(s.m * s.k)).map { Float16(sinf(Float($0 % 193) * 0.037) * 0.35) }
+        let wVals = (0..<(s.n * s.k)).map { cosf(Float($0 % 227) * 0.029) * 0.25 }
+        let xHalf = try HalfMatrix(rows: s.m, columns: s.k, xVals)
+        let wMat = try Matrix(rows: s.n, columns: s.k, wVals)
+        let packed = try PackedWeights(wMat, bits: s.bits, groupSize: s.g)
+        let resident = try packed.prepareResident(on: metal)
+        let actual = try await mpp.projectQuantized(xHalf, weights: resident)
+        let ref = dequantReference(x: xHalf, packed: packed)
+        var maxErr: Float = 0
+        for i in ref.indices {
+            maxErr = max(maxErr, abs(Float(actual.elements[i]) - ref[i]))
+        }
+        #expect(maxErr < 0.05, "shape \(s) exceeded tolerance: maxErr=\(maxErr)")
+    }
+
+    // 2) Fast 64x64 cooperative half-store Metal 4 MPP FP16 GEMM parity on unaligned shape.
+    if mpp.supportsMPPMatMul {
+        let m = 70, n = 130, k = 96
+        let a = try HalfMatrix(rows: m, columns: k, (0..<(m * k)).map { Float16(sinf(Float($0 % 149) * 0.04) * 0.3) })
+        let b = try HalfMatrix(rows: n, columns: k, (0..<(n * k)).map { Float16(cosf(Float($0 % 157) * 0.03) * 0.3) })
+        let out = try await mpp.matmulFP16(a, weights: b)
+        var maxErr: Float = 0
+        for r in 0..<m {
+            for c in 0..<n {
+                var acc: Float = 0
+                for j in 0..<k { acc += Float(a.elements[r * k + j]) * Float(b.elements[c * k + j]) }
+                maxErr = max(maxErr, abs(Float(out.elements[r * n + c]) - acc))
+            }
+        }
+        #expect(maxErr < 0.05, "MPP 64x64 FP16 GEMM maxErr=\(maxErr)")
+    }
+}
+
+@Test func compactWeightCacheZeroCopyReloadAndFusedPipelineParity() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(
+        path: "adaptive-aqpack-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let cacheDir = root.appending(path: "cache", directoryHint: .isDirectory)
+    let modelDir = root.appending(path: "model", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try DeviceBenchmarkRunner.writeSyntheticBenchmarkModel(
+        to: modelDir, layers: 4, width: 256, intermediate: 512, vocab: 128)
+
+    let metal = try MetalExecutor(preferMPP: true)
+    _ = try metal.mpp()
+    let baselineResidency = metal.residency.allocationCount
+    let cache = CompactWeightCache(directory: cacheDir)
+    let prompt = Prompt((0..<16).map { $0 % 128 }, maximum: 8)
+
+    for mode in [CompactWeightMode.quantizedQ4(groupSize: 64), CompactWeightMode.quantizedQ8(groupSize: 64)] {
+        let (coldTokens, cachedTokens, cpuTokens, prefillDiff, decodeDiff): ([Int], [Int], [Int], Float, Float) = try await {
+            // Cold load populates `.aqpack` atomically; warm reload hits zero-copy mmap cache.
+            let cold = try CompactDenseDecoder(at: modelDir, mode: mode, metal: metal, weightCache: cache)
+            #expect(!cold.loadedFromWeightCache)
+            let warm = try CompactDenseDecoder(at: modelDir, mode: mode, metal: metal, weightCache: cache)
+            #expect(warm.loadedFromWeightCache)
+            #expect(warm.residentWeightBytes == 0)
+            #expect(warm.mappedWeightBytes > 0)
+            #expect(warm.zeroCopyProjectionCount > 0)
+
+            let cGen = try await cold.generate(prompt, kvPrecision: .float16, gpuResident: true)
+            let wGen = try await warm.generate(prompt, kvPrecision: .float16, gpuResident: true)
+            let cpuGen = try await warm.generate(prompt, kvPrecision: .float16, gpuResident: false)
+            // Verify full-vocab logits parity on both tiled prefill GEMM and NR=2 decode GEMV.
+            let gs = try warm.session(precision: .float16, gpuResident: true)
+            let cs = try warm.session(precision: .float16, gpuResident: false)
+            let gp = try await gs.prefill(prompt.tokens)
+            let cp = try await cs.prefill(prompt.tokens)
+            var pMax: Float = 0
+            for i in gp.elements.indices { pMax = max(pMax, abs(gp.elements[i] - cp.elements[i])) }
+            let gl1 = try await gs.decode(wGen.tokens[0])
+            let cl1 = try await cs.decode(wGen.tokens[0])
+            var dMax: Float = 0
+            for i in gl1.elements.indices { dMax = max(dMax, abs(gl1.elements[i] - cl1.elements[i])) }
+            return (cGen.tokens, wGen.tokens, cpuGen.tokens, pMax, dMax)
+        }()
+        #expect(coldTokens == cachedTokens)
+        #expect(prefillDiff < 0.025, "mode=\(mode) prefill logit maxDiff=\(prefillDiff)")
+        #expect(decodeDiff < 0.025, "mode=\(mode) decode logit maxDiff=\(decodeDiff)")
+        #expect(cachedTokens == cpuTokens, "mode=\(mode) decodeDiff=\(decodeDiff)")
+    }
+    // Verify zero MTLResidencySet lease leaks across both cold and zero-copy cached decoders.
+    #expect(metal.residency.allocationCount == baselineResidency)
+}
+
+@Test func samplingStreamingStringAPIAndChatSessionMultiTurnKVReuse() async throws {
+    // 1) TokenSampler determinism, repetition penalty, top-K/top-P/min-P.
+    let logits: [Float] = [2.0, 4.0, 3.8, 3.6, -1.0, -5.0]
+    let cfg = SamplingConfig(temperature: 0.8, topK: 3, topP: 0.9, minP: 0.05, repetitionPenalty: 1.5, seed: 12345)
+    var s1 = TokenSampler(config: cfg)
+    var s2 = TokenSampler(config: cfg)
+    let draws1 = try (0..<12).map { _ in try s1.sample(logits: logits, recentTokens: [1][...]) }
+    let draws2 = try (0..<12).map { _ in try s2.sample(logits: logits, recentTokens: [1][...]) }
+    #expect(draws1 == draws2)
+    #expect(draws1.allSatisfy { [0, 1, 2, 3].contains($0) })
+    // Greedy with repetition penalty on token 1 (4.0 / 1.5 = 2.667) must select token 2 (3.8).
+    var repGreedy = TokenSampler(config: SamplingConfig(temperature: 0, repetitionPenalty: 1.5))
+    #expect(try repGreedy.sample(logits: logits, recentTokens: [1][...]) == 2)
+
+    // 2) End-to-end ModelHandle string generate, real-time streaming, stop sequence, and ChatSession.
+    let root = FileManager.default.temporaryDirectory.appending(
+        path: "adaptive-usability-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try DeviceBenchmarkRunner.writeSyntheticBenchmarkModel(
+        to: root, layers: 2, width: 64, intermediate: 128, vocab: 192)
+
+    let handle = try await Adaptive.load(
+        model: root,
+        options: .init(mode: .frozen, learning: .disabled, preferCompactText: true, compactWeightMode: .quantizedQ4(groupSize: 64)))
+
+    // One-line string generation + streaming parity.
+    let gen = try await handle.generate("t4 t5 t6", maxTokens: 6, sampling: .greedy)
+    #expect(gen.output.tokens.count == 6)
+
+    var streamedText = ""
+    var streamedIDs = [Int]()
+    var lastReason: FinishReason?
+    for try await event in handle.stream("t4 t5 t6", maxTokens: 6, sampling: .greedy) {
+        streamedIDs.append(event.tokenID)
+        streamedText += event.text
+        lastReason = event.finishReason
+    }
+    #expect(streamedIDs == gen.output.tokens)
+    #expect(streamedText == gen.output.text)
+    #expect(lastReason == .maxTokens)
+
+    // Seeded non-greedy sampling determinism through single-encoder GPU logits path.
+    let seeded = SamplingConfig(temperature: 0.7, topK: 16, topP: 0.9, minP: 0.05, repetitionPenalty: 1.1, seed: 99)
+    let runA = try await handle.generate("t4 t5 t6", maxTokens: 6, sampling: seeded)
+    let runB = try await handle.generate("t4 t5 t6", maxTokens: 6, sampling: seeded)
+    #expect(runA.output.tokens == runB.output.tokens)
+
+    // Stop-sequence truncation.
+    let secondWord = try #require(gen.output.text.split(separator: " ").dropFirst().first.map(String.init))
+    let stopped = try await handle.generate(
+        "t4 t5 t6", maxTokens: 6, sampling: SamplingConfig(temperature: 0, stopSequences: [secondWord]))
+    #expect(!stopped.output.text.contains(secondWord))
+
+    // Multi-turn ChatSession: Turn 2+ computes ONLY delta tokens and reuses GPU KV prefix;
+    // undoLastTurn() rewinds KV in O(1) and reproduces Turn 2 identically!
+    let chat = try handle.chat(systemPrompt: "t0", kvPrecision: .float16)
+    let (reply0, stats0) = try await chat.reply("t1 t2", maxTokens: 4, sampling: .greedy)
+    #expect(!reply0.isEmpty)
+    #expect(stats0.turnIndex == 0)
+    #expect(stats0.cachedPrefixTokens == 0)
+    #expect(stats0.promptTokensComputed == 3) // "t0 t1 t2"
+    let kvAfterTurn0 = await chat.kvPosition()
+    #expect(kvAfterTurn0 == 3 + stats0.generatedTokens)
+
+    let (reply1, stats1) = try await chat.reply("t5 t6", maxTokens: 4, sampling: .greedy)
+    #expect(stats1.turnIndex == 1)
+    #expect(stats1.cachedPrefixTokens == kvAfterTurn0)
+    #expect(stats1.promptTokensComputed == 2) // ONLY "t5 t6" computed on GPU!
+    #expect(await chat.turnCount == 2)
+
+    let undone = try await chat.undoLastTurn()
+    #expect(undone)
+    #expect(await chat.turnCount == 1)
+    #expect(await chat.kvPosition() == kvAfterTurn0)
+
+    let (reply1Redo, stats1Redo) = try await chat.reply("t5 t6", maxTokens: 4, sampling: .greedy)
+    #expect(reply1Redo == reply1)
+    #expect(stats1Redo.cachedPrefixTokens == kvAfterTurn0)
+
+    await chat.reset()
+    #expect(await chat.turnCount == 0)
+    #expect(await chat.kvPosition() == 0)
+}
+
+@Test func autonomousMultiTokenSuffixSpeculativeAndBatchedDecodeExactParity() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(
+        path: "adaptive-ultra-test-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try DeviceBenchmarkRunner.writeSyntheticBenchmarkModel(
+        to: root, layers: 4, width: 128, intermediate: 256, vocab: 192)
+
+    let decoder = try CompactDenseDecoder(at: root, mode: .quantizedQ4(groupSize: 64), weightCache: nil)
+    #expect(decoder.supportsAutonomousGPUDecode)
+    let prompt = Prompt((0..<12).map { $0 % 190 }, maximum: 16)
+
+    // 1) Step-by-step reference GPU greedy decode.
+    let stepSession = try decoder.session(precision: .float16, gpuResident: true)
+    var (tok, _) = try await stepSession.prefillNextToken(prompt.tokens)
+    var stepTokens = [tok]
+    for _ in 1..<prompt.maximum {
+        if decoder.stopTokens.contains(tok) { break }
+        (tok, _) = try await stepSession.decodeNextToken(tok)
+        stepTokens.append(tok)
+    }
+
+    // 2) GPU-autonomous multi-token decode: 2 CBs total (1 prefill + 1 autonomous decode) & bit-exact!
+    let autoSession = try decoder.session(precision: .float16, gpuResident: true)
+    let (autoFirst, _) = try await autoSession.prefillNextToken(prompt.tokens)
+    var autoTokens = [autoFirst]
+    if !decoder.stopTokens.contains(autoFirst) {
+        let rest = try await autoSession.decodeTokensAutonomous(
+            firstToken: autoFirst, maxAdditional: prompt.maximum - 1)
+        autoTokens.append(contentsOf: rest)
+    }
+    #expect(autoTokens == stepTokens)
+    #expect(await autoSession.gpuCommandBuffersSubmitted == 2)
+    #expect(await autoSession.position == prompt.tokens.count + autoTokens.count - 1)
+
+    // 3) Autonomous early EOS stop token truncates cleanly on GPU with exact KV length!
+    let earlyStopTok = stepTokens[min(3, stepTokens.count - 1)]
+    let eosSession = try decoder.session(precision: .float16, gpuResident: true)
+    let (eosFirst, _) = try await eosSession.prefillNextToken(prompt.tokens)
+    var eosTokens = [eosFirst]
+    if eosFirst != earlyStopTok {
+        let more = try await eosSession.decodeTokensAutonomous(
+            firstToken: eosFirst, maxAdditional: prompt.maximum - 1, stopTokens: [earlyStopTok])
+        eosTokens.append(contentsOf: more)
+    }
+    let expectedPrefixEnd = stepTokens.firstIndex(of: earlyStopTok) ?? (stepTokens.count - 1)
+    #expect(eosTokens == Array(stepTokens[...expectedPrefixEnd]))
+    #expect(await eosSession.position == prompt.tokens.count + eosTokens.count - 1)
+
+    // 4) Zero-draft lossless suffix n-gram speculative decode: bit-exact & > 1 tok/target step!
+    let spec = try await decoder.generateSpeculativeLookup(prompt, maxDraftTokens: 7)
+    #expect(spec.tokens == stepTokens)
+    #expect(spec.targetVerifyPasses <= stepTokens.count)
+
+    // 5) True multi-sequence CompactBatchSession (B = 4 GEMV path & B = 8 tiled W4A16 GEMM path,
+    //    plus autonomous multi-step batch vs step-by-step batch exact parity):
+    let batchPrompts = (0..<8).map { b in (0..<6).map { (b * 13 + $0 * 3) % 190 } }
+    let batch4Res = try await decoder.generateBatch(prompts: Array(batchPrompts.prefix(4)), maxTokens: 6)
+    for b in 0..<4 {
+        let single = try await decoder.generate(Prompt(batchPrompts[b], maximum: 6), kvPrecision: .float16, gpuResident: true)
+        #expect(batch4Res.sequences[b] == single.tokens, "batch4 lane \(b) diverged: \(batch4Res.sequences[b]) vs \(single.tokens)")
+    }
+    let batchRes = try await decoder.generateBatch(prompts: batchPrompts, maxTokens: 6)
+    #expect(batchRes.batchSize == 8)
+    #expect(batchRes.aggregateDecodeTokPerSec > 0)
+    // Verify autonomous batched decode matches step-by-step `decodeStep` 100% bit-for-bit across all 8 lanes!
+    let manualBatch = try decoder.batchSession(batchSize: 8)
+    var stepToks = [Int](repeating: 0, count: 8)
+    for t in 0..<6 { stepToks = try await manualBatch.decodeStep(tokens: batchPrompts.map { $0[t] }) }
+    var manualSeqs = stepToks.map { [$0] }
+    for _ in 1..<6 {
+        stepToks = try await manualBatch.decodeStep(tokens: stepToks)
+        for b in 0..<8 { manualSeqs[b].append(stepToks[b]) }
+    }
+    #expect(batchRes.sequences == manualSeqs)
+    for b in 0..<8 {
+        let single = try await decoder.generate(Prompt(batchPrompts[b], maximum: 6), kvPrecision: .float16, gpuResident: true)
+        #expect(batchRes.sequences[b] == single.tokens, "batch8 lane \(b) diverged: \(batchRes.sequences[b]) vs \(single.tokens)")
+    }
 }

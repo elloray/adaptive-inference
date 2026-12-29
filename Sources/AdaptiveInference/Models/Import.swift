@@ -321,6 +321,72 @@ public enum ModelHandle: Sendable {
         }
     }
 
+    /// One-line string generation API — automatically tokenizes `prompt` and
+    /// routes through the loaded adaptive engine with optional `SamplingConfig`.
+    public func generate(
+        _ prompt: String, maxTokens: Int = 128, sampling: SamplingConfig = .greedy,
+        goal: Goal? = nil
+    ) async throws -> Inference<Generation> {
+        switch self {
+        case .text(let engine):
+            let ids = try engine.model.model.tokenize(prompt)
+            return try await engine.run(Prompt(ids, maximum: maxTokens, sampling: sampling), goal: goal)
+        case .compactText(let engine):
+            let ids = try engine.model.model.tokenize(prompt)
+            return try await engine.run(Prompt(ids, maximum: maxTokens, sampling: sampling), goal: goal)
+        default:
+            throw AdaptiveError("this model has no token input")
+        }
+    }
+
+    /// Real-time token streaming API (`for try await event in handle.stream("...")`).
+    public func stream(
+        _ prompt: String, maxTokens: Int = 128, sampling: SamplingConfig = .greedy,
+        kvPrecision: KVStoragePrecision = .float16
+    ) -> AsyncThrowingStream<TokenEvent, Error> {
+        switch self {
+        case .compactText(let engine):
+            return engine.model.model.stream(
+                prompt, maxTokens: maxTokens, sampling: sampling, kvPrecision: kvPrecision)
+        case .text(let engine):
+            return AsyncThrowingStream { continuation in
+                let task = Task {
+                    do {
+                        let ids = try engine.model.model.tokenize(prompt)
+                        let result = try await engine.run(Prompt(ids, maximum: maxTokens))
+                        let gen = result.output
+                        let decodeTotal = gen.decodeMS.reduce(0, +)
+                        let tps = !gen.decodeMS.isEmpty && decodeTotal > 0
+                            ? Double(gen.decodeMS.count) / (decodeTotal / 1000.0) : 0.0
+                        continuation.yield(TokenEvent(
+                            tokenID: gen.tokens.last ?? 0, text: gen.text, step: max(0, gen.tokens.count - 1),
+                            elapsedMS: gen.prefillMS + decodeTotal, tokensPerSecond: tps,
+                            finishReason: .maxTokens))
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+        default:
+            return AsyncThrowingStream { $0.finish(throwing: AdaptiveError("this model has no token input")) }
+        }
+    }
+
+    /// Opens a stateful multi-turn `ChatSession` reusing persistent GPU KV across turns.
+    public func chat(
+        systemPrompt: String? = nil,
+        template: ChatTemplate = .auto,
+        kvPrecision: KVStoragePrecision = .float16
+    ) throws -> ChatSession {
+        guard case .compactText(let engine) = self else {
+            throw AdaptiveError("ChatSession requires a compact text model handle (pass preferCompactText: true)")
+        }
+        return try engine.model.model.chat(
+            systemPrompt: systemPrompt, template: template, kvPrecision: kvPrecision)
+    }
+
     /// Opens an interactive GPU-resident KV-cached session when the handle wraps
     /// a `CompactTextWorkload`.
     public func compactSession(

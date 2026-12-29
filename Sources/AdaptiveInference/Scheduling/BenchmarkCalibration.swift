@@ -9,6 +9,8 @@ public struct DeviceBenchmarkReport: Codable, Sendable {
         public let metal4MPPAvailable: Bool
         public let targetsGPUNeuralAccelerators: Bool
         public let fp16MatmulTFLOPS: Double
+        public let w4a16PrefillTFLOPS: Double
+        public let w8a16PrefillTFLOPS: Double
         public let q4GemvBandwidthGBs: Double
         public let q8GemvBandwidthGBs: Double
         public let gpuDispatchOverheadMS: Double
@@ -24,6 +26,8 @@ public struct DeviceBenchmarkReport: Codable, Sendable {
         public let width: Int
         public let vocabSize: Int
         public let loadMS: Double
+        public let cachedLoadMS: Double?
+        public let weightCacheLoadSpeedup: Double?
         public let residentWeightBytes: Int
         public let mappedWeightBytes: Int
         public let zeroCopyProjections: Int
@@ -33,6 +37,11 @@ public struct DeviceBenchmarkReport: Codable, Sendable {
         public let gpuResidentDecodeMS: Double
         public let gpuResidentDecodeTokPerSec: Double
         public let gpuResidentCommandBuffers: Int
+        public let autonomousDecodeTokPerSec: Double?
+        public let autonomousCommandBuffers: Int?
+        public let speculativeLookupTokPerSec: Double?
+        public let speculativeTokensPerStep: Double?
+        public let batchedDecodeB16TokPerSec: Double?
         public let cpuSyncPrefillMS: Double?
         public let cpuSyncDecodeMS: Double?
         public let cpuSyncDecodeTokPerSec: Double?
@@ -186,7 +195,8 @@ public enum DeviceBenchmarkRunner {
             let m = 1024, n = 1024, k = 1024
             let aPool = try metal.acquirePooledBuffer(bytes: m * k * 2)
             let bPool = try metal.acquirePooledBuffer(bytes: n * k * 2)
-            let cPool = try metal.acquirePooledBuffer(bytes: m * n * 2)
+            let cPool0 = try metal.acquirePooledBuffer(bytes: m * n * 2)
+            let cPool1 = try metal.acquirePooledBuffer(bytes: m * n * 2)
             let aPtr = aPool.buffer.contents().assumingMemoryBound(to: Float16.self)
             let bPtr = bPool.buffer.contents().assumingMemoryBound(to: Float16.self)
             for i in 0..<(m * k) { aPtr[i] = Float16(sinf(Float(i % 251) * 0.01) * 0.25) }
@@ -196,38 +206,40 @@ public enum DeviceBenchmarkRunner {
             // Warmup
             do {
                 let cmd = try metal.commandBuffer()
-                var inFlight = [aPool, bPool, cPool]
+                guard let enc = cmd.makeComputeCommandEncoder() else { throw AdaptiveError("no encoder") }
                 try mpp.encodeProjection(
-                    on: cmd, input: aPool.buffer, rows: m, target: target,
-                    output: cPool.buffer, inFlight: &inFlight)
-                for p in inFlight { p.markInFlight(on: cmd) }
+                    on: enc, input: aPool.buffer, rows: m, target: target, output: cPool0.buffer)
+                enc.endEncoding()
+                for p in [aPool, bPool, cPool0] { p.markInFlight(on: cmd) }
                 try await metal.finishAsync(cmd)
             }
-            let iters = 8
+            let iters = 12
             let t0 = ContinuousClock.now
             do {
                 let cmd = try metal.commandBuffer()
-                var inFlight = [aPool, bPool, cPool]
-                for _ in 0..<iters {
+                guard let enc = cmd.makeComputeCommandEncoder() else { throw AdaptiveError("no encoder") }
+                for iter in 0..<iters {
                     try mpp.encodeProjection(
-                        on: cmd, input: aPool.buffer, rows: m, target: target,
-                        output: cPool.buffer, inFlight: &inFlight)
+                        on: enc, input: aPool.buffer, rows: m, target: target,
+                        output: (iter & 1) == 0 ? cPool0.buffer : cPool1.buffer)
                 }
-                for p in inFlight { p.markInFlight(on: cmd) }
+                enc.endEncoding()
+                for p in [aPool, bPool, cPool0, cPool1] { p.markInFlight(on: cmd) }
                 try await metal.finishAsync(cmd)
             }
             let elapsedS = max(1e-6, milliseconds(.now - t0) / 1000.0)
             let flops = 2.0 * Double(m) * Double(n) * Double(k) * Double(iters)
-            fp16TFLOPS = withExtendedLifetime((aPool, bPool, cPool)) { (flops / elapsedS) / 1e12 }
+            fp16TFLOPS = withExtendedLifetime((aPool, bPool, cPool0, cPool1)) { (flops / elapsedS) / 1e12 }
         }
 
-        // 3. Sustained Q4 & Q8 GEMV effective memory bandwidth (4096 x 4096 single-token decode,
-        //    batched in ONE command buffer to isolate DRAM/SLC streaming bandwidth from dispatch latency).
-        let cols = 4096, rows = 4096
-        let xPool = try metal.acquirePooledBuffer(bytes: cols * 2)
-        let yPool = try metal.acquirePooledBuffer(bytes: rows * 2)
+        // 3. Sustained Q4 & Q8 GEMV effective memory bandwidth (4096 x 4096 single-token decode)
+        //    AND tiled W4A16 / W8A16 prefill GEMM throughput (256 x 4096 x 4096) on ONE encoder.
+        let cols = 4096, rows = 4096, prefillM = 256
+        let xPool = try metal.acquirePooledBuffer(bytes: prefillM * cols * 2)
+        let yPool0 = try metal.acquirePooledBuffer(bytes: prefillM * rows * 2)
+        let yPool1 = try metal.acquirePooledBuffer(bytes: prefillM * rows * 2)
         let xPtr = xPool.buffer.contents().assumingMemoryBound(to: Float16.self)
-        for i in 0..<cols { xPtr[i] = Float16(sinf(Float(i) * 0.01) * 0.2) }
+        for i in 0..<(prefillM * cols) { xPtr[i] = Float16(sinf(Float(i % 1009) * 0.01) * 0.2) }
         let wDense = try Matrix(rows: rows, columns: cols, (0..<(rows * cols)).map { sinf(Float($0 % 1021) * 0.01) * 0.1 })
 
         func measureSustainedGEMV(_ packed: ResidentPackedWeights, iters: Int) async throws -> Double {
@@ -235,35 +247,68 @@ public enum DeviceBenchmarkRunner {
             // Warmup
             do {
                 let cmd = try metal.commandBuffer()
-                var inFlight = [xPool, yPool]
+                guard let enc = cmd.makeComputeCommandEncoder() else { throw AdaptiveError("no encoder") }
                 try mpp.encodeProjection(
-                    on: cmd, input: xPool.buffer, rows: 1, target: target,
-                    output: yPool.buffer, inFlight: &inFlight)
-                for p in inFlight { p.markInFlight(on: cmd) }
+                    on: enc, input: xPool.buffer, rows: 1, target: target, output: yPool0.buffer)
+                enc.endEncoding()
+                for p in [xPool, yPool0] { p.markInFlight(on: cmd) }
                 try await metal.finishAsync(cmd)
             }
             let t0 = ContinuousClock.now
             do {
                 let cmd = try metal.commandBuffer()
-                var inFlight = [xPool, yPool]
-                for _ in 0..<iters {
+                guard let enc = cmd.makeComputeCommandEncoder() else { throw AdaptiveError("no encoder") }
+                for iter in 0..<iters {
                     try mpp.encodeProjection(
-                        on: cmd, input: xPool.buffer, rows: 1, target: target,
-                        output: yPool.buffer, inFlight: &inFlight)
+                        on: enc, input: xPool.buffer, rows: 1, target: target,
+                        output: (iter & 1) == 0 ? yPool0.buffer : yPool1.buffer)
                 }
-                for p in inFlight { p.markInFlight(on: cmd) }
+                enc.endEncoding()
+                for p in [xPool, yPool0, yPool1] { p.markInFlight(on: cmd) }
                 try await metal.finishAsync(cmd)
             }
             let sec = max(1e-6, milliseconds(.now - t0) / 1000.0)
-            let bytes = Double(packed.bytesBuffer.length + packed.scalesBuffer.length + cols * 2 + rows * 2)
-            return withExtendedLifetime((xPool, yPool)) { (bytes * Double(iters) / sec) / 1e9 }
+            let bytes = Double(packed.bytesLength + packed.scalesLength + cols * 2 + rows * 2)
+            return withExtendedLifetime((xPool, yPool0, yPool1)) { (bytes * Double(iters) / sec) / 1e9 }
+        }
+
+        func measureQuantizedPrefillTFLOPS(_ packed: ResidentPackedWeights, iters: Int) async throws -> Double {
+            let target = Metal4MPPExecutor.BatchTarget.packed(packed)
+            // Warmup
+            do {
+                let cmd = try metal.commandBuffer()
+                guard let enc = cmd.makeComputeCommandEncoder() else { throw AdaptiveError("no encoder") }
+                try mpp.encodeProjection(
+                    on: enc, input: xPool.buffer, rows: prefillM, target: target, output: yPool0.buffer)
+                enc.endEncoding()
+                for p in [xPool, yPool0] { p.markInFlight(on: cmd) }
+                try await metal.finishAsync(cmd)
+            }
+            let t0 = ContinuousClock.now
+            do {
+                let cmd = try metal.commandBuffer()
+                guard let enc = cmd.makeComputeCommandEncoder() else { throw AdaptiveError("no encoder") }
+                for iter in 0..<iters {
+                    try mpp.encodeProjection(
+                        on: enc, input: xPool.buffer, rows: prefillM, target: target,
+                        output: (iter & 1) == 0 ? yPool0.buffer : yPool1.buffer)
+                }
+                enc.endEncoding()
+                for p in [xPool, yPool0, yPool1] { p.markInFlight(on: cmd) }
+                try await metal.finishAsync(cmd)
+            }
+            let sec = max(1e-6, milliseconds(.now - t0) / 1000.0)
+            let flops = 2.0 * Double(prefillM) * Double(rows) * Double(cols) * Double(iters)
+            return withExtendedLifetime((xPool, yPool0, yPool1)) { (flops / sec) / 1e12 }
         }
 
         let packedQ4 = try PackedWeights(wDense, bits: 4, groupSize: 64).prepareResident(on: metal)
         let q4BW = try await measureSustainedGEMV(packedQ4, iters: 16)
+        let w4a16TFLOPS = try await measureQuantizedPrefillTFLOPS(packedQ4, iters: 4)
 
         let packedQ8 = try PackedWeights(wDense, bits: 8, groupSize: 64).prepareResident(on: metal)
         let q8BW = try await measureSustainedGEMV(packedQ8, iters: 16)
+        let w8a16TFLOPS = try await measureQuantizedPrefillTFLOPS(packedQ8, iters: 4)
 
         // 4. Split-K FlashDecoding single-step latency at 512 context (8 heads, 2 kvHeads, headDim 64).
         let splitKMS = try await benchmarkSplitK512(metal: metal)
@@ -272,6 +317,8 @@ public enum DeviceBenchmarkRunner {
             metal4MPPAvailable: mpp.supportsMPPMatMul,
             targetsGPUNeuralAccelerators: mpp.targetsGPUNeuralAccelerators,
             fp16MatmulTFLOPS: fp16TFLOPS,
+            w4a16PrefillTFLOPS: w4a16TFLOPS,
+            w8a16PrefillTFLOPS: w8a16TFLOPS,
             q4GemvBandwidthGBs: q4BW,
             q8GemvBandwidthGBs: q8BW,
             gpuDispatchOverheadMS: dispatchMS,
@@ -321,9 +368,33 @@ public enum DeviceBenchmarkRunner {
     private static func benchmarkModelDirectory(
         at directory: URL, sourceLabel: String, metal: MetalExecutor, options: Options
     ) async throws -> DeviceBenchmarkReport.ModelMetrics {
+        // Measure cold load (quantization + `.aqpack` creation) and warm zero-copy `.aqpack` reload.
+        let benchCacheDir = FileManager.default.temporaryDirectory.appending(
+            path: "adaptive-bench-cache-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: benchCacheDir) }
+        let benchCache = CompactWeightCache(directory: benchCacheDir)
+
         let loadStart = ContinuousClock.now
-        let decoder = try CompactDenseDecoder(at: directory, mode: options.weightMode, metal: metal)
+        let coldDecoder = try CompactDenseDecoder(
+            at: directory, mode: options.weightMode, metal: metal, weightCache: benchCache)
         let loadMS = milliseconds(.now - loadStart)
+
+        let decoder: CompactDenseDecoder
+        let cachedLoadMS: Double?
+        let weightCacheSpeedup: Double?
+        if options.weightMode != .mappedFP16 {
+            let warmStart = ContinuousClock.now
+            let warmDecoder = try CompactDenseDecoder(
+                at: directory, mode: options.weightMode, metal: metal, weightCache: benchCache)
+            let warmMS = milliseconds(.now - warmStart)
+            decoder = warmDecoder
+            cachedLoadMS = warmMS
+            weightCacheSpeedup = warmMS > 0 ? loadMS / warmMS : nil
+        } else {
+            decoder = coldDecoder
+            cachedLoadMS = nil
+            weightCacheSpeedup = nil
+        }
 
         let pLen = min(options.promptTokens, max(1, decoder.context - 2))
         let maxNew = min(options.decodeSteps, max(1, decoder.context - pLen))
@@ -351,6 +422,56 @@ public enum DeviceBenchmarkRunner {
         let gpuTokPerSec = gpuDecodeMS.isEmpty || gpuTotalDecodeMS <= 0
             ? 0 : Double(gpuDecodeMS.count) / (gpuTotalDecodeMS / 1000.0)
         let gpuCBs = await gpuSession.gpuCommandBuffersSubmitted
+
+        // Measure GPU-autonomous multi-token single-CB decode (zero CPU↔GPU round-trips).
+        var autoTokPerSec: Double? = nil
+        var autoCBs: Int? = nil
+        if decoder.supportsAutonomousGPUDecode && prompt.maximum > 1 {
+            let autoSession = try decoder.session(precision: options.kvPrecision, gpuResident: true)
+            let (firstTok, _) = try await autoSession.prefillNextToken(prompt.tokens)
+            var autoTokens = [firstTok]
+            if !decoder.stopTokens.contains(firstTok) {
+                let t0 = ContinuousClock.now
+                let rest = try await autoSession.decodeTokensAutonomous(
+                    firstToken: firstTok, maxAdditional: prompt.maximum - 1)
+                let ms = milliseconds(.now - t0)
+                autoTokens.append(contentsOf: rest)
+                if !rest.isEmpty && ms > 0 {
+                    autoTokPerSec = Double(rest.count) / (ms / 1000.0)
+                }
+            }
+            autoCBs = await autoSession.gpuCommandBuffersSubmitted
+            try require(
+                autoTokens == gpuTokens,
+                "autonomous GPU decode diverged from step-by-step GPU decode: auto=\(autoTokens) step=\(gpuTokens)")
+        }
+
+        // Measure zero-draft lossless suffix n-gram speculative decode (verified bit-exact).
+        var specTokPerSec: Double? = nil
+        var specTokensPerStep: Double? = nil
+        if prompt.maximum > 2 {
+            let specRes = try await decoder.generateSpeculativeLookup(
+                prompt, maxDraftTokens: 7, kvPrecision: options.kvPrecision)
+            try require(specRes.tokens == gpuTokens, "speculative lookup decode diverged from exact greedy decode")
+            specTokPerSec = specRes.decodeTokensPerSecond
+            specTokensPerStep = specRes.tokensPerTargetStep
+        }
+
+        // Measure B=16 multi-sequence batched decode sharing ONE weight read per step.
+        var batchB16TPS: Double? = nil
+        if options.weightMode != .mappedFP16 && decoder.supportsGPUResidentPipeline && prompt.maximum > 2 {
+            let batchSize = 16
+            let batchPromptLen = min(16, pLen)
+            let batchMaxNew = min(16, maxNew)
+            let batchPrompts = (0..<batchSize).map { b in
+                (0..<batchPromptLen).map { (b * 7 + $0) % decoder.vocabSize }
+            }
+            if let batchRes = try? await decoder.generateBatch(
+                prompts: batchPrompts, maxTokens: batchMaxNew, maxContext: min(decoder.context, batchPromptLen + batchMaxNew + 16))
+            {
+                batchB16TPS = batchRes.aggregateDecodeTokPerSec
+            }
+        }
 
         var cpuPrefillMS: Double? = nil
         var cpuDecodeMS: Double? = nil
@@ -387,6 +508,8 @@ public enum DeviceBenchmarkRunner {
             width: decoder.width,
             vocabSize: decoder.vocabSize,
             loadMS: loadMS,
+            cachedLoadMS: cachedLoadMS,
+            weightCacheLoadSpeedup: weightCacheSpeedup,
             residentWeightBytes: decoder.residentWeightBytes,
             mappedWeightBytes: decoder.mappedWeightBytes,
             zeroCopyProjections: decoder.zeroCopyProjectionCount,
@@ -396,6 +519,11 @@ public enum DeviceBenchmarkRunner {
             gpuResidentDecodeMS: gpuTotalDecodeMS,
             gpuResidentDecodeTokPerSec: gpuTokPerSec,
             gpuResidentCommandBuffers: gpuCBs,
+            autonomousDecodeTokPerSec: autoTokPerSec,
+            autonomousCommandBuffers: autoCBs,
+            speculativeLookupTokPerSec: specTokPerSec,
+            speculativeTokensPerStep: specTokensPerStep,
+            batchedDecodeB16TokPerSec: batchB16TPS,
             cpuSyncPrefillMS: cpuPrefillMS,
             cpuSyncDecodeMS: cpuDecodeMS,
             cpuSyncDecodeTokPerSec: cpuTokPerSec,
@@ -418,8 +546,11 @@ public enum DeviceBenchmarkRunner {
             at: dir, sourceLabel: "synthetic-8L-256d-qwen2", metal: metal, options: options)
     }
 
-    private static func writeSyntheticBenchmarkModel(
-        to directory: URL, layers: Int, width: Int, intermediate: Int, vocab: Int
+    /// Writes a self-contained multi-layer FP16 Safetensors Qwen2-architecture
+    /// decoder to `directory` so tests, CLI tools, and the iOS SwiftUI app can
+    /// exercise the full zero-copy / Q4 / streaming / ChatSession pipeline offline.
+    public static func writeSyntheticBenchmarkModel(
+        to directory: URL, layers: Int = 8, width: Int = 256, intermediate: Int = 512, vocab: Int = 1024
     ) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let heads = 8, kvHeads = 2, headDim = width / heads
@@ -444,11 +575,11 @@ public enum DeviceBenchmarkRunner {
             .write(to: directory.appending(path: "config.json"))
 
         var vocabMap = [String: Int]()
-        for i in 0..<vocab { vocabMap["t\(i)"] = i }
+        for i in 0..<(vocab - 1) { vocabMap["t\(i)"] = i }
         let tokenizer: [String: Any] = [
             "model": ["type": "WordLevel", "vocab": vocabMap],
             "pre_tokenizer": ["type": "Whitespace"],
-            "added_tokens": [[String: Any]](),
+            "added_tokens": [["id": vocab - 1, "content": "<|endoftext|>", "special": true]],
         ]
         try JSONSerialization.data(withJSONObject: tokenizer, options: [.prettyPrinted])
             .write(to: directory.appending(path: "tokenizer.json"))
@@ -457,8 +588,15 @@ public enum DeviceBenchmarkRunner {
         func addFP16(_ name: String, _ shape: [Int], scale: Float = 0.04, seed: Int) {
             let count = shape.reduce(1, *)
             var halves = [Float16](repeating: 0, count: count)
+            var state = UInt64(bitPattern: Int64(seed)) &* 0x9E37_79B9_7F4A_7C15 ^ 0xBF58_476D_1CE4_E5B9
             for i in 0..<count {
-                halves[i] = Float16(sinf(Float((i + seed * 37) % 1009) * 0.031) * scale)
+                state &+= 0x9E37_79B9_7F4A_7C15
+                var z = state
+                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+                z = z ^ (z >> 31)
+                let u = Float(z >> 40) / Float(1 << 24) * 2.0 - 1.0
+                halves[i] = Float16(u * scale)
             }
             let bytes = halves.withUnsafeBytes { Data($0) }
             entries.append((name, shape, bytes))

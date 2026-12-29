@@ -17,8 +17,12 @@ private let help = """
         [--plan FILE] [--mode dynamic|frozen|fixed|direct] [--encoder UNIT]
         [--decoder UNIT] [--prefill greedy|padded|overlap] [--digest SHA256] [--report FILE] [--private | --token-fingerprint]
     adaptive-inference generate MODEL PROMPT [--max N] [--route ID] [--compact q4|q8|f16]
+        [--stream] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--rep-penalty F] [--seed N] [--stop TEXT]
         [--goal performance|energy|balanced] [--plan FILE] [--digest SHA256] [--program-index-digest SHA256]
         [--report FILE] [--private | --token-fingerprint]
+    adaptive-inference chat MODEL [--compact q4|q8|f16] [--kv f16|i8] [--system TEXT]
+        [--max N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--rep-penalty F] [--seed N]
+        [--template auto|chatML|llama3|mistral|plain] [--digest SHA256]
     adaptive-inference benchmark [--model MODEL] [--mode q4|q8|f16] [--kv f16|i8]
         [--prompt-len N] [--decode-steps N] [--save FILE] [--install-priors]
     adaptive-inference plan MEASUREMENTS.json [--save FILE]
@@ -52,6 +56,7 @@ private struct Arguments {
     var quiet = false
     var fingerprint = false
     var installPriors = false
+    var stream = false
     init(_ args: [String]) throws {
         command = args.first ?? "help"
         var next = 1
@@ -60,6 +65,9 @@ private struct Arguments {
             next += 1
             if item == "--private" {
                 quiet = true
+            } else if item == "--stream" {
+                guard command == "generate", !stream else { throw AdaptiveError(help) }
+                stream = true
             } else if item == "--install-priors" {
                 guard command == "benchmark", !installPriors else { throw AdaptiveError(help) }
                 installPriors = true
@@ -115,6 +123,55 @@ private struct Arguments {
         return result
     }
     func url(_ option: String) -> URL? { flags[option].map { URL(fileURLWithPath: $0) } }
+
+    func sampling(defaultTemp: Float = 0.0, defaultTopK: Int = 0, defaultTopP: Float = 1.0) throws -> SamplingConfig {
+        let temp: Float
+        if let raw = flags["temp"] {
+            guard let v = Float(raw), v >= 0 else { throw AdaptiveError("invalid --temp") }
+            temp = v
+        } else {
+            temp = defaultTemp
+        }
+        let topK: Int
+        if let raw = flags["top-k"] {
+            guard let v = Int(raw), v >= 0 else { throw AdaptiveError("invalid --top-k") }
+            topK = v
+        } else {
+            topK = defaultTopK
+        }
+        let topP: Float
+        if let raw = flags["top-p"] {
+            guard let v = Float(raw), v > 0 && v <= 1 else { throw AdaptiveError("invalid --top-p") }
+            topP = v
+        } else {
+            topP = defaultTopP
+        }
+        let minP: Float
+        if let raw = flags["min-p"] {
+            guard let v = Float(raw), v >= 0 && v <= 1 else { throw AdaptiveError("invalid --min-p") }
+            minP = v
+        } else {
+            minP = 0.0
+        }
+        let rep: Float
+        if let raw = flags["rep-penalty"] {
+            guard let v = Float(raw), v >= 1 else { throw AdaptiveError("invalid --rep-penalty") }
+            rep = v
+        } else {
+            rep = 1.0
+        }
+        let seed: UInt64?
+        if let raw = flags["seed"] {
+            guard let v = UInt64(raw) else { throw AdaptiveError("invalid --seed") }
+            seed = v
+        } else {
+            seed = nil
+        }
+        let stops = flags["stop"].map { [$0] } ?? []
+        return SamplingConfig(
+            temperature: temp, topK: topK, topP: topP, minP: minP,
+            repetitionPenalty: rep, seed: seed, stopSequences: stops)
+    }
 }
 
 private struct Performance: Encodable {
@@ -401,13 +458,16 @@ struct CLI {
                 2,
                 [
                     "digest", "program-index-digest", "max", "goal", "plan", "route", "report", "learning",
-                    "power-file", "compact",
+                    "power-file", "compact", "temp", "top-k", "top-p", "min-p", "rep-penalty", "seed", "stop",
                 ])
-            let maximum = Int(args.flags["max"] ?? "16") ?? 0
+            let maximum = Int(args.flags["max"] ?? "64") ?? 0
             let goal = try args.option("goal", Goal.performance)
+            let sampling = try args.sampling()
             let compactMode: CompactWeightMode?
             switch args.flags["compact"] {
-            case nil: compactMode = nil
+            case nil:
+                compactMode = (args.stream || !sampling.usesFastGPUArgmax || !sampling.stopSequences.isEmpty)
+                    ? .quantizedQ4() : nil
             case "q4": compactMode = .quantizedQ4()
             case "q8": compactMode = .quantizedQ8()
             case "f16": compactMode = .mappedFP16
@@ -423,29 +483,137 @@ struct CLI {
             let opened = ContinuousClock.now
             let handle = try await Adaptive.load(model: root, goal: goal, options: settings)
             let start = ContinuousClock.now
-            let tokens: [Int]
-            let modelID: String
-            switch handle {
-            case .text(let engine):
-                tokens = try engine.model.model.tokenize(args.names[1])
-                modelID = engine.model.identity.model
-            case .compactText(let engine):
-                tokens = try engine.model.model.tokenize(args.names[1])
-                modelID = engine.model.identity.model
-            default:
-                throw AdaptiveError("expected text model")
+            if args.stream {
+                var tokenIDs = [Int]()
+                var prefillMS = 0.0
+                var decodeTotalMS = 0.0
+                for try await event in handle.stream(args.names[1], maxTokens: maximum, sampling: sampling) {
+                    tokenIDs.append(event.tokenID)
+                    if event.step == 0 { prefillMS = event.elapsedMS } else { decodeTotalMS += event.elapsedMS }
+                    if !args.quiet && !event.text.isEmpty {
+                        FileHandle.standardOutput.write(Data(event.text.utf8))
+                        fflush(stdout)
+                    }
+                }
+                if !args.quiet { print() }
+                let elapsed = milliseconds(.now - start)
+                let modelID: String
+                switch handle {
+                case .compactText(let e): modelID = e.model.identity.model
+                case .text(let e): modelID = e.model.identity.model
+                default: modelID = root.lastPathComponent
+                }
+                try write(
+                    Performance(
+                        model: modelID, route: "stream/compact-gpu", receipt: nil,
+                        loadMS: milliseconds(start - opened), requestMS: elapsed,
+                        tokens: tokenIDs.count, featuresMS: nil, encoderMS: nil,
+                        prefillMS: prefillMS, decodeMS: decodeTotalMS,
+                        tokenDigest: args.tokenDigest(tokenIDs)),
+                    file: args.url("report"), diagnostic: true)
+            } else {
+                let modelID: String
+                switch handle {
+                case .text(let engine): modelID = engine.model.identity.model
+                case .compactText(let engine): modelID = engine.model.identity.model
+                default: throw AdaptiveError("expected text model")
+                }
+                let item = try await handle.generate(args.names[1], maxTokens: maximum, sampling: sampling)
+                let elapsed = milliseconds(.now - start)
+                if !args.quiet { print(item.output.text) }
+                try write(
+                    Performance(
+                        model: modelID, route: item.receipt.decision.route,
+                        receipt: item.receipt, loadMS: milliseconds(start - opened), requestMS: elapsed,
+                        tokens: item.output.tokens.count, featuresMS: nil, encoderMS: nil,
+                        prefillMS: item.output.prefillMS, decodeMS: item.output.decodeMS.reduce(0, +),
+                        tokenDigest: args.tokenDigest(item.output.tokens)),
+                    file: args.url("report"), diagnostic: true)
             }
-            let item = try await handle.generate(Prompt(tokens, maximum: maximum))
-            let elapsed = milliseconds(.now - start)
-            if !args.quiet { print(item.output.text) }
-            try write(
-                Performance(
-                    model: modelID, route: item.receipt.decision.route,
-                    receipt: item.receipt, loadMS: milliseconds(start - opened), requestMS: elapsed,
-                    tokens: item.output.tokens.count, featuresMS: nil, encoderMS: nil,
-                    prefillMS: item.output.prefillMS, decodeMS: item.output.decodeMS.reduce(0, +),
-                    tokenDigest: args.tokenDigest(item.output.tokens)),
-                file: args.url("report"), diagnostic: true)
+        case "chat":
+            try args.validate(
+                1,
+                [
+                    "digest", "compact", "kv", "system", "max", "temp", "top-k", "top-p",
+                    "min-p", "rep-penalty", "seed", "template",
+                ])
+            let weightMode: CompactWeightMode
+            switch args.flags["compact"] ?? "q4" {
+            case "q4": weightMode = .quantizedQ4()
+            case "q8": weightMode = .quantizedQ8()
+            case "f16": weightMode = .mappedFP16
+            default: throw AdaptiveError("invalid --compact mode (expected q4, q8, or f16)")
+            }
+            let kvPrecision: KVStoragePrecision
+            switch args.flags["kv"] ?? "f16" {
+            case "f16": kvPrecision = .float16
+            case "i8": kvPrecision = .int8
+            default: throw AdaptiveError("invalid --kv (expected f16 or i8)")
+            }
+            let template = try args.option("template", ChatTemplate.auto)
+            let maxTokens = Int(args.flags["max"] ?? "256") ?? 256
+            let sampling = try args.sampling(defaultTemp: 0.7, defaultTopK: 40, defaultTopP: 0.9)
+            let loadStart = ContinuousClock.now
+            let decoder = try CompactDenseDecoder(at: root, mode: weightMode, trustedDigest: digest)
+            let loadMS = milliseconds(.now - loadStart)
+            let session = try decoder.chat(
+                systemPrompt: args.flags["system"], template: template, kvPrecision: kvPrecision)
+            let cacheTag = decoder.loadedFromWeightCache ? " [mmap .aqpack cache hit]" : ""
+            FileHandle.standardError.write(Data(
+                String(
+                    format: "Loaded %@ (%dL, %dd, template=%@) in %.1f ms%@. Commands: /undo /reset /stats /quit\n",
+                    root.lastPathComponent, decoder.layers, decoder.width, session.template.rawValue, loadMS, cacheTag
+                ).utf8))
+
+            while true {
+                FileHandle.standardError.write(Data("\n> ".utf8))
+                guard let line = readLine() else { break }
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                if trimmed == "/quit" || trimmed == "/exit" { break }
+                if trimmed == "/reset" {
+                    await session.reset()
+                    FileHandle.standardError.write(Data("[KV cache & history reset]\n".utf8))
+                    continue
+                }
+                if trimmed == "/undo" {
+                    let undone = try await session.undoLastTurn()
+                    let pos = await session.kvPosition()
+                    FileHandle.standardError.write(Data(
+                        (undone ? "[Undid last turn in O(1); KV position = \(pos)]\n" : "[Nothing to undo]\n").utf8))
+                    continue
+                }
+                if trimmed == "/stats" {
+                    let pos = await session.kvPosition()
+                    let turns = await session.turnCount
+                    if let s = await session.lastTurnStats {
+                        FileHandle.standardError.write(Data(
+                            String(
+                                format: "[turns=%d kv=%d/%d last: prefill %.1fms (delta %d, cached %d) | decode %.1f tok/s]\n",
+                                turns, pos, decoder.context, s.prefillMS, s.promptTokensComputed,
+                                s.cachedPrefixTokens, s.decodeTokensPerSecond
+                            ).utf8))
+                    } else {
+                        FileHandle.standardError.write(Data("[turns=\(turns) kv=\(pos)/\(decoder.context)]\n".utf8))
+                    }
+                    continue
+                }
+                for try await event in session.stream(trimmed, maxTokens: maxTokens, sampling: sampling) {
+                    if !event.text.isEmpty {
+                        FileHandle.standardOutput.write(Data(event.text.utf8))
+                        fflush(stdout)
+                    }
+                }
+                print()
+                if let s = await session.lastTurnStats {
+                    FileHandle.standardError.write(Data(
+                        String(
+                            format: "[prefill %.1fms (delta %d, cached %d) | decode %d tok @ %.1f tok/s]\n",
+                            s.prefillMS, s.promptTokensComputed, s.cachedPrefixTokens,
+                            s.generatedTokens, s.decodeTokensPerSecond
+                        ).utf8))
+                }
+            }
         default: throw AdaptiveError(help)
         }
     }

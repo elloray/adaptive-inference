@@ -52,7 +52,7 @@ flowchart LR
 
 应用可以选择三种目标：`.performance` 优化平均请求延迟，`.energy` 优化每次请求的实测芯片能耗，`.balanced` 兼顾两者。没有可比能耗数据时，可以依据延迟选路。没有匹配的校准计划时，从参考路线开始，也可测试成本模型推荐的候选路线；预测收益不等同于实测收益。回执中的 `measuredGoal` 表示有实测依据的目标；没有实测依据时为 `nil`。[决策与校准文档](docs/API.md#reading-a-decision)说明了三种情况如何区分。
 
-框架能够让文本生成留在 GPU 上，以减少同步与内存开销；符合条件时也可由 ANE 处理提示词、GPU 完成解码。针对移动端，它提供前后台切换、温度和内存保护机制。这些是已有执行能力，不代表每个模型都会加速或更省电。模型与输入默认在本地处理，记录请求须由应用显式开启。
+框架能够让文本生成留在 GPU 上，以减少同步与内存开销——包括 `.aqpack` 零拷贝权重缓存、GPU 自治单 CB 多 token 解码、零草稿后缀投机解码、多序列并发批解码（`CompactBatchSession`）以及带多轮 KV 复用的流式 `ChatSession`——符合条件时也可由 ANE 处理提示词、GPU 完成解码。针对移动端，它提供前后台切换、温度和内存保护机制。这些是已有执行能力，不代表每个模型都会加速或更省电。模型与输入默认在本地处理，记录请求须由应用显式开启。
 
 ## 快速开始
 
@@ -86,15 +86,16 @@ BIN="$(swift build -c release --show-bin-path)/adaptive-inference"
 
 ```sh
 "$BIN" inspect "$MODEL"
-"$BIN" generate "$MODEL" "Hello" --goal performance --compact q4 --max 32
-"$BIN" benchmark --model "$MODEL" --save report.json
+"$BIN" generate "$MODEL" "Hello" --goal performance --compact q4 --stream --temp 0.7 --top-p 0.9 --max 64
+"$BIN" chat "$MODEL" --compact q4 --kv f16 --temp 0.7 --top-p 0.9 --top-k 40
+"$BIN" benchmark --model "$MODEL" --mode q4 --kv f16 --prompt-len 256 --decode-steps 32 --save report.json
 ```
 
-将 `MODEL` 设置为模型目录即可。校准、语音转写、流式会话等用法见 [API 文档](docs/API.md)，或执行 `"$BIN" --help`。
+将 `MODEL` 设置为模型目录即可。在 Swift 中，`ModelHandle` 提供 `generate(_:maxTokens:sampling:)`、`stream(_:maxTokens:sampling:)` 与多轮 `chat(systemPrompt:)`；`CompactDenseDecoder` 提供 `generateSpeculativeLookup(_:maxDraftTokens:)` 与 `generateBatch(prompts:maxTokens:)`。校准、语音转写、流式会话等用法见 [API 文档](docs/API.md)，或执行 `"$BIN" --help`。
 
 ### iPhone 与 iPad
 
-[Mobile Benchmark App](Apps/MobileBenchmarkApp/README.md) 是一个用于真机测量并导出校准结果的 SwiftUI 参考应用，面向 iPhone 18 Pro+ 与 M 系列 iPad。目前尚未完成真机验证。
+[Mobile Benchmark App](Apps/MobileBenchmarkApp/README.md) 是一个双标签 SwiftUI 参考应用（**Live Chat** 支持 `ChatSession` 实时流式对话与 `O(1)` 撤回，**Benchmark** 支持真机测量并导出校准 `SiliconPriors`），面向 iPhone 18 Pro+ 与 M 系列 iPad。目前尚未完成真机验证。
 
 ## 支持哪些模型？
 
@@ -110,18 +111,21 @@ Adaptive 可以优化可见的计算结构和已注册的等价程序，但不�
 
 ## 基准与验证
 
-当前项目记录的 Apple M4（macOS 27.3，Release 构建）验证结果：
+以下数据在空闲 Apple M4（16 GB，macOS 27.3）上使用 Release 构建，在同一份合成 Qwen2 Safetensors 模型文件（`p=256, d=32`，FP16 KV）上与基线 `aaff284` 交替运行 3 轮取中位数实测得到：
 
-| 测试项目 | 结果 |
-| --- | ---: |
-| 解码吞吐（8 层、宽度 256 的 Qwen2 合成模型，Q4 权重，FP16 KV） | 801.4 tok/s |
-| 相对同一模型 CPU 同步执行路线的解码耗时改善 | 5.8×，生成 token 完全一致 |
-| Q8 / Q4 矩阵向量运算有效带宽（4096²） | 72.3 / 35.7 GB/s |
-| FP16 矩阵乘法（1024³） | 1.59 TFLOPS |
-| 注意力解码微基准（512+ token） | 0.38 ms |
-| macOS 测试 | 347 项通过 |
+| 测试项目（`p=256, d=32`, FP16 KV） | 基线 `aaff284` | 当前版本 | 实测倍率 |
+| --- | ---: | ---: | ---: |
+| 12L-1024d Q4（290 MB → 81.6 MB）— `.aqpack` 热加载 | 911.6 ms（81.6 MB 堆） | **27.08 ms**（**0 MB 堆**） | **33.7×** |
+| 12L-1024d Q4 — GPU Prefill（256 tokens） | 283.91 ms（902 tok/s） | **43.99 ms**（**5,819 tok/s**） | **6.45×** |
+| 12L-1024d Q4 — 单流 GPU 自治解码（`32 CB → 2 CB`） | 164.0 tok/s（CPU-sync 52.9） | **511.4 tok/s** | **3.12×**（较 CPU-sync **9.7×**） |
+| 12L-1024d Q4 — 自治并发批解码（`B=16` 总吞吐） | 164.0 tok/s | **4,305.8 tok/s** | **26.3×**（较 CPU-sync **81.4×**） |
+| 12L-1024d Q8（290 MB → 154 MB）— `.aqpack` 热加载 | 865.0 ms（154 MB 堆） | **38.99 ms**（**0 MB 堆**） | **22.2×** |
+| 12L-1024d Q8 — GPU Prefill / 单流自治 / `B=16` | 173.1 ms / 148.1 tok/s | **51.9 ms** / **373.1** / **3,825.9 tok/s** | **3.33×** / **2.52×** / **25.8×** |
+| 8L-256d Q4（9.0 MB → 3.0 MB）— Prefill / 单流自治 / `B=16` | 24.65 ms / 524.0 tok/s | **6.18 ms** / **1,698.0** / **19,698.6 tok/s** | **3.99×** / **3.24×** / **37.6×** |
+| 内核微基准（Q4 带宽 / FP16 MPP / W4A16-W8A16 GEMM / Split-K 512） | 37.6 GB/s / 1.75 T / — / 0.439 ms | **74.7 GB/s**（纯 GPU `80.7–90.5`）/ **2.27 T** / **1.95–2.52 T** / **0.235 ms** | **1.99×** / **1.30×** / — / **1.79×** |
+| macOS 测试 | 347 项通过 | **351 项通过** | 自治解码与后缀投机逐 token 严格一致 |
 
-解码基准使用合成模型，提示词长度为 32 token，生成上限为 24 token，并非真实大模型的吞吐成绩。iOS 27.3 SDK 下的库与基准应用已通过编译；真实 3B–8B 模型吞吐、电池、热态以及 iPhone/iPad 真机 GPU 与 ANE 性能仍待测量。
+上述解码基准使用本地生成的合成 Qwen2 模型（`8L-256d` 与 `12L-1024d`），并非下载的真实预训练大模型；它们准确反映同等维度下的稠密算子与显存带宽表现，而零草稿后缀投机解码（`generateSpeculativeLookup`，合成测试中 `1.03×–7.75×/步`）的真实收益取决于输入与输出的 N-Gram 重复度。iOS 27.3 SDK 下的库与 SwiftUI 应用已通过 Swift 6 编译检查；真实 3B–8B 模型吞吐、电池、热态以及 iPhone/iPad 真机 GPU 与 ANE 性能仍待实测。
 
 [历史实测报告](docs/RESULTS.zh.md)也保留了延迟与芯片能耗的对照、被判定数值不正确的候选路线，以及固定路线表现更好的案例。我们仍在验证一个核心问题：自动调度能否稳定胜过已经充分优化的单设备执行方式。
 

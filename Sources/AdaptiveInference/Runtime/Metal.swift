@@ -27,6 +27,7 @@ public final class MetalExecutor: Sendable {
     /// Metal 4 `mpp::tensor_ops::matmul2d` instead of MPS row-padded copies.
     public let preferMPPForProjections: Bool
     private let mppState = Mutex<Metal4MPPExecutor?>(nil)
+    private let compactKernelsState = Mutex<CompactGPUKernels?>(nil)
 
     public init(preferMPP: Bool? = nil) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
@@ -44,6 +45,16 @@ public final class MetalExecutor: Sendable {
         if let existing = mppState.withLock({ $0 }) { return existing }
         let created = try Metal4MPPExecutor(self)
         return mppState.withLock { slot in
+            if let existing = slot { return existing }
+            slot = created
+            return created
+        }
+    }
+
+    func compactKernels() throws -> CompactGPUKernels {
+        if let existing = compactKernelsState.withLock({ $0 }) { return existing }
+        let created = try CompactGPUKernels(self)
+        return compactKernelsState.withLock { slot in
             if let existing = slot { return existing }
             slot = created
             return created

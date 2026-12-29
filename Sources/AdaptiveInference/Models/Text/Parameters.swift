@@ -17,7 +17,10 @@ struct Parameters {
     let identity: String
     let size: Int
 
-    init(at root: URL, budget: Int, compactBytesPerElement: Double? = nil) throws {
+    init(
+        at root: URL, budget: Int, compactBytesPerElement: Double? = nil,
+        fileDigestCache: CompactWeightCache? = nil
+    ) throws {
         let index = "model.safetensors.index.json"
         let locations: [String: String]?
         if FileManager.default.fileExists(atPath: root.appending(path: index).path) {
@@ -67,7 +70,8 @@ struct Parameters {
         self.locations = weightLocations
         size = bytes
         let recipe = try sources.map { name in
-            let digest = try Evidence.digest(file: AssetInventory.checkedURL(root, name))
+            let url = try AssetInventory.checkedURL(root, name)
+            let digest = try fileDigestCache?.cachedFileDigest(for: url) ?? Evidence.digest(file: url)
             return "\(name)\t\(digest)\n"
         }.joined()
         identity = Evidence.digest(Data(recipe.utf8))

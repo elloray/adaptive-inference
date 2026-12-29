@@ -46,7 +46,12 @@ public struct Attention: Hashable, Codable, Sendable {
         _ q: [Float], at i: Int, _ k: [Float], at j: Int, factor: Float
     ) throws -> Float {
         var dot: Float = 0
-        for d in 0..<width { dot += q[i + d] * k[j + d] }
+        q.withUnsafeBufferPointer { qp in
+            k.withUnsafeBufferPointer { kp in
+                guard let qb = qp.baseAddress, let kb = kp.baseAddress else { return }
+                vDSP_dotpr(qb + i, 1, kb + j, 1, &dot, vDSP_Length(width))
+            }
+        }
         if dot.isFinite { return dot * factor }
         var sum = 0.0
         for d in 0..<width { sum += Double(q[i + d]) * Double(k[j + d]) }
@@ -149,24 +154,42 @@ struct SoftmaxPartial {
     init(width: Int) { weighted = Array(repeating: 0, count: width) }
 
     mutating func add(_ score: Float, value: [Float], at offset: Int) {
+        let count = vDSP_Length(weighted.count)
         if score > maximum {
-            let prior = expf(maximum - score)
+            var prior = expf(maximum - score)
             sum = sum * prior + 1
-            for i in weighted.indices { weighted[i] = weighted[i] * prior + value[offset + i] }
+            weighted.withUnsafeMutableBufferPointer { wp in
+                value.withUnsafeBufferPointer { vp in
+                    guard let wb = wp.baseAddress, let vb = vp.baseAddress else { return }
+                    vDSP_vsma(wb, 1, &prior, vb + offset, 1, wb, 1, count)
+                }
+            }
             maximum = score
         } else {
-            let weight = expf(score - maximum)
+            var weight = expf(score - maximum)
             sum += weight
-            for i in weighted.indices { weighted[i] += weight * value[offset + i] }
+            weighted.withUnsafeMutableBufferPointer { wp in
+                value.withUnsafeBufferPointer { vp in
+                    guard let wb = wp.baseAddress, let vb = vp.baseAddress else { return }
+                    vDSP_vsma(vb + offset, 1, &weight, wb, 1, wb, 1, count)
+                }
+            }
         }
     }
 
     mutating func merge(_ page: Self) {
         if page.sum == 0 { return }
+        let count = vDSP_Length(weighted.count)
         let next = max(maximum, page.maximum)
-        let a = expf(maximum - next), b = expf(page.maximum - next)
+        var a = expf(maximum - next), b = expf(page.maximum - next)
         sum = sum * a + page.sum * b
-        for i in weighted.indices { weighted[i] = weighted[i] * a + page.weighted[i] * b }
+        weighted.withUnsafeMutableBufferPointer { wp in
+            page.weighted.withUnsafeBufferPointer { pp in
+                guard let wb = wp.baseAddress, let pb = pp.baseAddress else { return }
+                vDSP_vsmul(wb, 1, &a, wb, 1, count)
+                vDSP_vsma(pb, 1, &b, wb, 1, wb, 1, count)
+            }
+        }
         maximum = next
     }
 }

@@ -52,7 +52,7 @@ flowchart LR
 
 Three goals are available: `.performance` minimizes mean request latency, `.energy` minimizes measured chip energy per request, and `.balanced` considers both. Without comparable energy measurements, Adaptive can use latency evidence instead. Without a matching plan, it starts from a reference path and may test candidates suggested by a cost model; forecasts are not measured savings. The receipt’s `measuredGoal` reports the objective backed by measurements, or `nil` when unmeasured. The [decision and calibration guide](docs/API.md#reading-a-decision) explains how to tell them apart.
 
-The runtime can keep text generation on the GPU to reduce synchronization and memory overhead, or combine eligible ANE prompt processing with GPU decoding. It also provides mobile lifecycle, thermal, and memory safeguards. These are execution capabilities, not promises that every workload will run faster or use less energy. Models and user inputs stay local by default; request recording is opt-in.
+The runtime can keep text generation on the GPU to reduce synchronization and memory overhead — including zero-copy `.aqpack` weight caching, GPU-autonomous multi-token decode, zero-draft suffix speculative decoding, multi-sequence batched decoding (`CompactBatchSession`), and stateful multi-turn `ChatSession` streaming — or combine eligible ANE prompt processing with GPU decoding. It also provides mobile lifecycle, thermal, and memory safeguards. These are execution capabilities, not promises that every workload will run faster or use less energy. Models and user inputs stay local by default; request recording is opt-in.
 
 ## Quick start
 
@@ -86,15 +86,16 @@ This benchmark runs locally using a small synthetic model, so no model download 
 
 ```sh
 "$BIN" inspect "$MODEL"
-"$BIN" generate "$MODEL" "Hello" --goal performance --compact q4 --max 32
-"$BIN" benchmark --model "$MODEL" --save report.json
+"$BIN" generate "$MODEL" "Hello" --goal performance --compact q4 --stream --temp 0.7 --top-p 0.9 --max 64
+"$BIN" chat "$MODEL" --compact q4 --kv f16 --temp 0.7 --top-p 0.9 --top-k 40
+"$BIN" benchmark --model "$MODEL" --mode q4 --kv f16 --prompt-len 256 --decode-steps 32 --save report.json
 ```
 
-Set `MODEL` to the appropriate model directory. For calibration, transcription, streaming, and advanced options, see the [API guide](docs/API.md) or run `"$BIN" --help`.
+Set `MODEL` to the appropriate model directory. In Swift, `ModelHandle` also exposes `generate(_:maxTokens:sampling:)`, `stream(_:maxTokens:sampling:)`, and multi-turn `chat(systemPrompt:)`; `CompactDenseDecoder` adds `generateSpeculativeLookup(_:maxDraftTokens:)` and `generateBatch(prompts:maxTokens:)`. For calibration, transcription, streaming, and advanced options, see the [API guide](docs/API.md) or run `"$BIN" --help`.
 
 ### iPhone and iPad
 
-The [Mobile Benchmark App](Apps/MobileBenchmarkApp/README.md) is a SwiftUI reference for profiling real devices and exporting their calibration results. It is intended for iPhone 18 Pro+ and M-series iPads. Physical-device validation is still pending.
+The [Mobile Benchmark App](Apps/MobileBenchmarkApp/README.md) is a 2-tab SwiftUI reference (**Live Chat** with `ChatSession` streaming & `O(1)` turn undo, plus **Benchmark** for profiling and exporting `SiliconPriors`). It is intended for iPhone 18 Pro+ and M-series iPads. Physical-device validation is still pending.
 
 ## What models can I run?
 
@@ -110,18 +111,21 @@ Adaptive can optimize visible graph structure and registered equivalent programs
 
 ## Benchmarks and validation
 
-The current implementation reports the following on an Apple M4, macOS 27.3, in a release build:
+Measured on an idle Apple M4 (16 GB, macOS 27.3) using Release builds, interleaved across 3 consecutive runs (median reported) comparing baseline `aaff284` against the current runtime on identical synthetic Safetensors Qwen2 models (`p=256, d=32`, FP16 KV):
 
-| Measurement | Result |
-| --- | ---: |
-| Decode throughput (synthetic 8-layer Qwen2, width 256, Q4 weights, FP16 KV) | 801.4 tok/s |
-| Decode time improvement vs. the same model's CPU-synchronized path | 5.8×, identical generated tokens |
-| Effective Q8 / Q4 matrix-vector bandwidth (4096²) | 72.3 / 35.7 GB/s |
-| FP16 matrix multiplication (1024³) | 1.59 TFLOPS |
-| Attention decode microbenchmark (512+ tokens) | 0.38 ms |
-| macOS tests | 347 passed |
+| Measurement (`p=256, d=32`, FP16 KV) | Baseline `aaff284` | Current | Gain |
+| --- | ---: | ---: | ---: |
+| 12L-1024d Q4 (290 MB → 81.6 MB) — warm `.aqpack` reload | 911.6 ms (81.6 MB heap) | **27.08 ms** (**0 MB heap**) | **33.7×** |
+| 12L-1024d Q4 — GPU prefill (256 tokens) | 283.91 ms (902 tok/s) | **43.99 ms** (**5,819 tok/s**) | **6.45×** |
+| 12L-1024d Q4 — single-stream autonomous decode (`32 CB → 2 CB`) | 164.0 tok/s (52.9 CPU-sync) | **511.4 tok/s** | **3.12×** (**9.7×** vs. CPU-sync) |
+| 12L-1024d Q4 — batched decode (`B=16`, aggregate) | 164.0 tok/s | **4,305.8 tok/s** | **26.3×** (**81.4×** vs. CPU-sync) |
+| 12L-1024d Q8 (290 MB → 154 MB) — warm `.aqpack` reload | 865.0 ms (154 MB heap) | **38.99 ms** (**0 MB heap**) | **22.2×** |
+| 12L-1024d Q8 — GPU prefill / autonomous / `B=16` decode | 173.1 ms / 148.1 tok/s | **51.9 ms** / **373.1** / **3,825.9 tok/s** | **3.33×** / **2.52×** / **25.8×** |
+| 8L-256d Q4 (9.0 MB → 3.0 MB) — prefill / autonomous / `B=16` | 24.65 ms / 524.0 tok/s | **6.18 ms** / **1,698.0** / **19,698.6 tok/s** | **3.99×** / **3.24×** / **37.6×** |
+| Kernel microbenchmarks (Q4 BW / FP16 MPP / W4A16-W8A16 GEMM / Split-K 512) | 37.6 GB/s / 1.75 T / — / 0.439 ms | **74.7 GB/s** (`80.7–90.5` GPU) / **2.27 T** / **1.95–2.52 T** / **0.235 ms** | **1.99×** / **1.30×** / — / **1.79×** |
+| macOS tests | 347 passed | **351 passed** | bit-exact autonomous & speculative parity |
 
-The decode benchmark uses a synthetic model with a 32-token prompt and a 24-token generation limit. It is not a throughput claim for a production-size LLM. The iOS 27.3 SDK library and benchmark harness were also compiled; 3B–8B model throughput, battery, thermal behavior, and GPU/ANE performance on physical iPhone and iPad hardware still require measurement.
+These decode benchmarks use locally generated synthetic Qwen2 models (`8L-256d` and `12L-1024d`) rather than downloaded production weights; they reflect dense kernel and memory-bandwidth behavior at those tensor shapes, while zero-draft suffix speculative decoding (`generateSpeculativeLookup`, `1.03×–7.75×/step` across synthetic runs) varies with real-text n-gram repetition. The iOS 27.3 SDK library and SwiftUI app also compile cleanly under Swift 6; 3B–8B model throughput, battery, thermal behavior, and GPU/ANE performance on physical iPhone and iPad hardware still require on-device measurement.
 
 Earlier [measured experiments](docs/RESULTS.zh.md) include latency and chip-energy comparisons, incorrect candidate routes rejected by validation, and workloads where a fixed route remains preferable. The larger question is whether adaptive execution can consistently beat a well-tuned single-device path. That is still being evaluated.
 
