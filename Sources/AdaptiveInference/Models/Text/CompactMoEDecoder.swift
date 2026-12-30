@@ -9,57 +9,181 @@ import Metal
 /// Guarantees deterministic row-independent computation so single-row AR (`γ=0`)
 /// and multi-row SD verification (`W = γ + 1`) match **bit-for-bit token-for-token**.
 public final class CompactMoEDecoder: Sendable {
+    enum EmbeddingTable: Sendable {
+        case matrix(Matrix)
+        case mapped(MappedWeightBuffer)
+
+        var rows: Int {
+            switch self {
+            case .matrix(let m): return m.rows
+            case .mapped(let b): return b.shape[0]
+            }
+        }
+
+        var columns: Int {
+            switch self {
+            case .matrix(let m): return m.columns
+            case .mapped(let b): return b.shape[1]
+            }
+        }
+
+        var mappedBytes: Int {
+            switch self {
+            case .matrix: return 0
+            case .mapped(let b): return b.byteCount
+            }
+        }
+
+        func embed(_ tokens: [Int]) throws -> Matrix {
+            let d = columns
+            let vocab = rows
+            switch self {
+            case .matrix(let m):
+                var out = [Float]()
+                out.reserveCapacity(tokens.count * d)
+                for tok in tokens {
+                    try require((0..<vocab).contains(tok), "token id out of range")
+                    let base = tok * d
+                    out.append(contentsOf: m.elements[base..<(base + d)])
+                }
+                return try Matrix(rows: tokens.count, columns: d, out)
+            case .mapped(let buf):
+                var out = [Float](repeating: 0, count: tokens.count * d)
+                try buf.withUnsafeBytes { raw in
+                    for (r, tok) in tokens.enumerated() {
+                        try require((0..<vocab).contains(tok), "token id out of range")
+                        let dstBase = r * d
+                        switch buf.dtype {
+                        case .float32:
+                            let srcBase = tok * d * 4
+                            for c in 0..<d {
+                                out[dstBase + c] = raw.loadUnaligned(fromByteOffset: srcBase + c * 4, as: Float.self)
+                            }
+                        case .float16:
+                            let srcBase = tok * d * 2
+                            for c in 0..<d {
+                                out[dstBase + c] = Float(raw.loadUnaligned(fromByteOffset: srcBase + c * 2, as: Float16.self))
+                            }
+                        case .bfloat16:
+                            let srcBase = tok * d * 2
+                            for c in 0..<d {
+                                let bits = raw.loadUnaligned(fromByteOffset: srcBase + c * 2, as: UInt16.self)
+                                out[dstBase + c] = Float(bitPattern: UInt32(bits) << 16)
+                            }
+                        default:
+                            throw AdaptiveError("unsupported embedding dtype: \(buf.dtype)")
+                        }
+                    }
+                }
+                return try Matrix(rows: tokens.count, columns: d, out)
+            }
+        }
+    }
+
     public struct Layer: Sendable {
         let inputNorm: [Float]
         let postNorm: [Float]
         let qProj, kProj, vProj, oProj: ResidentPackedWeights
+        let qBias, kBias, vBias: [Float]?
+        let qNorm, kNorm: [Float]?
         let routed: QuantizedMetalExperts
         let sharedUp, sharedGate, sharedDown: ResidentPackedWeights?
+        let sharedExpertGate: [Float]?
+
+        init(
+            inputNorm: [Float],
+            postNorm: [Float],
+            qProj: ResidentPackedWeights,
+            kProj: ResidentPackedWeights,
+            vProj: ResidentPackedWeights,
+            oProj: ResidentPackedWeights,
+            qBias: [Float]? = nil,
+            kBias: [Float]? = nil,
+            vBias: [Float]? = nil,
+            qNorm: [Float]? = nil,
+            kNorm: [Float]? = nil,
+            routed: QuantizedMetalExperts,
+            sharedUp: ResidentPackedWeights? = nil,
+            sharedGate: ResidentPackedWeights? = nil,
+            sharedDown: ResidentPackedWeights? = nil,
+            sharedExpertGate: [Float]? = nil
+        ) {
+            self.inputNorm = inputNorm
+            self.postNorm = postNorm
+            self.qProj = qProj
+            self.kProj = kProj
+            self.vProj = vProj
+            self.oProj = oProj
+            self.qBias = qBias
+            self.kBias = kBias
+            self.vBias = vBias
+            self.qNorm = qNorm
+            self.kNorm = kNorm
+            self.routed = routed
+            self.sharedUp = sharedUp
+            self.sharedGate = sharedGate
+            self.sharedDown = sharedDown
+            self.sharedExpertGate = sharedExpertGate
+        }
     }
 
+    public let identity: String?
+    public let family: MoEFamily?
     public let layers: [Layer]
     public let attention: Attention
-    public let embeddings: Matrix
+    let embeddingTable: EmbeddingTable
     public let finalNorm: [Float]
     public let lmHead: ResidentPackedWeights
     public let vocabSize: Int
     public let modelWidth: Int
     public let expertCount: Int
     public let topK: Int
+    public let normTopKProb: Bool
     public let context: Int
     public let ropeTheta: Float
     public let rmsNormEps: Float
     public let stopTokens: Set<Int>
     public let totalQ4WeightBytes: Int
+    public let mappedEmbeddingBytes: Int
     public let metal: MetalExecutor
+    private let vocabulary: Vocabulary?
 
     init(
         layers: [Layer],
         attention: Attention,
-        embeddings: Matrix,
+        embeddingTable: EmbeddingTable,
         finalNorm: [Float],
         lmHead: ResidentPackedWeights,
         context: Int,
         ropeTheta: Float,
         rmsNormEps: Float,
         stopTokens: Set<Int>,
-        metal: MetalExecutor
+        metal: MetalExecutor,
+        identity: String? = nil,
+        family: MoEFamily? = nil,
+        normTopKProb: Bool = true,
+        vocabulary: Vocabulary? = nil
     ) throws {
         guard let first = layers.first else { throw AdaptiveError("CompactMoEDecoder requires at least one layer") }
+        self.identity = identity
+        self.family = family
         self.layers = layers
         self.attention = attention
-        self.embeddings = embeddings
+        self.embeddingTable = embeddingTable
         self.finalNorm = finalNorm
         self.lmHead = lmHead
-        self.vocabSize = embeddings.rows
-        self.modelWidth = embeddings.columns
+        self.vocabSize = embeddingTable.rows
+        self.modelWidth = embeddingTable.columns
         self.expertCount = first.routed.expertCount
         self.topK = first.routed.topK
+        self.normTopKProb = normTopKProb
         self.context = context
         self.ropeTheta = ropeTheta
         self.rmsNormEps = rmsNormEps
         self.stopTokens = stopTokens
+        self.mappedEmbeddingBytes = embeddingTable.mappedBytes
         self.metal = metal
+        self.vocabulary = vocabulary
 
         var total = lmHead.bytesLength + lmHead.scalesLength
         for l in layers {
@@ -72,6 +196,223 @@ public final class CompactMoEDecoder: Sendable {
             }
         }
         self.totalQ4WeightBytes = total
+    }
+
+    public func encode(_ text: String) throws -> [Int] {
+        guard let vocabulary else {
+            throw AdaptiveError("CompactMoEDecoder has no loaded tokenizer vocabulary")
+        }
+        return try vocabulary.encodeWords(text)
+    }
+
+    public func decode(_ tokens: [Int], skipSpecial: Bool = false) throws -> String {
+        guard let vocabulary else {
+            throw AdaptiveError("CompactMoEDecoder has no loaded tokenizer vocabulary")
+        }
+        return try vocabulary.decode(tokens, skipSpecial: skipSpecial)
+    }
+
+    func withStopTokens(_ stopTokens: Set<Int>) throws -> CompactMoEDecoder {
+        try CompactMoEDecoder(
+            layers: layers, attention: attention, embeddingTable: embeddingTable,
+            finalNorm: finalNorm, lmHead: lmHead, context: context,
+            ropeTheta: ropeTheta, rmsNormEps: rmsNormEps, stopTokens: stopTokens,
+            metal: metal, identity: identity, family: family,
+            normTopKProb: normTopKProb, vocabulary: vocabulary)
+    }
+
+    /// Streams a Hugging Face MoE Safetensors checkpoint (`qwen2_moe`, `qwen3_moe`,
+    /// or `mixtral`; single-shard or `model.safetensors.index.json` multi-shard)
+    /// into Q4 GPU-resident weights with zero-copy `mmap` token embeddings.
+    public convenience init(
+        at directory: URL,
+        groupSize: Int = 64,
+        metal: MetalExecutor? = nil,
+        trustedDigest: String? = nil,
+        budget: Int? = nil
+    ) throws {
+        try require(groupSize > 0, "groupSize must be positive")
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let config = try MoEConfiguration.read(AssetInventory.checkedURL(root, "config.json"))
+        let executor = try metal ?? MetalExecutor()
+        let resolvedBudget = budget ?? SiliconCapabilities.current(device: executor.device)
+            .recommendedBudgets(availableBytes: Resources.current().available).stateBudgetBytes * 2
+        let mode = CompactWeightMode.quantizedQ4(groupSize: groupSize)
+        let parameters = try Parameters(
+            at: root, budget: resolvedBudget, compactBytesPerElement: mode.budgetBytesPerElement)
+        try require(trustedDigest == nil || trustedDigest == parameters.identity, "unexpected MoE model digest")
+        let vocab = try Vocabulary(AssetInventory.checkedURL(root, "tokenizer.json"), prepareEncoding: true)
+
+        let d = config.hiddenSize
+        let g = config.attention
+        let eCount = config.numExperts
+        let eHidden = config.moeIntermediateSize
+        var consumed = Set<String>()
+
+        func readVector(_ name: String, _ expectedWidth: Int) throws -> [Float] {
+            consumed.insert(name)
+            return try parameters.read(name, [expectedWidth])
+        }
+
+        func packQ4(_ name: String, _ rows: Int, _ cols: Int) throws -> ResidentPackedWeights {
+            consumed.insert(name)
+            return try autoreleasepool {
+                let mat = try parameters.matrix(name, rows, cols)
+                let gs = min(max(1, groupSize), cols)
+                return try PackedWeights(mat, bits: 4, groupSize: gs).prepareResident(on: executor)
+            }
+        }
+
+        // Zero-copy demand-paged embedding table.
+        let embName = "model.embed_tokens.weight"
+        guard let embLoc = parameters.locations[embName],
+            embLoc.shape == [config.vocabSize, d]
+        else { throw AdaptiveError("invalid MoE embedding weight shape") }
+        try require(
+            embLoc.dtype == .float16 || embLoc.dtype == .bfloat16 || embLoc.dtype == .float32,
+            "unsupported MoE embedding dtype: \(embLoc.dtype)")
+        consumed.insert(embName)
+        let mappedEmb = try parameters.mapWeight(embName, device: nil)
+
+        let headName: String
+        if config.tieWordEmbeddings {
+            if parameters.names.contains("lm_head.weight") {
+                consumed.insert("lm_head.weight")
+                let tiedMapped = try parameters.mapWeight("lm_head.weight", device: nil)
+                try require(
+                    tiedMapped.shape == mappedEmb.shape && tiedMapped.dtype == mappedEmb.dtype,
+                    "tied MoE token head shape/dtype differs from embeddings")
+                let matches: Bool = tiedMapped.withUnsafeBytes { a in
+                    mappedEmb.withUnsafeBytes { b in
+                        a.count == b.count && memcmp(a.baseAddress!, b.baseAddress!, a.count) == 0
+                    }
+                }
+                try require(matches, "tied MoE token head differs from embeddings")
+                headName = "lm_head.weight"
+            } else {
+                headName = embName
+            }
+        } else {
+            headName = "lm_head.weight"
+        }
+        let lmHead = try packQ4(headName, config.vocabSize, d)
+        let finalNorm = try readVector("model.norm.weight", d)
+
+        let expertGS = min(max(1, groupSize), min(d, eHidden))
+        var layers = [Layer]()
+        layers.reserveCapacity(config.layers)
+        for l in 0..<config.layers {
+            try Task.checkCancellation()
+            let layer = try autoreleasepool { () throws -> Layer in
+                let p = "model.layers.\(l)."
+                let inNorm = try readVector(p + "input_layernorm.weight", d)
+                let postNorm = try readVector(p + "post_attention_layernorm.weight", d)
+                let qProj = try packQ4(p + "self_attn.q_proj.weight", g.queryWidth, d)
+                let kProj = try packQ4(p + "self_attn.k_proj.weight", g.kvWidth, d)
+                let vProj = try packQ4(p + "self_attn.v_proj.weight", g.kvWidth, d)
+                let oProj = try packQ4(p + "self_attn.o_proj.weight", d, g.queryWidth)
+
+                let qBias = parameters.names.contains(p + "self_attn.q_proj.bias")
+                    ? try readVector(p + "self_attn.q_proj.bias", g.queryWidth) : nil
+                let kBias = parameters.names.contains(p + "self_attn.k_proj.bias")
+                    ? try readVector(p + "self_attn.k_proj.bias", g.kvWidth) : nil
+                let vBias = parameters.names.contains(p + "self_attn.v_proj.bias")
+                    ? try readVector(p + "self_attn.v_proj.bias", g.kvWidth) : nil
+
+                let qNorm = parameters.names.contains(p + "self_attn.q_norm.weight")
+                    ? try readVector(p + "self_attn.q_norm.weight", g.width) : nil
+                let kNorm = parameters.names.contains(p + "self_attn.k_norm.weight")
+                    ? try readVector(p + "self_attn.k_norm.weight", g.width) : nil
+
+                let routerName: String
+                let expertPrefix: String
+                let upSuffix: String, gateSuffix: String, downSuffix: String
+                switch config.family {
+                case .mixtral:
+                    routerName = p + "block_sparse_moe.gate.weight"
+                    expertPrefix = p + "block_sparse_moe.experts."
+                    upSuffix = ".w3.weight"
+                    gateSuffix = ".w1.weight"
+                    downSuffix = ".w2.weight"
+                case .qwen2Moe, .qwen3Moe:
+                    routerName = p + "mlp.gate.weight"
+                    expertPrefix = p + "mlp.experts."
+                    upSuffix = ".up_proj.weight"
+                    gateSuffix = ".gate_proj.weight"
+                    downSuffix = ".down_proj.weight"
+                }
+
+                consumed.insert(routerName)
+                let router = try parameters.matrix(routerName, eCount, d)
+
+                var packedExperts = [(up: PackedWeights, gate: PackedWeights, down: PackedWeights)]()
+                packedExperts.reserveCapacity(eCount)
+                for e in 0..<eCount {
+                    try Task.checkCancellation()
+                    let packed = try autoreleasepool { () throws -> (up: PackedWeights, gate: PackedWeights, down: PackedWeights) in
+                        let upName = expertPrefix + "\(e)" + upSuffix
+                        let gateName = expertPrefix + "\(e)" + gateSuffix
+                        let downName = expertPrefix + "\(e)" + downSuffix
+                        consumed.insert(upName)
+                        consumed.insert(gateName)
+                        consumed.insert(downName)
+                        let u = try PackedWeights(parameters.matrix(upName, eHidden, d), bits: 4, groupSize: expertGS)
+                        let gt = try PackedWeights(parameters.matrix(gateName, eHidden, d), bits: 4, groupSize: expertGS)
+                        let dn = try PackedWeights(parameters.matrix(downName, d, eHidden), bits: 4, groupSize: expertGS)
+                        return (up: u, gate: gt, down: dn)
+                    }
+                    packedExperts.append(packed)
+                }
+
+                let routed = try QuantizedMetalExperts(
+                    router: router, packedExperts: packedExperts,
+                    topK: config.topK, normTopKProb: config.normTopKProb, metal: executor)
+
+                var sUp: ResidentPackedWeights?, sGate: ResidentPackedWeights?, sDown: ResidentPackedWeights?
+                var sExpertGate: [Float]?
+                if let sh = config.sharedExpertIntermediateSize {
+                    sUp = try packQ4(p + "mlp.shared_expert.up_proj.weight", sh, d)
+                    sGate = try packQ4(p + "mlp.shared_expert.gate_proj.weight", sh, d)
+                    sDown = try packQ4(p + "mlp.shared_expert.down_proj.weight", d, sh)
+                    let segName = p + "mlp.shared_expert_gate.weight"
+                    if parameters.names.contains(segName) {
+                        consumed.insert(segName)
+                        guard let loc = parameters.locations[segName],
+                            loc.shape == [1, d] || loc.shape == [d]
+                        else { throw AdaptiveError("invalid shared_expert_gate shape for \(segName)") }
+                        sExpertGate = try parameters.read(segName, loc.shape)
+                    }
+                }
+
+                return Layer(
+                    inputNorm: inNorm, postNorm: postNorm,
+                    qProj: qProj, kProj: kProj, vProj: vProj, oProj: oProj,
+                    qBias: qBias, kBias: kBias, vBias: vBias,
+                    qNorm: qNorm, kNorm: kNorm,
+                    routed: routed,
+                    sharedUp: sUp, sharedGate: sGate, sharedDown: sDown,
+                    sharedExpertGate: sExpertGate)
+            }
+            layers.append(layer)
+        }
+
+        try require(consumed == parameters.names, "unexpected MoE parameters")
+
+        try self.init(
+            layers: layers,
+            attention: g,
+            embeddingTable: .mapped(mappedEmb),
+            finalNorm: finalNorm,
+            lmHead: lmHead,
+            context: config.maxPositionEmbeddings,
+            ropeTheta: config.ropeTheta,
+            rmsNormEps: config.rmsNormEps,
+            stopTokens: config.stopTokens,
+            metal: executor,
+            identity: parameters.identity,
+            family: config.family,
+            normTopKProb: config.normTopKProb,
+            vocabulary: vocab)
     }
 
     /// Generates a deterministic in-memory Q4 `CompactMoEDecoder` (no downloads)
@@ -170,21 +511,50 @@ public final class CompactMoEDecoder: Sendable {
         }
 
         return try CompactMoEDecoder(
-            layers: layers, attention: attention, embeddings: emb, finalNorm: ones,
+            layers: layers, attention: attention, embeddingTable: .matrix(emb), finalNorm: ones,
             lmHead: lmHead, context: context, ropeTheta: 10_000, rmsNormEps: 1e-6,
             stopTokens: stopTokens, metal: metal)
     }
 
     private func embed(_ tokens: [Int]) throws -> Matrix {
-        let d = modelWidth
-        var out = [Float]()
-        out.reserveCapacity(tokens.count * d)
-        for tok in tokens {
-            try require((0..<vocabSize).contains(tok), "token id out of range")
-            let base = tok * d
-            out.append(contentsOf: embeddings.elements[base..<(base + d)])
+        try embeddingTable.embed(tokens)
+    }
+
+    private static func addRowBias(_ x: Matrix, bias: [Float]) throws -> Matrix {
+        let cols = x.columns
+        try require(bias.count == cols, "bias length mismatch")
+        var out = x.elements
+        for r in 0..<x.rows {
+            let base = r * cols
+            for c in 0..<cols {
+                out[base + c] += bias[c]
+            }
         }
-        return try Matrix(rows: tokens.count, columns: d, out)
+        return try Matrix(rows: x.rows, columns: cols, out)
+    }
+
+    private static func applyHeadRMSNorm(
+        _ x: Matrix, heads: Int, headWidth: Int, weight: [Float], eps: Float
+    ) throws -> Matrix {
+        try require(weight.count == headWidth, "head RMSNorm weight length mismatch")
+        let cols = x.columns
+        var out = x.elements
+        for r in 0..<x.rows {
+            let rowBase = r * cols
+            for h in 0..<heads {
+                let hBase = rowBase + h * headWidth
+                var sumSq: Float = 0
+                for c in 0..<headWidth {
+                    let v = out[hBase + c]
+                    sumSq = sumSq.addingProduct(v, v)
+                }
+                let inv = 1.0 / sqrtf(sumSq / Float(headWidth) + eps)
+                for c in 0..<headWidth {
+                    out[hBase + c] = out[hBase + c] * inv * weight[c]
+                }
+            }
+        }
+        return try Matrix(rows: x.rows, columns: cols, out)
     }
 
     private static func rmsNorm(_ x: Matrix, weight: [Float], eps: Float) throws -> Matrix {
@@ -243,9 +613,18 @@ public final class CompactMoEDecoder: Sendable {
 
         for (idx, layer) in layers.enumerated() {
             let norm1 = try Self.rmsNorm(h, weight: layer.inputNorm, eps: rmsNormEps)
-            let qRaw = try layer.qProj.project(norm1)
-            let kRaw = try layer.kProj.project(norm1)
-            let v = try layer.vProj.project(norm1)
+            var qRaw = try layer.qProj.project(norm1)
+            var kRaw = try layer.kProj.project(norm1)
+            var v = try layer.vProj.project(norm1)
+            if let qBias = layer.qBias { qRaw = try Self.addRowBias(qRaw, bias: qBias) }
+            if let kBias = layer.kBias { kRaw = try Self.addRowBias(kRaw, bias: kBias) }
+            if let vBias = layer.vBias { v = try Self.addRowBias(v, bias: vBias) }
+            if let qNorm = layer.qNorm {
+                qRaw = try Self.applyHeadRMSNorm(qRaw, heads: attention.heads, headWidth: attention.width, weight: qNorm, eps: rmsNormEps)
+            }
+            if let kNorm = layer.kNorm {
+                kRaw = try Self.applyHeadRMSNorm(kRaw, heads: attention.kvHeads, headWidth: attention.width, weight: kNorm, eps: rmsNormEps)
+            }
 
             let q = try Self.applyRoPE(qRaw, heads: attention.heads, headWidth: attention.width, startPosition: startPosition, theta: ropeTheta)
             let k = try Self.applyRoPE(kRaw, heads: attention.kvHeads, headWidth: attention.width, startPosition: startPosition, theta: ropeTheta)
@@ -267,7 +646,25 @@ public final class CompactMoEDecoder: Sendable {
             if let sUp = layer.sharedUp, let sGate = layer.sharedGate, let sDown = layer.sharedDown {
                 let u = try sUp.project(norm2)
                 let g = try sGate.project(norm2).silu()
-                let sOut = try sDown.project(g.combine(u, *))
+                var sOut = try sDown.project(g.combine(u, *))
+                if let gateW = layer.sharedExpertGate {
+                    let cols = sOut.columns
+                    let d = norm2.columns
+                    var gated = sOut.elements
+                    for r in 0..<sOut.rows {
+                        let nBase = r * d
+                        var z: Float = 0
+                        for c in 0..<d {
+                            z = z.addingProduct(gateW[c], norm2.elements[nBase + c])
+                        }
+                        let s = 1.0 / (1.0 + expf(-z))
+                        let oBase = r * cols
+                        for c in 0..<cols {
+                            gated[oBase + c] *= s
+                        }
+                    }
+                    sOut = try Matrix(rows: sOut.rows, columns: cols, gated)
+                }
                 ffn = try ffn.combine(sOut, +)
             }
             h = try h.combine(ffn, +)

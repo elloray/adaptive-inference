@@ -33,6 +33,7 @@ struct QuantizedMetalExperts: Sendable {
     let expertCount: Int
     let topK: Int
     let groupSize: Int
+    let normTopKProb: Bool
     let bytesPerExpert: Int
 
     private let routerBuffer: MetalAllocation
@@ -58,6 +59,7 @@ struct QuantizedMetalExperts: Sendable {
         experts: [(up: Matrix, gate: Matrix, down: Matrix)],
         topK: Int,
         groupSize: Int = 64,
+        normTopKProb: Bool = true,
         metal: MetalExecutor
     ) throws {
         guard !experts.isEmpty, router.rows == experts.count, topK > 0, topK <= experts.count else {
@@ -126,6 +128,7 @@ struct QuantizedMetalExperts: Sendable {
         self.expertCount = experts.count
         self.topK = topK
         self.groupSize = groupSize
+        self.normTopKProb = normTopKProb
         self.bytesPerExpert = (2 * upBytes + downBytes) + (2 * upScales + downScales) * MemoryLayout<Float>.stride
         self.routerBuffer = try MetalAllocation(metal.copy(router.elements))
         self.qBytesBank = try MetalAllocation(metal.copy(allBytes))
@@ -138,6 +141,7 @@ struct QuantizedMetalExperts: Sendable {
         router: Matrix,
         packedExperts: [(up: PackedWeights, gate: PackedWeights, down: PackedWeights)],
         topK: Int,
+        normTopKProb: Bool = true,
         metal: MetalExecutor
     ) throws {
         guard !packedExperts.isEmpty, router.rows == packedExperts.count, topK > 0, topK <= packedExperts.count else {
@@ -176,6 +180,7 @@ struct QuantizedMetalExperts: Sendable {
         self.expertCount = packedExperts.count
         self.topK = topK
         self.groupSize = gs
+        self.normTopKProb = normTopKProb
         self.bytesPerExpert = perExpertBytes
         self.routerBuffer = try MetalAllocation(metal.copy(router.elements))
         self.qBytesBank = try MetalAllocation(metal.copy(allBytes))
@@ -237,6 +242,7 @@ struct QuantizedMetalExperts: Sendable {
                 UInt32(rows), UInt32(inputWidth), UInt32(outputWidth), UInt32(expertCount),
                 UInt32(topK), UInt32(hiddenWidth), UInt32(groupSize), UInt32(lanes),
                 UInt32(inGroups), UInt32(hidGroups), UInt32(sg), UInt32(nrDown),
+                UInt32(normTopKProb ? 1 : 0),
             ]
         }
 
@@ -407,6 +413,7 @@ struct QuantizedMetalExperts: Sendable {
             uint rows, width, output, experts;
             uint k, hidden, group, lanes;
             uint inGroups, hidGroups, sg, nrDown;
+            uint normTopK;
         };
         struct QExpert {
             uint upBytes, upScales;
@@ -479,6 +486,28 @@ struct QuantizedMetalExperts: Sendable {
             device float *mass [[buffer(4)]],
             uint row [[thread_position_in_grid]]) {
             uint base = row * p.experts, start = row * p.k;
+            if (p.normTopK == 0u) {
+                float maxAll = -INFINITY;
+                for (uint e = 0u; e < p.experts; ++e) {
+                    maxAll = max(maxAll, scores[base + e]);
+                }
+                float sumAll = 0.0f;
+                for (uint e = 0u; e < p.experts; ++e) {
+                    sumAll += exp(scores[base + e] - maxAll);
+                }
+                for (uint j = 0u; j < p.k; ++j) {
+                    uint id = 0u;
+                    float best = -INFINITY;
+                    for (uint e = 0u; e < p.experts; ++e) {
+                        float v = scores[base + e];
+                        if (v > best) { id = e; best = v; }
+                    }
+                    scores[base + id] = -INFINITY;
+                    ids[start + j] = id;
+                    mass[start + j] = checked(exp(best - maxAll) / sumAll, invalid);
+                }
+                return;
+            }
             float high = 0.0f, total = 0.0f;
             for (uint j = 0u; j < p.k; ++j) {
                 uint id = 0u;

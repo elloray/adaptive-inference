@@ -37,6 +37,8 @@ public struct MoEConfiguration: Sendable {
         let norm_topk_prob: Bool?
         let rope_theta: Float?
         let rms_norm_eps: Float?
+        let tie_word_embeddings: Bool?
+        let attention_bias: Bool?
         let eos_token_id: EndTokens?
     }
 
@@ -51,6 +53,8 @@ public struct MoEConfiguration: Sendable {
     public let moeIntermediateSize: Int
     public let sharedExpertIntermediateSize: Int?
     public let normTopKProb: Bool
+    public let tieWordEmbeddings: Bool
+    public let attentionBias: Bool
     public let ropeTheta: Float
     public let rmsNormEps: Float
     public let stopTokens: Set<Int>
@@ -123,6 +127,8 @@ public struct MoEConfiguration: Sendable {
             moeIntermediateSize: expertHidden,
             sharedExpertIntermediateSize: raw.shared_expert_intermediate_size,
             normTopKProb: raw.norm_topk_prob ?? (family != .qwen2Moe),
+            tieWordEmbeddings: raw.tie_word_embeddings ?? false,
+            attentionBias: raw.attention_bias ?? (family == .qwen2Moe),
             ropeTheta: theta,
             rmsNormEps: eps,
             stopTokens: stops)

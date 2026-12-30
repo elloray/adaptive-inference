@@ -135,10 +135,7 @@ private actor CompactScheduledDraft: SpeculativeDraftModel {
 
         // Mid-window EOS truncation parity.
         let eosTok = ar.tokens[6]
-        let eosModel = try CompactMoEDecoder(
-            layers: model.layers, attention: model.attention, embeddings: model.embeddings,
-            finalNorm: model.finalNorm, lmHead: model.lmHead, context: model.context,
-            ropeTheta: model.ropeTheta, rmsNormEps: model.rmsNormEps, stopTokens: [eosTok], metal: metal)
+        let eosModel = try model.withStopTokens([eosTok])
         let eosTarget = try CompactMoESpeculativeTarget(model: eosModel)
         let eosAR = try await eosTarget.generateGreedyAR(prompt: prompt, maximumTokens: maxGen)
         let expectedLen = (ar.tokens.firstIndex(of: eosTok) ?? 6) + 1
@@ -169,4 +166,397 @@ private actor CompactScheduledDraft: SpeculativeDraftModel {
     #expect(dGen.tokens == arRef.tokens && mGen.tokens == arRef.tokens)
     #expect(mGen.totalDraftTokens < dGen.totalDraftTokens)
     #expect(mGen.totalLogicalRoutedWeightBytes < dGen.totalLogicalRoutedWeightBytes)
+}
+
+// MARK: - Local Synthetic Safetensors Helpers (no downloads, strictly under /tmp)
+
+private enum SyntheticDType: String {
+    case f16 = "F16"
+    case bf16 = "BF16"
+    case f32 = "F32"
+}
+
+private struct SyntheticShardWriter {
+    var table = [String: Any]()
+    var payload = Data()
+    var seed: UInt64
+
+    init(seed: UInt64) { self.seed = seed }
+
+    private mutating func nextVal(scale: Float) -> Float {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        let u = Float(Int64(bitPattern: (seed >> 40)) - (1 << 23)) / Float(1 << 23)
+        return u * scale
+    }
+
+    mutating func add(
+        _ name: String,
+        shape: [Int],
+        dtype: SyntheticDType,
+        fillOnes: Bool = false,
+        scale: Float = 0.2
+    ) {
+        let start = payload.count
+        let count = shape.reduce(1, *)
+        for _ in 0..<count {
+            let v: Float = fillOnes ? 1.0 : nextVal(scale: scale)
+            switch dtype {
+            case .f32:
+                withUnsafeBytes(of: v.bitPattern.littleEndian) { payload.append(contentsOf: $0) }
+            case .f16:
+                withUnsafeBytes(of: Float16(v).bitPattern.littleEndian) { payload.append(contentsOf: $0) }
+            case .bf16:
+                let hi = UInt16(v.bitPattern >> 16)
+                withUnsafeBytes(of: hi.littleEndian) { payload.append(contentsOf: $0) }
+            }
+        }
+        table[name] = ["dtype": dtype.rawValue, "shape": shape, "data_offsets": [start, payload.count]]
+    }
+
+    func encode() throws -> Data {
+        var header = try JSONSerialization.data(withJSONObject: table, options: [.sortedKeys])
+        while !header.count.isMultiple(of: 8) { header.append(32) }
+        let prefix = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) }
+        return prefix + header + payload
+    }
+}
+
+private func writeSyntheticTokenizer(to dir: URL, vocabSize: Int) throws {
+    var vocab = [String: Int]()
+    for i in 0..<vocabSize { vocab["t\(i)"] = i }
+    let json: [String: Any] = [
+        "model": ["type": "WordLevel", "vocab": vocab],
+        "pre_tokenizer": ["type": "Whitespace"],
+        "added_tokens": [],
+    ]
+    let data = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+    try data.write(to: dir.appending(path: "tokenizer.json"), options: .atomic)
+}
+
+private func makeTempMoEDir(_ label: String) throws -> URL {
+    let url = URL(fileURLWithPath: "/tmp")
+        .appending(path: "adaptive-moe-test-\(label)-\(UUID().uuidString)", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func cpuMoEReference(
+    x: Matrix,
+    router: Matrix,
+    experts: [(up: Matrix, gate: Matrix, down: Matrix)],
+    topK: Int,
+    normTopKProb: Bool
+) -> [Float] {
+    let rows = x.rows, d = x.columns, eCount = experts.count, h = experts[0].up.rows, outD = experts[0].down.rows
+    func silu(_ v: Float) -> Float {
+        let e = expf(-abs(v))
+        return v >= 0 ? v / (1 + e) : v * e / (1 + e)
+    }
+    var out = [Float](repeating: 0, count: rows * outD)
+    for r in 0..<rows {
+        let xBase = r * d
+        var scores = [Float](repeating: 0, count: eCount)
+        for e in 0..<eCount {
+            var s: Float = 0
+            for c in 0..<d { s = s.addingProduct(x.elements[xBase + c], router.elements[e * d + c]) }
+            scores[e] = s
+        }
+        var maxAll = -Float.infinity
+        for v in scores { if v > maxAll { maxAll = v } }
+        var sumAll: Float = 0
+        for v in scores { sumAll += expf(v - maxAll) }
+
+        var chosen = [(id: Int, score: Float)]()
+        var work = scores
+        for _ in 0..<topK {
+            var bestI = 0, bestV = -Float.infinity
+            for e in 0..<eCount where work[e] > bestV { bestV = work[e]; bestI = e }
+            work[bestI] = -Float.infinity
+            chosen.append((bestI, bestV))
+        }
+        let weights: [Float]
+        if normTopKProb {
+            let hi = chosen[0].score
+            let exps = chosen.map { expf($0.score - hi) }
+            let sum = exps.reduce(0, +)
+            weights = exps.map { $0 / sum }
+        } else {
+            weights = chosen.map { expf($0.score - maxAll) / sumAll }
+        }
+
+        for (slotIdx, pick) in chosen.enumerated() {
+            let w = weights[slotIdx]
+            let exp = experts[pick.id]
+            var act = [Float](repeating: 0, count: h)
+            for j in 0..<h {
+                var u: Float = 0, g: Float = 0
+                for c in 0..<d {
+                    let xv = x.elements[xBase + c]
+                    u = u.addingProduct(xv, exp.up.elements[j * d + c])
+                    g = g.addingProduct(xv, exp.gate.elements[j * d + c])
+                }
+                act[j] = silu(g) * u
+            }
+            for o in 0..<outD {
+                var acc: Float = 0
+                for j in 0..<h { acc = acc.addingProduct(act[j], exp.down.elements[o * h + j]) }
+                out[r * outD + o] += w * acc
+            }
+        }
+    }
+    return out
+}
+
+@Test func q4MoEUnnormalizedTopKMatchesCPUReference() throws {
+    guard let metal = try? MetalExecutor() else { return }
+    let d = 64, h = 64, eCount = 8, topK = 2, rows = 6
+    var state: UInt64 = 12345
+    func randMat(_ r: Int, _ c: Int, _ scale: Float) throws -> Matrix {
+        var vals = [Float](repeating: 0, count: r * c)
+        for i in 0..<vals.count {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            vals[i] = (Float(Int64(bitPattern: (state >> 40)) - (1 << 23)) / Float(1 << 23)) * scale
+        }
+        return try Matrix(rows: r, columns: c, vals)
+    }
+    let x = try randMat(rows, d, 0.8)
+    let router = try randMat(eCount, d, 0.6)
+    let experts = try (0..<eCount).map { _ in
+        (up: try randMat(h, d, 0.25), gate: try randMat(h, d, 0.25), down: try randMat(d, h, 0.25))
+    }
+
+    let qUnnorm = try QuantizedMetalExperts(
+        router: router, experts: experts, topK: topK, groupSize: 64, normTopKProb: false, metal: metal)
+    let qNorm = try QuantizedMetalExperts(
+        router: router, experts: experts, topK: topK, groupSize: 64, normTopKProb: true, metal: metal)
+
+    let unclustered = try qUnnorm.run(x, metal: metal, strategy: .unclustered)
+    let clustered = try qUnnorm.run(x, metal: metal, strategy: .clustered)
+    let normOut = try qNorm.run(x, metal: metal, strategy: .unclustered)
+    let cpuRef = cpuMoEReference(x: x, router: router, experts: experts, topK: topK, normTopKProb: false)
+
+    var maxClusterDiff: Float = 0
+    var maxNormDiff: Float = 0
+    var maxRefErr: Float = 0
+    var maxRefMag: Float = 1e-6
+    for i in 0..<cpuRef.count {
+        maxClusterDiff = max(maxClusterDiff, abs(unclustered.output.elements[i] - clustered.output.elements[i]))
+        maxNormDiff = max(maxNormDiff, abs(unclustered.output.elements[i] - normOut.output.elements[i]))
+        maxRefErr = max(maxRefErr, abs(unclustered.output.elements[i] - cpuRef[i]))
+        maxRefMag = max(maxRefMag, abs(cpuRef[i]))
+    }
+    #expect(maxClusterDiff < 1e-4)
+    #expect(maxNormDiff > 1e-2)
+    #expect(maxRefErr / maxRefMag < 0.25)
+}
+
+@Test func safetensorsQwen2MoESingleShardLoaderAndBitExactSDParity() async throws {
+    guard let metal = try? MetalExecutor() else { return }
+    let dir = try makeTempMoEDir("qwen2moe")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let d = 32, eHidden = 32, sHidden = 16, vocab = 32, heads = 4, kvHeads = 4, headDim = 8
+    let layers = 2, eCount = 4, topK = 2
+    let config: [String: Any] = [
+        "model_type": "qwen2_moe", "hidden_act": "silu",
+        "hidden_size": d, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kvHeads,
+        "vocab_size": vocab, "max_position_embeddings": 64,
+        "num_experts": eCount, "num_experts_per_tok": topK,
+        "moe_intermediate_size": eHidden,
+        "shared_expert_intermediate_size": sHidden,
+        "norm_topk_prob": false,
+        "tie_word_embeddings": true,
+        "eos_token_id": [31],
+    ]
+    try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
+        .write(to: dir.appending(path: "config.json"), options: .atomic)
+    try writeSyntheticTokenizer(to: dir, vocabSize: vocab)
+
+    var writer = SyntheticShardWriter(seed: 101)
+    writer.add("model.embed_tokens.weight", shape: [vocab, d], dtype: .f16, scale: 0.35)
+    writer.add("model.norm.weight", shape: [d], dtype: .f16, fillOnes: true)
+    for l in 0..<layers {
+        let p = "model.layers.\(l)."
+        writer.add(p + "input_layernorm.weight", shape: [d], dtype: .f16, fillOnes: true)
+        writer.add(p + "post_attention_layernorm.weight", shape: [d], dtype: .f16, fillOnes: true)
+        writer.add(p + "self_attn.q_proj.weight", shape: [heads * headDim, d], dtype: .f16)
+        writer.add(p + "self_attn.k_proj.weight", shape: [kvHeads * headDim, d], dtype: .f16)
+        writer.add(p + "self_attn.v_proj.weight", shape: [kvHeads * headDim, d], dtype: .f16)
+        writer.add(p + "self_attn.o_proj.weight", shape: [d, heads * headDim], dtype: .f16)
+        writer.add(p + "self_attn.q_proj.bias", shape: [heads * headDim], dtype: .f16, scale: 0.05)
+        writer.add(p + "self_attn.k_proj.bias", shape: [kvHeads * headDim], dtype: .f16, scale: 0.05)
+        writer.add(p + "self_attn.v_proj.bias", shape: [kvHeads * headDim], dtype: .f16, scale: 0.05)
+        writer.add(p + "mlp.gate.weight", shape: [eCount, d], dtype: .f16, scale: 0.4)
+        for e in 0..<eCount {
+            writer.add(p + "mlp.experts.\(e).up_proj.weight", shape: [eHidden, d], dtype: .f16)
+            writer.add(p + "mlp.experts.\(e).gate_proj.weight", shape: [eHidden, d], dtype: .f16)
+            writer.add(p + "mlp.experts.\(e).down_proj.weight", shape: [d, eHidden], dtype: .f16)
+        }
+        writer.add(p + "mlp.shared_expert.up_proj.weight", shape: [sHidden, d], dtype: .f16)
+        writer.add(p + "mlp.shared_expert.gate_proj.weight", shape: [sHidden, d], dtype: .f16)
+        writer.add(p + "mlp.shared_expert.down_proj.weight", shape: [d, sHidden], dtype: .f16)
+        writer.add(p + "mlp.shared_expert_gate.weight", shape: [1, d], dtype: .f16, scale: 0.2)
+    }
+    try writer.encode().write(to: dir.appending(path: "model.safetensors"), options: .atomic)
+
+    let model = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal)
+    #expect(model.family == .qwen2Moe && !model.normTopKProb)
+    #expect(model.identity != nil && model.mappedEmbeddingBytes == vocab * d * 2)
+    let _ = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, trustedDigest: model.identity)
+    #expect(throws: AdaptiveError.self) {
+        _ = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, trustedDigest: "0000-wrong-digest")
+    }
+
+    let encoded = try model.encode("t1 t2 t3 t4 t1 t2")
+    #expect(encoded == [1, 2, 3, 4, 1, 2])
+    let decoded = try model.decode([1, 2, 3])
+    #expect(decoded == "t1 t2 t3")
+
+    let target = try CompactMoESpeculativeTarget(model: model)
+    let ar = try await target.generateGreedyAR(prompt: encoded, maximumTokens: 16)
+    let dec = try HeterogeneousSpeculativeDecoder(
+        draft: SuffixNGramDraft(maxNGramOrder: 4), target: target,
+        maxDraftTokens: 4, moePolicy: MoEHorizonPolicy())
+    let gen = try await dec.generate(prompt: encoded, maximumTokens: 16)
+    #expect(gen.tokens == ar.tokens)
+}
+
+@Test func safetensorsMixtralMultiShardLoaderAndBitExactSDParity() async throws {
+    guard let metal = try? MetalExecutor() else { return }
+    let dir = try makeTempMoEDir("mixtral")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let d = 32, eHidden = 32, vocab = 32, heads = 4, kvHeads = 2, headDim = 8
+    let layers = 2, eCount = 4, topK = 2
+    let config: [String: Any] = [
+        "model_type": "mixtral", "hidden_act": "silu",
+        "hidden_size": d, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kvHeads,
+        "head_dim": headDim, "vocab_size": vocab, "max_position_embeddings": 64,
+        "num_local_experts": eCount, "num_experts_per_tok": topK,
+        "intermediate_size": eHidden,
+        "norm_topk_prob": true,
+        "tie_word_embeddings": false,
+    ]
+    try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
+        .write(to: dir.appending(path: "config.json"), options: .atomic)
+    try writeSyntheticTokenizer(to: dir, vocabSize: vocab)
+
+    let shard1Name = "model-00001-of-00002.safetensors"
+    let shard2Name = "model-00002-of-00002.safetensors"
+    var s1 = SyntheticShardWriter(seed: 202)
+    var s2 = SyntheticShardWriter(seed: 303)
+    var weightMap = [String: String]()
+
+    func addTo(_ name: String, shape: [Int], shard: Int, dtype: SyntheticDType, fillOnes: Bool = false, scale: Float = 0.2) {
+        if shard == 1 {
+            s1.add(name, shape: shape, dtype: dtype, fillOnes: fillOnes, scale: scale)
+            weightMap[name] = shard1Name
+        } else {
+            s2.add(name, shape: shape, dtype: dtype, fillOnes: fillOnes, scale: scale)
+            weightMap[name] = shard2Name
+        }
+    }
+
+    addTo("model.embed_tokens.weight", shape: [vocab, d], shard: 1, dtype: .bf16, scale: 0.35)
+    addTo("lm_head.weight", shape: [vocab, d], shard: 2, dtype: .f16, scale: 0.25)
+    addTo("model.norm.weight", shape: [d], shard: 2, dtype: .f16, fillOnes: true)
+    for l in 0..<layers {
+        let p = "model.layers.\(l)."
+        let shard = l == 0 ? 1 : 2
+        let dt: SyntheticDType = l == 0 ? .bf16 : .f16
+        addTo(p + "input_layernorm.weight", shape: [d], shard: shard, dtype: dt, fillOnes: true)
+        addTo(p + "post_attention_layernorm.weight", shape: [d], shard: shard, dtype: dt, fillOnes: true)
+        addTo(p + "self_attn.q_proj.weight", shape: [heads * headDim, d], shard: shard, dtype: dt)
+        addTo(p + "self_attn.k_proj.weight", shape: [kvHeads * headDim, d], shard: shard, dtype: dt)
+        addTo(p + "self_attn.v_proj.weight", shape: [kvHeads * headDim, d], shard: shard, dtype: dt)
+        addTo(p + "self_attn.o_proj.weight", shape: [d, heads * headDim], shard: shard, dtype: dt)
+        addTo(p + "block_sparse_moe.gate.weight", shape: [eCount, d], shard: shard, dtype: dt, scale: 0.4)
+        for e in 0..<eCount {
+            addTo(p + "block_sparse_moe.experts.\(e).w1.weight", shape: [eHidden, d], shard: shard, dtype: dt)
+            addTo(p + "block_sparse_moe.experts.\(e).w2.weight", shape: [d, eHidden], shard: shard, dtype: dt)
+            addTo(p + "block_sparse_moe.experts.\(e).w3.weight", shape: [eHidden, d], shard: shard, dtype: dt)
+        }
+    }
+    try s1.encode().write(to: dir.appending(path: shard1Name), options: .atomic)
+    try s2.encode().write(to: dir.appending(path: shard2Name), options: .atomic)
+    let indexData = try JSONSerialization.data(withJSONObject: ["weight_map": weightMap], options: [.sortedKeys])
+    try indexData.write(to: dir.appending(path: "model.safetensors.index.json"), options: .atomic)
+
+    let model = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal)
+    #expect(model.family == .mixtral && model.normTopKProb && model.mappedEmbeddingBytes == vocab * d * 2)
+    let target = try CompactMoESpeculativeTarget(model: model)
+    let prompt = [0, 3, 5, 7, 0, 3]
+    let ar = try await target.generateGreedyAR(prompt: prompt, maximumTokens: 16)
+    let dec = try HeterogeneousSpeculativeDecoder(
+        draft: SuffixNGramDraft(maxNGramOrder: 4), target: target,
+        maxDraftTokens: 4, moePolicy: MoEHorizonPolicy())
+    let gen = try await dec.generate(prompt: prompt, maximumTokens: 16)
+    #expect(gen.tokens == ar.tokens)
+
+    // Extra unexpected tensor must be rejected.
+    s2.add("model.unexpected_extra.weight", shape: [4], dtype: .f16)
+    weightMap["model.unexpected_extra.weight"] = shard2Name
+    try s2.encode().write(to: dir.appending(path: shard2Name), options: .atomic)
+    let badIndex = try JSONSerialization.data(withJSONObject: ["weight_map": weightMap], options: [.sortedKeys])
+    try badIndex.write(to: dir.appending(path: "model.safetensors.index.json"), options: .atomic)
+    #expect(throws: AdaptiveError.self) {
+        _ = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal)
+    }
+}
+
+@Test func safetensorsQwen3MoEWithQKNormLoaderAndBitExactSDParity() async throws {
+    guard let metal = try? MetalExecutor() else { return }
+    let dir = try makeTempMoEDir("qwen3moe")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let d = 32, eHidden = 32, vocab = 32, heads = 4, kvHeads = 2, headDim = 8
+    let layers = 2, eCount = 4, topK = 2
+    let config: [String: Any] = [
+        "model_type": "qwen3_moe", "hidden_act": "silu",
+        "hidden_size": d, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kvHeads,
+        "head_dim": headDim, "vocab_size": vocab, "max_position_embeddings": 64,
+        "num_experts": eCount, "num_experts_per_tok": topK,
+        "moe_intermediate_size": eHidden,
+        "norm_topk_prob": true,
+        "tie_word_embeddings": true,
+    ]
+    try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
+        .write(to: dir.appending(path: "config.json"), options: .atomic)
+    try writeSyntheticTokenizer(to: dir, vocabSize: vocab)
+
+    var writer = SyntheticShardWriter(seed: 404)
+    writer.add("model.embed_tokens.weight", shape: [vocab, d], dtype: .f32, scale: 0.35)
+    writer.add("model.norm.weight", shape: [d], dtype: .f32, fillOnes: true)
+    for l in 0..<layers {
+        let p = "model.layers.\(l)."
+        writer.add(p + "input_layernorm.weight", shape: [d], dtype: .f32, fillOnes: true)
+        writer.add(p + "post_attention_layernorm.weight", shape: [d], dtype: .f32, fillOnes: true)
+        writer.add(p + "self_attn.q_proj.weight", shape: [heads * headDim, d], dtype: .f32)
+        writer.add(p + "self_attn.k_proj.weight", shape: [kvHeads * headDim, d], dtype: .f32)
+        writer.add(p + "self_attn.v_proj.weight", shape: [kvHeads * headDim, d], dtype: .f32)
+        writer.add(p + "self_attn.o_proj.weight", shape: [d, heads * headDim], dtype: .f32)
+        writer.add(p + "self_attn.q_norm.weight", shape: [headDim], dtype: .f32, fillOnes: true)
+        writer.add(p + "self_attn.k_norm.weight", shape: [headDim], dtype: .f32, fillOnes: true)
+        writer.add(p + "mlp.gate.weight", shape: [eCount, d], dtype: .f32, scale: 0.4)
+        for e in 0..<eCount {
+            writer.add(p + "mlp.experts.\(e).up_proj.weight", shape: [eHidden, d], dtype: .f32)
+            writer.add(p + "mlp.experts.\(e).gate_proj.weight", shape: [eHidden, d], dtype: .f32)
+            writer.add(p + "mlp.experts.\(e).down_proj.weight", shape: [d, eHidden], dtype: .f32)
+        }
+    }
+    try writer.encode().write(to: dir.appending(path: "model.safetensors"), options: .atomic)
+
+    let model = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal)
+    #expect(model.family == .qwen3Moe && model.normTopKProb && model.mappedEmbeddingBytes == vocab * d * 4)
+    let target = try CompactMoESpeculativeTarget(model: model)
+    let prompt = [2, 5, 8, 11, 2, 5]
+    let ar = try await target.generateGreedyAR(prompt: prompt, maximumTokens: 16)
+    let dec = try HeterogeneousSpeculativeDecoder(
+        draft: SuffixNGramDraft(maxNGramOrder: 4), target: target,
+        maxDraftTokens: 4, moePolicy: MoEHorizonPolicy())
+    let gen = try await dec.generate(prompt: prompt, maximumTokens: 16)
+    #expect(gen.tokens == ar.tokens)
 }
