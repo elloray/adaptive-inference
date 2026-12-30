@@ -77,9 +77,53 @@ struct StreamState: Sendable {
 
     mutating func append(_ input: Matrix) async throws -> Matrix {
         try require(input.columns == binding.program.inputWidth, "invalid streaming input channels")
-        return try await consume(rows: input.rows, lastOnly: false) { range in
+        return try await consume(rows: input.rows, lastOnly: false, allowMultiRowDecode: false) { range in
             .host(try range.count == input.rows ? input : input.taking(range))
         }
+    }
+
+    /// Multi-row speculative verification append on an already-prefilled stream.
+    /// Allows `1 ... (capacity - position)` rows in one pass when all layers
+    /// support dynamic batch shapes (e.g., sparse-only `MetalExperts` + causal KV).
+    mutating func appendBatch(_ input: Matrix) async throws -> Matrix {
+        try require(
+            position > 0 && input.rows >= 1 && input.rows <= capacity - position
+                && input.columns == binding.program.inputWidth,
+            "invalid streaming batch append")
+        return try await consume(rows: input.rows, lastOnly: false, allowMultiRowDecode: true) { range in
+            .host(try range.count == input.rows ? input : input.taking(range))
+        }
+    }
+
+    /// Returns true if this stream can roll back to `newPosition` in `O(1)`
+    /// without losing overwritten sliding-window or non-KV recurrent history.
+    func canRollback(to newPosition: Int) -> Bool {
+        guard valid && newPosition >= 0 && newPosition <= position else { return false }
+        guard binding.schema.slots.allSatisfy({ $0.kind == .keyValue || $0.kind == .position }) else {
+            return false
+        }
+        if binding.kernels == nil {
+            return pages.values.allSatisfy { $0.canRollback(to: newPosition) }
+        }
+        for slot in binding.schema.slots where slot.kind == .keyValue {
+            if let window = slot.window, position > min(window, capacity) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Rewinds the committed stream cursor to `newPosition` in `O(1)` for
+    /// speculative decoding rejection recovery.
+    mutating func rollback(to newPosition: Int) throws {
+        try require(canRollback(to: newPosition), "stream state cannot roll back to \(newPosition)")
+        if newPosition == position { return }
+        if binding.kernels == nil {
+            for kv in pages.values {
+                try kv.rollback(to: newPosition)
+            }
+        }
+        position = newPosition
     }
 
     /// A single completed tile can enter the decoder on its existing
@@ -98,10 +142,12 @@ struct StreamState: Sendable {
     }
 
     private mutating func consume(
-        rows: Int, lastOnly: Bool, observe: Bool = false, read: @Sendable (Range<Int>) throws -> StageActivation
+        rows: Int, lastOnly: Bool, observe: Bool = false, allowMultiRowDecode: Bool = false,
+        read: @Sendable (Range<Int>) throws -> StageActivation
     ) async throws -> Matrix {
         let program = binding.program
-        guard valid, rows == (position == 0 ? binding.promptRows : 1), rows <= capacity - position,
+        let validRows = position == 0 ? (rows == binding.promptRows) : (allowMultiRowDecode ? (rows >= 1) : (rows == 1))
+        guard valid, validRows, rows <= capacity - position,
             let width = program.graph.shapes[program.output]?.dimensions.last
         else { throw AdaptiveError("invalid streaming append") }
         try Task.checkCancellation()
@@ -116,7 +162,7 @@ struct StreamState: Sendable {
                 // never the tile shape, selects the continuation schedule.
                 let local = binding.placement.promptOnlyRegions && position >= binding.promptRows
                 let path = local ? GeneratedPath.empty : binding.placement.path
-                let prepared: [RegionExecutable]? = local ? [] : binding.prepared[input.rows]
+                let prepared: [RegionExecutable]? = (local || path.blocks.isEmpty) ? [] : binding.prepared[input.rows]
                 guard input.rows == end - start, input.columns == program.inputWidth, let blocks = prepared
                 else { throw AdaptiveError("invalid chunk or missing specialization") }
                 // Each layer sees this chunk and its own committed prefix.
@@ -125,10 +171,15 @@ struct StreamState: Sendable {
                 let experts: [String: ExpertExecution]
                 if let phases = binding.placement.experts {
                     let mode = position < binding.promptRows ? phases.prompt.mode : phases.decode.mode
-                    guard let items = binding.experts[.init(rows: input.rows, mode: mode)] else {
+                    let direct = binding.experts[.init(rows: input.rows, mode: mode)]
+                    let fallback = (mode == .gpu) ? binding.experts[.init(rows: 1, mode: .gpu)] : nil
+                    if let items = direct {
+                        experts = items
+                    } else if let items = fallback, items.values.allSatisfy({ $0.shared == nil }) {
+                        experts = items
+                    } else {
                         throw AdaptiveError("missing expert phase")
                     }
-                    experts = items
                 } else { experts = [:] }
                 try await execute(&values, path: path, blocks: blocks, experts: experts)
                 if observe { entrance = values.entrance }

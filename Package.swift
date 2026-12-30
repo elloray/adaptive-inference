@@ -14,6 +14,7 @@ let package = Package(
             cSettings: [.define("ACCELERATE_NEW_LAPACK")]
         ),
         .executableTarget(name: "AdaptiveCLI", dependencies: ["AdaptiveInference"]),
+        .executableTarget(name: "MoEBench", dependencies: ["AdaptiveInference"], path: "Sources/MoEBench"),
         .executableTarget(name: "SpeechLab", dependencies: ["AdaptiveInference"], path: "experiments/Measurement"),
         .executableTarget(name: "SequenceLab", dependencies: ["AdaptiveInference"], path: "experiments/Sequence"),
         .testTarget(name: "AdaptiveInferenceTests", dependencies: ["AdaptiveInference"]),

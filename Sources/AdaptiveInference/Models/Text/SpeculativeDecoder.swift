@@ -15,6 +15,83 @@ public protocol SpeculativeTargetModel: Sendable {
     /// Returns `draftTokens.count + 1` logit rows: row `i` predicts the token
     /// following `(prefix + draftTokens[..<i])`.
     func verifyBatch(prefix: [Int], draftTokens: [Int]) async throws -> [[Float]]
+    /// Returns logits alongside optional per-step MoE telemetry so the
+    /// controller can react to unique-expert bandwidth expansion.
+    func verifyBatchDetailed(
+        prefix: [Int], draftTokens: [Int]
+    ) async throws -> (logits: [[Float]], telemetry: SpeculativeVerificationTelemetry?)
+}
+
+/// Per-verification-step aggregate MoE expert telemetry (privacy-preserving:
+/// never contains expert IDs or token contents).
+public struct SpeculativeVerificationTelemetry: Codable, Equatable, Sendable {
+    public let uniqueExperts: Int
+    public let selections: Int
+    public let logicalRoutedWeightBytes: Int
+    public let expertLayers: Int
+    public let topK: Int
+    public let totalExperts: Int
+
+    public init(
+        uniqueExperts: Int, selections: Int, logicalRoutedWeightBytes: Int,
+        expertLayers: Int, topK: Int, totalExperts: Int
+    ) {
+        self.uniqueExperts = uniqueExperts
+        self.selections = selections
+        self.logicalRoutedWeightBytes = logicalRoutedWeightBytes
+        self.expertLayers = expertLayers
+        self.topK = topK
+        self.totalExperts = totalExperts
+    }
+
+    public var meanUniqueExpertsPerLayer: Double {
+        expertLayers > 0 ? Double(uniqueExperts) / Double(expertLayers) : 0
+    }
+
+    public var coactivationExpansion: Double {
+        topK > 0 ? meanUniqueExpertsPerLayer / Double(topK) : 1.0
+    }
+}
+
+public extension SpeculativeTargetModel {
+    /// Returns logits alongside optional per-step MoE telemetry so the
+    /// controller can react to unique-expert bandwidth expansion.
+    func verifyBatchDetailed(
+        prefix: [Int], draftTokens: [Int]
+    ) async throws -> (logits: [[Float]], telemetry: SpeculativeVerificationTelemetry?) {
+        (try await verifyBatch(prefix: prefix, draftTokens: draftTokens), nil)
+    }
+}
+
+/// Lossless verification-window horizon policy for MoE targets.
+/// Models Eq. (2) step utility as `(accepted + 1) / ((1 - f) + f * u(W) / k)`,
+/// shrinking `adaptiveK` (and optionally falling back to pure AR `k = 0`) when
+/// unique-expert bandwidth expansion outweighs accepted tokens per step.
+public struct MoEHorizonPolicy: Codable, Equatable, Sendable {
+    public let ffnBandwidthFraction: Double
+    public let minUtilityToExpand: Double
+    public let minUtilityToHold: Double
+    public let allowZeroDraftFallback: Bool
+    public let arCooldownSteps: Int
+
+    public init(
+        ffnBandwidthFraction: Double = 0.65,
+        minUtilityToExpand: Double = 1.35,
+        minUtilityToHold: Double = 1.05,
+        allowZeroDraftFallback: Bool = true,
+        arCooldownSteps: Int = 4
+    ) {
+        self.ffnBandwidthFraction = ffnBandwidthFraction
+        self.minUtilityToExpand = minUtilityToExpand
+        self.minUtilityToHold = minUtilityToHold
+        self.allowZeroDraftFallback = allowZeroDraftFallback
+        self.arCooldownSteps = max(1, arCooldownSteps)
+    }
+
+    public func relativeCost(for telemetry: SpeculativeVerificationTelemetry) -> Double {
+        let f = min(max(ffnBandwidthFraction, 0.0), 1.0)
+        return (1.0 - f) + f * max(1.0, telemetry.coactivationExpansion)
+    }
 }
 
 public struct SpeculativeGeneration: Codable, Equatable, Sendable {
@@ -26,6 +103,31 @@ public struct SpeculativeGeneration: Codable, Equatable, Sendable {
     public let acceptedDraftTokens: Int
     public let pausedForThermalOrUI: Int
     public let elapsedMS: Double
+    public let totalUniqueExperts: Int
+    public let totalExpertSelections: Int
+    public let totalLogicalRoutedWeightBytes: Int
+    public let expertLayerCalls: Int
+
+    public init(
+        tokens: [Int], draftBackend: Backend, targetBackend: Backend,
+        totalTargetCalls: Int, totalDraftTokens: Int, acceptedDraftTokens: Int,
+        pausedForThermalOrUI: Int, elapsedMS: Double,
+        totalUniqueExperts: Int = 0, totalExpertSelections: Int = 0,
+        totalLogicalRoutedWeightBytes: Int = 0, expertLayerCalls: Int = 0
+    ) {
+        self.tokens = tokens
+        self.draftBackend = draftBackend
+        self.targetBackend = targetBackend
+        self.totalTargetCalls = totalTargetCalls
+        self.totalDraftTokens = totalDraftTokens
+        self.acceptedDraftTokens = acceptedDraftTokens
+        self.pausedForThermalOrUI = pausedForThermalOrUI
+        self.elapsedMS = elapsedMS
+        self.totalUniqueExperts = totalUniqueExperts
+        self.totalExpertSelections = totalExpertSelections
+        self.totalLogicalRoutedWeightBytes = totalLogicalRoutedWeightBytes
+        self.expertLayerCalls = expertLayerCalls
+    }
 
     public var acceptanceRate: Double {
         totalDraftTokens > 0 ? Double(acceptedDraftTokens) / Double(totalDraftTokens) : 0
@@ -33,6 +135,10 @@ public struct SpeculativeGeneration: Codable, Equatable, Sendable {
 
     public var tokensPerTargetStep: Double {
         totalTargetCalls > 0 ? Double(tokens.count) / Double(totalTargetCalls) : 0
+    }
+
+    public var meanUniqueExpertsPerLayerStep: Double {
+        expertLayerCalls > 0 ? Double(totalUniqueExperts) / Double(expertLayerCalls) : 0
     }
 }
 
@@ -42,27 +148,32 @@ public struct SpeculativeGeneration: Codable, Equatable, Sendable {
 ///
 /// Guarantees token-for-token exact greedy equivalence to the target model while
 /// dynamically adapting lookahead depth `K` to acceptance rate, thermal tier, and
-/// 120Hz ProMotion UI GPU contention.
+/// 120Hz ProMotion UI GPU contention (and optional MoE unique-expert expansion).
 public actor HeterogeneousSpeculativeDecoder<
     Draft: SpeculativeDraftModel, Target: SpeculativeTargetModel
 > {
     public let draft: Draft
     public let target: Target
     public let maxDraftTokens: Int
+    public let moePolicy: MoEHorizonPolicy?
     private let readResources: @Sendable () -> Resources
     private var adaptiveK: Int
     private var emaAcceptance: Double = 0.7
+    private var emaUtility: Double = 1.5
+    private var cooldownARSteps: Int = 0
 
     public init(
         draft: Draft,
         target: Target,
         maxDraftTokens: Int = 5,
+        moePolicy: MoEHorizonPolicy? = nil,
         resources: @escaping @Sendable () -> Resources = { .current() }
     ) throws {
         try require((1...16).contains(maxDraftTokens), "invalid speculative draft horizon")
         self.draft = draft
         self.target = target
         self.maxDraftTokens = maxDraftTokens
+        self.moePolicy = moePolicy
         self.readResources = resources
         self.adaptiveK = min(4, maxDraftTokens)
     }
@@ -87,13 +198,45 @@ public actor HeterogeneousSpeculativeDecoder<
         return (min(remaining - 1, thermalCap, adaptiveK), false)
     }
 
-    private func updateHorizon(proposed: Int, accepted: Int) {
-        guard proposed > 0 else { return }
+    private func updateHorizon(
+        proposed: Int, accepted: Int, telemetry: SpeculativeVerificationTelemetry?
+    ) {
+        guard let policy = moePolicy, let t = telemetry else {
+            guard proposed > 0 else { return }
+            let rate = Double(accepted) / Double(proposed)
+            emaAcceptance = 0.7 * emaAcceptance + 0.3 * rate
+            if emaAcceptance >= 0.75 && adaptiveK < maxDraftTokens {
+                adaptiveK += 1
+            } else if emaAcceptance < 0.35 && adaptiveK > 1 {
+                adaptiveK -= 1
+            }
+            return
+        }
+        if proposed == 0 {
+            if cooldownARSteps > 0 {
+                cooldownARSteps -= 1
+                if cooldownARSteps == 0 {
+                    adaptiveK = min(1, maxDraftTokens)
+                }
+            }
+            return
+        }
+        let relCost = policy.relativeCost(for: t)
+        let stepUtility = Double(accepted + 1) / max(1.0, relCost)
+        emaUtility = 0.65 * emaUtility + 0.35 * stepUtility
         let rate = Double(accepted) / Double(proposed)
         emaAcceptance = 0.7 * emaAcceptance + 0.3 * rate
-        if emaAcceptance >= 0.75 && adaptiveK < maxDraftTokens {
+
+        if emaUtility >= policy.minUtilityToExpand && emaAcceptance >= 0.70 && adaptiveK < maxDraftTokens {
             adaptiveK += 1
-        } else if emaAcceptance < 0.35 && adaptiveK > 1 {
+        } else if emaUtility < 1.0 && policy.allowZeroDraftFallback {
+            if adaptiveK > 1 {
+                adaptiveK -= 1
+            } else {
+                adaptiveK = 0
+                cooldownARSteps = policy.arCooldownSteps
+            }
+        } else if (emaUtility < policy.minUtilityToHold || emaAcceptance < 0.35) && adaptiveK > 1 {
             adaptiveK -= 1
         }
     }
@@ -111,6 +254,10 @@ public actor HeterogeneousSpeculativeDecoder<
         var totalDraft = 0
         var acceptedDraft = 0
         var pausedSteps = 0
+        var totalUnique = 0
+        var totalSelections = 0
+        var totalWeightBytes = 0
+        var layerCalls = 0
 
         while emitted.count < maximumTokens {
             try Task.checkCancellation()
@@ -128,8 +275,15 @@ public actor HeterogeneousSpeculativeDecoder<
             }
             totalDraft += proposals.count
 
-            let batchLogits = try await target.verifyBatch(prefix: sequence, draftTokens: proposals)
+            let (batchLogits, stepTelemetry) = try await target.verifyBatchDetailed(
+                prefix: sequence, draftTokens: proposals)
             targetCalls += 1
+            if let t = stepTelemetry {
+                totalUnique += t.uniqueExperts
+                totalSelections += t.selections
+                totalWeightBytes += t.logicalRoutedWeightBytes
+                layerCalls += t.expertLayers
+            }
             try require(
                 batchLogits.count == proposals.count + 1,
                 "target verifyBatch must return draftTokens.count + 1 logit rows")
@@ -168,7 +322,7 @@ public actor HeterogeneousSpeculativeDecoder<
                 if target.stopTokens.contains(bonus) { stopped = true }
             }
 
-            updateHorizon(proposed: proposals.count, accepted: matched)
+            updateHorizon(proposed: proposals.count, accepted: matched, telemetry: stepTelemetry)
             if stopped { break }
 
             let pacing = ThermalTier(rawThermal: live.thermal).recommendedPacingMS
@@ -185,7 +339,11 @@ public actor HeterogeneousSpeculativeDecoder<
             totalDraftTokens: totalDraft,
             acceptedDraftTokens: acceptedDraft,
             pausedForThermalOrUI: pausedSteps,
-            elapsedMS: milliseconds(.now - start))
+            elapsedMS: milliseconds(.now - start),
+            totalUniqueExperts: totalUnique,
+            totalExpertSelections: totalSelections,
+            totalLogicalRoutedWeightBytes: totalWeightBytes,
+            expertLayerCalls: layerCalls)
     }
 }
 

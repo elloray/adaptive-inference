@@ -36,7 +36,11 @@ struct MetalSequence: Sendable {
         self.metal = metal
         // A tensor can be referenced by both a stateful layer and a row
         // operator. Materialize exactly one buffer per parameter identity.
-        let names = resident ? Set(program.weights.keys) : Self.filterNames(program)
+        let nonMoENames = Set(program.steps.filter {
+            if case .mixture = $0.kernel { return false }
+            return true
+        }.flatMap { $0.kernel.parameters })
+        let names = resident ? nonMoENames : Self.filterNames(program)
         var weights = [String: MetalRows.Weight]()
         var leases = [ResidentBufferLease]()
         for name in names {

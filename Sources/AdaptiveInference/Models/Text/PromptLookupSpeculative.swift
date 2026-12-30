@@ -146,13 +146,31 @@ public extension CompactDenseDecoder {
 
     /// Proposes up to `maxCount` candidate tokens by matching the longest trailing
     /// suffix n-gram (`n = maxOrder ... 1`) inside `history` (most recent match first).
-    private static func proposeSuffixNGram(history: [Int], maxCount: Int, maxOrder: Int) -> [Int] {
+    static func proposeSuffixNGram(history: [Int], maxCount: Int, maxOrder: Int) -> [Int] {
+        SuffixNGramDraft.proposeFromHistory(history, maxCount: maxCount, maxOrder: maxOrder)
+    }
+}
+
+/// Zero-memory, lossless Prompt-Lookup / Suffix N-Gram draft model conforming
+/// to `SpeculativeDraftModel` so it plugs directly into
+/// `HeterogeneousSpeculativeDecoder` (including MoE targets with `MoEHorizonPolicy`).
+public struct SuffixNGramDraft: SpeculativeDraftModel, Sendable {
+    public let backend: Backend = .accelerate
+    public let maxNGramOrder: Int
+
+    public init(maxNGramOrder: Int = 4) {
+        self.maxNGramOrder = max(1, maxNGramOrder)
+    }
+
+    public func propose(prefix: [Int], count: Int) async throws -> [Int] {
+        Self.proposeFromHistory(prefix, maxCount: count, maxOrder: maxNGramOrder)
+    }
+
+    public static func proposeFromHistory(_ history: [Int], maxCount: Int, maxOrder: Int) -> [Int] {
         guard maxCount > 0 && history.count >= 2 else { return [] }
         let maxN = min(maxOrder, history.count - 1)
         let end = history.count
         for n in stride(from: maxN, through: 1, by: -1) {
-            // Search backwards for the most recent occurrence of `history[(end-n)..<end]`
-            // strictly before `end - n`.
             let needleStart = end - n
             var pos = needleStart - 1
             while pos >= 0 {
@@ -169,7 +187,6 @@ public extension CompactDenseDecoder {
                     if available > 0 {
                         var draft = [Int]()
                         draft.reserveCapacity(maxCount)
-                        // Allow cyclic continuation for periodic patterns.
                         for i in 0..<maxCount {
                             draft.append(history[contStart + (i % available)])
                         }

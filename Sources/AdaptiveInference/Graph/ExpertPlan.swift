@@ -82,6 +82,13 @@ struct ExpertPlan: Sendable {
                 largest = max(largest, n)
                 if i >= 4 { scratch += n }
             }
+            if rows > 1 {
+                let slotOut = try product([rows, k, g.output, 4])
+                guard slotOut / 4 <= Int(UInt32.max) else { throw AdmissionFailure.insufficientMemory }
+                let clusterScratch = try product([e, 16]) + product([rows, k, 4]) + 64
+                largest = max(largest, slotOut)
+                scratch += slotOut + clusterScratch
+            }
             if let shared {
                 let width = shared.target.fused ? max(g.sharedWorkingWidth, g.fusedWidth) : g.sharedWorkingWidth
                 let temporary = try product([rows, width, 4])

@@ -161,6 +161,16 @@ struct StreamCompiler: Sendable {
                             try register(experts.id, context, .privateMetal, layout: layout, experts: experts)
                         }
                         try offer(allGPU, allGPU)
+                        let canKeepMoERows = program.steps.allSatisfy {
+                            if case .mixture = $0.kernel { return true }
+                            return MetalRows.supports($0.kernel) || MetalSequence.handles($0.kernel)
+                        }
+                        if canKeepMoERows && allGPU.layers.allSatisfy({ $0.shared == nil }) {
+                            let residentExperts = StreamExperts(prompt: allGPU, decode: allGPU, hardware: hardware)
+                            try register(
+                                "sequence/moe/resident-metal", GeneratedPath([]), .privateMetal,
+                                residentRows: true, experts: residentExperts)
+                        }
                         if allowANE,
                             let split = try ExpertPlan(program, mode: .parallel, metal: metal, hardware: hardware)
                         {

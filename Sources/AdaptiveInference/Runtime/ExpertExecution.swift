@@ -7,6 +7,8 @@ public struct ExpertActivity: Codable, Equatable, Sendable {
     public internal(set) var layers = 0, parallelLayers = 0, commands = 0
     public internal(set) var sharedInputBytes = 0, directJoinBytes = 0, copiedJoinBytes = 0
     public internal(set) var selections = 0
+    public internal(set) var uniqueExperts = 0
+    public internal(set) var logicalRoutedWeightBytes = 0
     public internal(set) var wallMS = 0.0, sharedMS = 0.0, waitMS = 0.0, separateJoinMS = 0.0
 
     mutating func record(_ other: Self) {
@@ -17,6 +19,8 @@ public struct ExpertActivity: Codable, Equatable, Sendable {
         directJoinBytes += other.directJoinBytes
         copiedJoinBytes += other.copiedJoinBytes
         selections += other.selections
+        uniqueExperts += other.uniqueExperts
+        logicalRoutedWeightBytes += other.logicalRoutedWeightBytes
         wallMS += other.wallMS
         sharedMS += other.sharedMS
         waitMS += other.waitMS
@@ -49,7 +53,8 @@ struct ExpertExecution: Sendable {
         do {
             try Task.checkCancellation()
             try require(
-                input.rows == rows && input.order == layer.order && shared?.backend == layer.shared?.target.backend,
+                (shared == nil || input.rows == rows) && input.order == layer.order
+                    && shared?.backend == layer.shared?.target.backend,
                 "invalid expert specialization")
             let start = ContinuousClock.now
             var activity = ExpertActivity()
@@ -98,6 +103,9 @@ struct ExpertExecution: Sendable {
                 activity.waitMS = milliseconds(.now - launched)
             }
             if let dense, dense.copied { activity.copiedJoinBytes = dense.value.bytes }
+            let stats = work.telemetry()
+            activity.uniqueExperts = stats.uniqueExperts
+            activity.logicalRoutedWeightBytes = stats.logicalRoutedWeightBytes
             activity.wallMS = milliseconds(.now - start)
             try Task.checkCancellation()
             if let weights {
