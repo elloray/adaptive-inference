@@ -201,6 +201,135 @@ struct MoEBenchMain {
                     lastSD.totalTargetCalls, rolls, lastSD.meanUniqueExpertsPerLayerStep,
                     Double(lastSD.totalLogicalRoutedWeightBytes) / Double(lastSD.tokens.count) / 1e6))
         }
+
+        // Section P2: Full Q4 CompactMoEDecoder (attention + Q4 routed + Q4 shared + FP16 PagedKV O(1) rollback).
+        print("\n--- P2: CompactMoEDecoder Q4 End-to-End MoE Speculative Decoding ---")
+        let p2Layers = isFull ? 8 : 2
+        let p2Width = isFull ? 512 : 64
+        let p2Hidden = isFull ? 512 : 64
+        let p2Shared = isFull ? 256 : 64
+        let p2MaxGen = isFull ? 32 : 16
+        let p2Rounds = isFull ? 3 : 1
+        let powerLog: ChipPowerLog? = powerURL.flatMap { try? ChipPowerLog($0) }
+
+        func measureArm(
+            label: String, requestsMin: Int, _ body: () async throws -> Double
+        ) async throws -> (medianMS: Double, watts: Double?, samples: Int) {
+            if let powerLog {
+                let wallStart = Date()
+                let monoStart = ContinuousClock.now
+                var count = 0
+                while (milliseconds(.now - monoStart) < 2200.0) || count < requestsMin {
+                    _ = try await body()
+                    count += 1
+                }
+                let elapsedMS = milliseconds(.now - monoStart)
+                let wallEnd = Date()
+                let window = try Calibrator.Window(start: wallStart, end: wallEnd, ms: elapsedMS, requests: count)
+                if let p = try? await powerLog.measure(window) {
+                    return (elapsedMS / Double(count), p.meanWatts, p.samples)
+                }
+                return (elapsedMS / Double(count), nil, 0)
+            }
+            var ts = [Double]()
+            for _ in 0..<requestsMin { ts.append(try await body()) }
+            return (median(ts), nil, 0)
+        }
+
+        func formatPower(_ ms: Double, _ watts: Double?, _ tokens: Int) -> String {
+            guard let watts, tokens > 0 else { return "pwr=unmeasured" }
+            let mjPerTok = (watts * ms) / Double(tokens)
+            return String(format: "%.2fW %.2fmJ/tok", watts, mjPerTok)
+        }
+
+        let metalP2 = try MetalExecutor()
+        for (label, pool, pattern, isZeroDraft) in [
+            ("high-coact / high-acc", 5 as Int?, [true, true, true, true, false], false),
+            ("low-coact  / low-acc ", nil, [true, false, false, false, false, false, false], false),
+            ("zero-draft / NGram   ", 5 as Int?, [true], true),
+        ] {
+            let p2Prompt = isZeroDraft ? [4, 9, 2, 7, 4, 9, 2, 7, 4, 9] : [3, 14, 15, 9, 26, 5, 35, 8]
+            let cModel = try CompactMoEDecoder.makeSynthetic(
+                layers: p2Layers, modelWidth: p2Width, expertHidden: p2Hidden, expertCount: 16, topK: 4,
+                sharedHidden: p2Shared, heads: 4, kvHeads: 2, vocabSize: 64,
+                context: p2Prompt.count + p2MaxGen + 16, coactivationPool: pool, groupSize: 64,
+                seed: isZeroDraft ? 909 : 606, metal: metalP2)
+            if label.hasPrefix("high") {
+                print(String(format: "Model: %dL d=%d h=%d shared=%d N=16 K=4 (%.2f MB Q4 weights, FP16 PagedKV)", p2Layers, p2Width, p2Hidden, p2Shared, Double(cModel.totalQ4WeightBytes) / 1e6))
+            }
+            let arT = try CompactMoESpeculativeTarget(model: cModel)
+            let dT = try CompactMoESpeculativeTarget(model: cModel)
+            let mT = try CompactMoESpeculativeTarget(model: cModel)
+
+            // Untimed warmup on all arms
+            let wAR = try await arT.generateGreedyAR(prompt: p2Prompt, maximumTokens: p2MaxGen)
+            if !isZeroDraft {
+                _ = try await HeterogeneousSpeculativeDecoder(
+                    draft: BenchDraft(oracle: wAR.tokens, promptLen: p2Prompt.count, vocab: cModel.vocabSize, pattern: pattern),
+                    target: dT, maxDraftTokens: 7, moePolicy: nil).generate(prompt: p2Prompt, maximumTokens: p2MaxGen)
+                _ = try await HeterogeneousSpeculativeDecoder(
+                    draft: BenchDraft(oracle: wAR.tokens, promptLen: p2Prompt.count, vocab: cModel.vocabSize, pattern: pattern),
+                    target: mT, maxDraftTokens: 7, moePolicy: MoEHorizonPolicy()).generate(prompt: p2Prompt, maximumTokens: p2MaxGen)
+            } else {
+                _ = try await HeterogeneousSpeculativeDecoder(
+                    draft: SuffixNGramDraft(maxNGramOrder: 4), target: mT,
+                    maxDraftTokens: 7, moePolicy: MoEHorizonPolicy()).generate(prompt: p2Prompt, maximumTokens: p2MaxGen)
+            }
+
+            let arMeas = try await measureArm(label: "AR", requestsMin: p2Rounds) {
+                try await arT.generateGreedyAR(prompt: p2Prompt, maximumTokens: p2MaxGen).elapsedMS
+            }
+            let arMBTok = Double(wAR.logicalBytes) / Double(wAR.tokens.count) / 1e6
+            if !isZeroDraft {
+                var lastD: SpeculativeGeneration!
+                var dRoll = 0
+                let dMeas = try await measureArm(label: "Dense", requestsMin: p2Rounds) {
+                    await dT.reset(); await dT.resetCounters()
+                    let r = try await HeterogeneousSpeculativeDecoder(
+                        draft: BenchDraft(oracle: wAR.tokens, promptLen: p2Prompt.count, vocab: cModel.vocabSize, pattern: pattern),
+                        target: dT, maxDraftTokens: 7, moePolicy: nil).generate(prompt: p2Prompt, maximumTokens: p2MaxGen)
+                    guard r.tokens == wAR.tokens else { throw AdaptiveError("P2 Dense parity failure") }
+                    lastD = r; dRoll = await dT.rollbackCount
+                    return r.elapsedMS
+                }
+                var lastM: SpeculativeGeneration!
+                var mRoll = 0
+                let mMeas = try await measureArm(label: "MoE", requestsMin: p2Rounds) {
+                    await mT.reset(); await mT.resetCounters()
+                    let r = try await HeterogeneousSpeculativeDecoder(
+                        draft: BenchDraft(oracle: wAR.tokens, promptLen: p2Prompt.count, vocab: cModel.vocabSize, pattern: pattern),
+                        target: mT, maxDraftTokens: 7, moePolicy: MoEHorizonPolicy()).generate(prompt: p2Prompt, maximumTokens: p2MaxGen)
+                    guard r.tokens == wAR.tokens else { throw AdaptiveError("P2 MoE parity failure") }
+                    lastM = r; mRoll = await mT.rollbackCount
+                    return r.elapsedMS
+                }
+                print(
+                    String(
+                        format: "[%@] AR: %5.1f ms (%5.1f tok/s, %.3f Q4-MB/tok, %@) | DenseCtrl: %5.1f ms (%5.1f tok/s, draft=%2d, roll=%2d, uniq/L=%.2f, %.3f MB/tok, %@) | MoECtrl: %5.1f ms (%5.1f tok/s, draft=%2d, roll=%2d, uniq/L=%.2f, %.3f MB/tok, %@) | parity=EXACT",
+                        label,
+                        arMeas.medianMS, Double(wAR.tokens.count) / (arMeas.medianMS / 1000.0), arMBTok, formatPower(arMeas.medianMS, arMeas.watts, wAR.tokens.count),
+                        dMeas.medianMS, Double(lastD.tokens.count) / (dMeas.medianMS / 1000.0), lastD.totalDraftTokens, dRoll, lastD.meanUniqueExpertsPerLayerStep, Double(lastD.totalLogicalRoutedWeightBytes) / Double(lastD.tokens.count) / 1e6, formatPower(dMeas.medianMS, dMeas.watts, lastD.tokens.count),
+                        mMeas.medianMS, Double(lastM.tokens.count) / (mMeas.medianMS / 1000.0), lastM.totalDraftTokens, mRoll, lastM.meanUniqueExpertsPerLayerStep, Double(lastM.totalLogicalRoutedWeightBytes) / Double(lastM.tokens.count) / 1e6, formatPower(mMeas.medianMS, mMeas.watts, lastM.tokens.count)))
+            } else {
+                var lastM: SpeculativeGeneration!
+                var mRoll = 0
+                let mMeas = try await measureArm(label: "NGram", requestsMin: p2Rounds) {
+                    await mT.reset(); await mT.resetCounters()
+                    let r = try await HeterogeneousSpeculativeDecoder(
+                        draft: SuffixNGramDraft(maxNGramOrder: 4), target: mT,
+                        maxDraftTokens: 7, moePolicy: MoEHorizonPolicy()).generate(prompt: p2Prompt, maximumTokens: p2MaxGen)
+                    guard r.tokens == wAR.tokens else { throw AdaptiveError("P2 NGram parity failure") }
+                    lastM = r; mRoll = await mT.rollbackCount
+                    return r.elapsedMS
+                }
+                print(
+                    String(
+                        format: "[%@] AR: %5.1f ms (%5.1f tok/s, %.3f Q4-MB/tok, %@) | MoECtrl: %5.1f ms (%5.1f tok/s, draft=%2d, acc=%2d, roll=%2d, uniq/L=%.2f, %.3f MB/tok, %@) | parity=EXACT",
+                        label,
+                        arMeas.medianMS, Double(wAR.tokens.count) / (arMeas.medianMS / 1000.0), arMBTok, formatPower(arMeas.medianMS, arMeas.watts, wAR.tokens.count),
+                        mMeas.medianMS, Double(lastM.tokens.count) / (mMeas.medianMS / 1000.0), lastM.totalDraftTokens, lastM.acceptedDraftTokens, mRoll, lastM.meanUniqueExpertsPerLayerStep, Double(lastM.totalLogicalRoutedWeightBytes) / Double(lastM.tokens.count) / 1e6, formatPower(mMeas.medianMS, mMeas.watts, lastM.tokens.count)))
+            }
+        }
         print("=== DONE ===")
     }
 }
