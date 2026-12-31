@@ -1646,6 +1646,41 @@ final class CompactGPUKernels: Sendable {
             uint end = start + row + 1u;
             uint first = end > span ? end - span : 0u;
             bool allCached = p[7] != 0u;
+            if ((d & 3u) == 0u && d <= 128u) {
+                uint d4 = d >> 2u;
+                float4 qv = lane < d4 ? float4(((device const half4 *)(q + base))[lane]) * scale : float4(0.0f);
+                float4 acc4 = float4(0.0f);
+                float high = -INFINITY, sum = 0.0f;
+                for (uint t = first; t < end; ++t) {
+                    bool old = allCached || (t < start);
+                    uint localRow = old ? (t % span) : (t - start);
+                    uint offset = localRow * n + kv;
+                    float ks = old ? kScales[localRow * kvHeads + kvHead] : 1.0f;
+                    float vs = old ? vScales[localRow * kvHeads + kvHead] : 1.0f;
+                    float partial = 0.0f;
+                    if (lane < d4) {
+                        float4 kv4 = old
+                            ? (float4(((device const char4 *)(kCache + offset))[lane]) * ks)
+                            : float4(((device const half4 *)(k + offset))[lane]);
+                        partial = dot(qv, kv4);
+                    }
+                    float dotVal = simd_sum(partial);
+                    float next = max(high, dotVal);
+                    float a = exp(high - next), b = exp(dotVal - next);
+                    if (lane < d4) {
+                        float4 vv4 = old
+                            ? (float4(((device const char4 *)(vCache + offset))[lane]) * vs)
+                            : float4(((device const half4 *)(v + offset))[lane]);
+                        acc4 = acc4 * a + vv4 * b;
+                    }
+                    sum = sum * a + b;
+                    high = next;
+                }
+                if (lane < d4) {
+                    ((device half4 *)(y + base))[lane] = half4(clamp(acc4 / sum, -65504.0f, 65504.0f));
+                }
+                return;
+            }
             for (uint t = first; t < end; ++t) {
                 bool old = allCached || (t < start);
                 uint localRow = old ? (t % span) : (t - start);

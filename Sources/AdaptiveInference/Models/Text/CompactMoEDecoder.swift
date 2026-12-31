@@ -426,6 +426,41 @@ public final class CompactMoEDecoder: Sendable {
         return try vocabulary.decode(tokens, skipSpecial: skipSpecial)
     }
 
+    /// One-line text generation using lossless GPU-resident MoE speculative decoding
+    /// (`SuffixNGramDraft` + `MoEHorizonPolicy`) or pure AR greedy decode.
+    public func generate(
+        _ prompt: String,
+        maxTokens: Int = 64,
+        speculative: Bool = true,
+        maxDraftTokens: Int = 5,
+        kvPrecision: KVStoragePrecision = .float16
+    ) async throws -> (tokens: [Int], text: String, elapsedMS: Double, acceptedDraftTokens: Int, totalDraftTokens: Int) {
+        let promptTokens = try encode(prompt)
+        let target = try CompactMoESpeculativeTarget(model: self, kvPrecision: kvPrecision)
+        if speculative {
+            let dec = try HeterogeneousSpeculativeDecoder(
+                draft: SuffixNGramDraft(maxNGramOrder: 4),
+                target: target,
+                maxDraftTokens: maxDraftTokens,
+                moePolicy: MoEHorizonPolicy())
+            let gen = try await dec.generate(prompt: promptTokens, maximumTokens: maxTokens)
+            return (
+                gen.tokens,
+                try decode(gen.tokens, skipSpecial: true),
+                gen.elapsedMS,
+                gen.acceptedDraftTokens,
+                gen.totalDraftTokens)
+        } else {
+            let ar = try await target.generateGreedyAR(prompt: promptTokens, maximumTokens: maxTokens)
+            return (
+                ar.tokens,
+                try decode(ar.tokens, skipSpecial: true),
+                ar.elapsedMS,
+                0,
+                0)
+        }
+    }
+
     func withStopTokens(_ stopTokens: Set<Int>) throws -> CompactMoEDecoder {
         try CompactMoEDecoder(
             layers: layers, attention: attention, embeddingTable: embeddingTable,
@@ -1010,11 +1045,13 @@ public final class CompactMoEDecoder: Sendable {
         let qBytes = attention.queryWidth * 2
         let kvBytes = attention.kvWidth * 2
 
+        guard let firstEnc = encoder else { throw AdaptiveError("missing CompactMoE initial encoder") }
+        try kernels.encodeRMSNorm(
+            on: firstEnc, input: scratch.xBuf, gain: layers[0].inputNormBuf.buffer,
+            output: scratch.normBuf, rows: rows, width: modelWidth, epsilon: rmsNormEps)
+
         for (idx, layer) in layers.enumerated() {
             guard let enc = encoder else { throw AdaptiveError("missing CompactMoE encoder") }
-            try kernels.encodeRMSNorm(
-                on: enc, input: scratch.xBuf, gain: layer.inputNormBuf.buffer,
-                output: scratch.normBuf, rows: rows, width: modelWidth, epsilon: rmsNormEps)
             try mpp.encodeProjection(
                 on: enc, input: scratch.normBuf, rows: rows,
                 target: .packed(layer.qkvProj), output: scratch.qkvBuf,
@@ -1023,7 +1060,7 @@ public final class CompactMoEDecoder: Sendable {
             let qBuf: any MTLBuffer, qOff: Int
             let kBuf: any MTLBuffer, kOff: Int
             let vBuf: any MTLBuffer, vOff: Int
-            if !preferExactRowParity && rows == 1 {
+            if rows == 1 {
                 qBuf = scratch.qkvBuf; qOff = 0
                 kBuf = scratch.qkvBuf; kOff = qBytes
                 vBuf = scratch.qkvBuf; vOff = qBytes + kvBytes
@@ -1097,17 +1134,14 @@ public final class CompactMoEDecoder: Sendable {
                     target: .packed(sDn), output: scratch.sharedOutBuf,
                     preferExactRowParity: preferExactRowParity)
             }
-            try layer.routed.encodeResidualAdd(
+            let nextGainBuf = (idx + 1 < layers.count) ? layers[idx + 1].inputNormBuf.buffer : finalNormBuf.buffer
+            try layer.routed.encodeResidualRMSNorm(
                 on: encAfter, residual: scratch.xBuf, moeOut: scratch.moeOutBuf,
                 sharedOut: hasShared ? scratch.sharedOutBuf : nil,
                 gateWeight: layer.sharedExpertGateBuf?.buffer,
-                norm2: scratch.normBuf, rows: rows, width: modelWidth)
+                norm2: scratch.normBuf, nextGain: nextGainBuf, normOut: scratch.normBuf,
+                rows: rows, width: modelWidth, epsilon: rmsNormEps)
         }
-
-        guard let finalEnc = encoder else { throw AdaptiveError("missing CompactMoE final encoder") }
-        try kernels.encodeRMSNorm(
-            on: finalEnc, input: scratch.xBuf, gain: finalNormBuf.buffer,
-            output: scratch.normBuf, rows: rows, width: modelWidth, epsilon: rmsNormEps)
     }
 
     private func readUniqueTelemetry(from scratch: GPUScratch) -> (unique: Int, selections: Int, bytes: Int) {

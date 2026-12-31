@@ -423,6 +423,14 @@ private func cpuMoEReference(
     if model.supportsGPUResidentPipeline {
         #expect(await target.gpuCommandBuffersSubmitted == gen.totalTargetCalls)
     }
+
+    // One-line text generation API parity across FP16 & INT8 GPU KV.
+    for kvPrec in [KVStoragePrecision.float16, KVStoragePrecision.int8] {
+        let gAR = try await model.generate("t1 t2 t3 t4 t1 t2", maxTokens: 16, speculative: false, kvPrecision: kvPrec)
+        let gSD = try await model.generate("t1 t2 t3 t4 t1 t2", maxTokens: 16, speculative: true, maxDraftTokens: 4, kvPrecision: kvPrec)
+        #expect(gSD.tokens == gAR.tokens)
+        #expect(gSD.text == gAR.text)
+    }
 }
 
 @Test func safetensorsMixtralMultiShardLoaderAndBitExactSDParity() async throws {
@@ -567,6 +575,14 @@ private func cpuMoEReference(
     #expect(gen.tokens == ar.tokens)
     if model.supportsGPUResidentPipeline {
         #expect(await target.gpuCommandBuffersSubmitted == gen.totalTargetCalls)
+    }
+
+    // One-line text generation API parity across FP16 & INT8 GPU KV.
+    for kvPrec in [KVStoragePrecision.float16, KVStoragePrecision.int8] {
+        let gAR = try await model.generate("t1 t2 t3 t4 t1 t2", maxTokens: 16, speculative: false, kvPrecision: kvPrec)
+        let gSD = try await model.generate("t1 t2 t3 t4 t1 t2", maxTokens: 16, speculative: true, maxDraftTokens: 4, kvPrecision: kvPrec)
+        #expect(gSD.tokens == gAR.tokens)
+        #expect(gSD.text == gAR.text)
     }
 }
 

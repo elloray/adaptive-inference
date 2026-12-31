@@ -61,6 +61,7 @@ struct QuantizedMetalExperts: Sendable {
         case combine = "adaptive_q4moe_combine"
         case combineF16 = "adaptive_q4moe_combine_f16"
         case residualAddF16 = "adaptive_q4moe_residual_add_f16"
+        case residualRMSNormF16 = "adaptive_q4moe_residual_rmsnorm_f16"
     }
 
     /// Reusable GPU scratch for zero-allocation single-command-buffer MoE execution.
@@ -799,6 +800,43 @@ struct QuantizedMetalExperts: Sendable {
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
+    /// Fuses `residual += moeOut [+ gate * sharedOut]` followed immediately by
+    /// `normOut = RMSNorm(residual, nextGain, eps)` in ONE simdgroup dispatch.
+    /// `norm2` and `normOut` may safely alias the same buffer.
+    func encodeResidualRMSNorm(
+        on encoder: any MTLComputeCommandEncoder,
+        residual: any MTLBuffer,
+        moeOut: any MTLBuffer,
+        sharedOut: (any MTLBuffer)?,
+        gateWeight: (any MTLBuffer)?,
+        norm2: any MTLBuffer,
+        nextGain: any MTLBuffer,
+        normOut: any MTLBuffer,
+        rows: Int,
+        width: Int,
+        epsilon: Float
+    ) throws {
+        guard let pso = pipelines[.residualRMSNormF16] else {
+            throw AdaptiveError("missing Q4 residualRMSNormF16 pipeline")
+        }
+        var flags: UInt32 = 0
+        if sharedOut != nil { flags |= 1 }
+        if sharedOut != nil && gateWeight != nil { flags |= 2 }
+        var params = SIMD4<UInt32>(UInt32(rows), UInt32(width), flags, epsilon.bitPattern)
+        encoder.setComputePipelineState(pso)
+        encoder.setBytes(&params, length: 16, index: 0)
+        encoder.setBuffer(residual, offset: 0, index: 1)
+        encoder.setBuffer(moeOut, offset: 0, index: 2)
+        encoder.setBuffer(sharedOut ?? moeOut, offset: 0, index: 3)
+        encoder.setBuffer(gateWeight ?? routerBuffer.buffer, offset: 0, index: 4)
+        encoder.setBuffer(norm2, offset: 0, index: 5)
+        encoder.setBuffer(nextGain, offset: 0, index: 6)
+        encoder.setBuffer(normOut, offset: 0, index: 7)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: rows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+    }
+
     private static let source = """
         #include <metal_stdlib>
         using namespace metal;
@@ -1502,6 +1540,57 @@ struct QuantizedMetalExperts: Sendable {
                 float v = float(residual[idx]) + float(moeOut[idx]);
                 if (hasShared) v += s * float(sharedOut[idx]);
                 residual[idx] = half(clamp(v, -65504.0f, 65504.0f));
+            }
+        }
+
+        // Single-simdgroup fused residual + optional gated shared expert + next RMSNorm.
+        // Safe when `norm2` and `normOut` alias because `norm2` is fully read before barrier.
+        kernel void adaptive_q4moe_residual_rmsnorm_f16(
+            constant uint4 &p [[buffer(0)]],
+            device half *residual [[buffer(1)]],
+            device const half *moeOut [[buffer(2)]],
+            device const half *sharedOut [[buffer(3)]],
+            device const float *gateW [[buffer(4)]],
+            device const half *norm2 [[buffer(5)]],
+            device const float *nextGain [[buffer(6)]],
+            device half *normOut [[buffer(7)]],
+            uint row [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_simdgroup]]) {
+            uint rows = p.x, width = p.y, flags = p.z;
+            float eps = as_type<float>(p.w);
+            if (row >= rows) return;
+            bool hasShared = (flags & 1u) != 0u;
+            bool hasGate = (flags & 2u) != 0u;
+            uint base = row * width;
+            float s = 1.0f;
+            if (hasShared && hasGate) {
+                float z = 0.0f;
+                for (uint c = lane; c < width; c += 32u) {
+                    z = fma(gateW[c], float(norm2[base + c]), z);
+                }
+                z = simd_sum(z);
+                s = 1.0f / (1.0f + exp(-z));
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            float localMax = 0.0f;
+            for (uint c = lane; c < width; c += 32u) {
+                uint idx = base + c;
+                float v = float(residual[idx]) + float(moeOut[idx]);
+                if (hasShared) v += s * float(sharedOut[idx]);
+                half hv = half(clamp(v, -65504.0f, 65504.0f));
+                residual[idx] = hv;
+                localMax = max(localMax, fabs(float(hv)));
+            }
+            float scale = max(simd_max(localMax), sqrt(eps));
+            float localSum = 0.0f;
+            for (uint c = lane; c < width; c += 32u) {
+                float fv = float(residual[base + c]) / scale;
+                localSum = fma(fv, fv, localSum);
+            }
+            float factor = rsqrt(simd_sum(localSum) / float(width) + eps / (scale * scale));
+            for (uint c = lane; c < width; c += 32u) {
+                uint idx = base + c;
+                normOut[idx] = half(clamp((float(residual[idx]) / scale) * factor * nextGain[c], -65504.0f, 65504.0f));
             }
         }
         """
