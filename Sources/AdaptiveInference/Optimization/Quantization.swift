@@ -13,8 +13,8 @@ public final class ResidentPackedWeights: @unchecked Sendable {
     public let bytesLength: Int
     public let scalesLength: Int
     public let zeroCopyMapped: Bool
-    private let bytesLease: ResidentBufferLease
-    private let scalesLease: ResidentBufferLease
+    let bytesLease: ResidentBufferLease
+    let scalesLease: ResidentBufferLease
     var bytesBuffer: any MTLBuffer { bytesLease.buffer }
     var scalesBuffer: any MTLBuffer { scalesLease.buffer }
     private let executor: MetalExecutor

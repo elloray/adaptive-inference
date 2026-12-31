@@ -525,7 +525,8 @@ final class CompactGPUKernels: Sendable {
         start: Int,
         rows: Int,
         splitKOut: any MTLBuffer,
-        splitKStats: any MTLBuffer
+        splitKStats: any MTLBuffer,
+        preferExactRowParity: Bool = false
     ) throws {
         let span = layerKV.span
         try require(
@@ -533,7 +534,7 @@ final class CompactGPUKernels: Sendable {
                 && span > 0 && rows <= span,
             "invalid GPU attention parameters")
         let visibleHistory = min(start + 1, span)
-        let useSplitK = rows == 1 && visibleHistory >= Self.splitKThreshold
+        let useSplitK = !preferExactRowParity && rows == 1 && visibleHistory >= Self.splitKThreshold
         let isInt8 = layerKV.precision == .int8
         var fusedAppendDone = false
 
@@ -573,7 +574,7 @@ final class CompactGPUKernels: Sendable {
                 MTLSize(width: attention.heads, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
             if !isInt8 { fusedAppendDone = true }
-        } else if !isInt8 && rows >= 16 && attention.width <= 64 && attention.width.isMultiple(of: 4)
+        } else if !preferExactRowParity && !isInt8 && rows >= 16 && attention.width <= 64 && attention.width.isMultiple(of: 4)
             && flashPrefillF16.maxTotalThreadsPerThreadgroup >= 128
         {
             var params: [UInt32] = [

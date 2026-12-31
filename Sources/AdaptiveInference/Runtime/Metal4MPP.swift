@@ -387,7 +387,8 @@ public final class Metal4MPPExecutor: Sendable {
         rows m: Int,
         target: BatchTarget,
         output: any MTLBuffer,
-        outputOffset: Int = 0
+        outputOffset: Int = 0,
+        preferExactRowParity: Bool = false
     ) throws {
         let k = target.columns, n = target.rows
         try require(m > 0 && k > 0 && n > 0, "empty GPU-resident projection shape")
@@ -457,7 +458,7 @@ public final class Metal4MPPExecutor: Sendable {
             // Tiled W4A16 / W8A16 simdgroup_half8x8 GEMM for multi-row prefill (m >= 8):
             // uses BM=64, BN=64 (2x arithmetic intensity, ~2.42 TFLOPS) for m >= 48,
             // and BM=32, BN=64 for medium batches (8 <= m < 48).
-            if m >= 48,
+            if !preferExactRowParity && m >= 48,
                 weights.bytesOffset.isMultiple(of: 4),
                 let largeGemm = (weights.bits == 4 ? gemmQ4F16LargePipeline : gemmQ8F16LargePipeline),
                 (k & 31) == 0 && g >= 8 && (g & 7) == 0 && isPow2,
@@ -473,7 +474,7 @@ public final class Metal4MPPExecutor: Sendable {
                 encoder.dispatchThreadgroups(
                     MTLSize(width: (n + 63) / 64, height: (m + 63) / 64, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-            } else if m >= 8,
+            } else if !preferExactRowParity && m >= 8,
                 weights.bytesOffset.isMultiple(of: 4),
                 let fastGemm = (weights.bits == 4 ? gemmQ4F16FastPipeline : gemmQ8F16FastPipeline),
                 (k & 31) == 0 && g >= 8 && (g & 7) == 0 && isPow2,
@@ -489,7 +490,7 @@ public final class Metal4MPPExecutor: Sendable {
                 encoder.dispatchThreadgroups(
                     MTLSize(width: (n + 31) / 32, height: (m + 15) / 16, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
-            } else if m >= 8,
+            } else if !preferExactRowParity && m >= 8,
                 let gemm = (weights.bits == 4 ? gemmQ4F16Pipeline : gemmQ8F16Pipeline),
                 weights.bytesOffset.isMultiple(of: 4),
                 gemm.threadExecutionWidth == 32 && gemm.maxTotalThreadsPerThreadgroup >= 128

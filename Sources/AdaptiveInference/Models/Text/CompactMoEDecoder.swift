@@ -2,9 +2,10 @@ import Foundation
 import Metal
 
 /// Full Q4-quantized causal Mixture-of-Experts Transformer decoder combining:
-/// - Q4 `ResidentPackedWeights` for attention `Q/K/V/O`, optional shared expert, and `lm_head`
+/// - Fused Q4 `ResidentPackedWeights` for attention `QKV/O`, optional shared expert `GateUp/Down`, and `lm_head`
 /// - Branchless `XOR 0x88` `half4` Q4 `QuantizedMetalExperts` for routed sparse experts
-/// - FP16 `PagedKV` with `O(1)` rollback for lossless speculative verification
+/// - Single-command-buffer GPU-resident FP16 pipeline (`CompactGPUKVLayer` + `O(1)` rollback)
+/// - Optional zero-copy `.aqpack` (`CompactWeightCache`) disk caching for all Q4 projections & experts
 ///
 /// Guarantees deterministic row-independent computation so single-row AR (`γ=0`)
 /// and multi-row SD verification (`W = γ + 1`) match **bit-for-bit token-for-token**.
@@ -78,24 +79,71 @@ public final class CompactMoEDecoder: Sendable {
                 return try Matrix(rows: tokens.count, columns: d, out)
             }
         }
+        func embedIntoFP16(_ tokens: [Int], destination: UnsafeMutablePointer<Float16>) throws {
+            let d = columns
+            let vocab = rows
+            switch self {
+            case .matrix(let m):
+                for (r, tok) in tokens.enumerated() {
+                    try require((0..<vocab).contains(tok), "token id out of range")
+                    let srcBase = tok * d
+                    let dstBase = r * d
+                    for c in 0..<d {
+                        destination[dstBase + c] = Metal4MPPExecutor.clampHalf(m.elements[srcBase + c])
+                    }
+                }
+            case .mapped(let buf):
+                try buf.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { throw AdaptiveError("empty MoE embedding") }
+                    for (r, tok) in tokens.enumerated() {
+                        try require((0..<vocab).contains(tok), "token id out of range")
+                        let dst = destination + r * d
+                        switch buf.dtype {
+                        case .float16:
+                            memcpy(dst, base.advanced(by: tok * d * 2), d * 2)
+                        case .bfloat16:
+                            let srcBase = tok * d * 2
+                            for c in 0..<d {
+                                let bits = raw.loadUnaligned(fromByteOffset: srcBase + c * 2, as: UInt16.self)
+                                dst[c] = Metal4MPPExecutor.clampHalf(Float(bitPattern: UInt32(bits) << 16))
+                            }
+                        case .float32:
+                            let srcBase = tok * d * 4
+                            for c in 0..<d {
+                                dst[c] = Metal4MPPExecutor.clampHalf(
+                                    raw.loadUnaligned(fromByteOffset: srcBase + c * 4, as: Float.self))
+                            }
+                        default:
+                            throw AdaptiveError("unsupported embedding dtype: \(buf.dtype)")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     public struct Layer: Sendable {
         let inputNorm: [Float]
         let postNorm: [Float]
-        let qProj, kProj, vProj, oProj: ResidentPackedWeights
+        let inputNormBuf: ResidentBufferLease
+        let postNormBuf: ResidentBufferLease
+        let qkvProj: ResidentPackedWeights
+        let oProj: ResidentPackedWeights
         let qBias, kBias, vBias: [Float]?
+        let qBiasBuf, kBiasBuf, vBiasBuf: ResidentBufferLease?
         let qNorm, kNorm: [Float]?
+        let qNormBuf, kNormBuf: ResidentBufferLease?
         let routed: QuantizedMetalExperts
-        let sharedUp, sharedGate, sharedDown: ResidentPackedWeights?
+        let sharedGateUp: ResidentPackedWeights?
+        let sharedDown: ResidentPackedWeights?
+        let sharedHiddenWidth: Int
         let sharedExpertGate: [Float]?
+        let sharedExpertGateBuf: ResidentBufferLease?
 
         init(
             inputNorm: [Float],
             postNorm: [Float],
-            qProj: ResidentPackedWeights,
-            kProj: ResidentPackedWeights,
-            vProj: ResidentPackedWeights,
+            qkvProj: ResidentPackedWeights,
             oProj: ResidentPackedWeights,
             qBias: [Float]? = nil,
             kBias: [Float]? = nil,
@@ -103,27 +151,134 @@ public final class CompactMoEDecoder: Sendable {
             qNorm: [Float]? = nil,
             kNorm: [Float]? = nil,
             routed: QuantizedMetalExperts,
-            sharedUp: ResidentPackedWeights? = nil,
-            sharedGate: ResidentPackedWeights? = nil,
+            sharedGateUp: ResidentPackedWeights? = nil,
             sharedDown: ResidentPackedWeights? = nil,
-            sharedExpertGate: [Float]? = nil
-        ) {
+            sharedExpertGate: [Float]? = nil,
+            metal: MetalExecutor
+        ) throws {
             self.inputNorm = inputNorm
             self.postNorm = postNorm
-            self.qProj = qProj
-            self.kProj = kProj
-            self.vProj = vProj
+            self.inputNormBuf = metal.leaseResident(try metal.copy(inputNorm))
+            self.postNormBuf = metal.leaseResident(try metal.copy(postNorm))
+            self.qkvProj = qkvProj
             self.oProj = oProj
             self.qBias = qBias
             self.kBias = kBias
             self.vBias = vBias
+            self.qBiasBuf = try qBias.map { metal.leaseResident(try metal.copy($0)) }
+            self.kBiasBuf = try kBias.map { metal.leaseResident(try metal.copy($0)) }
+            self.vBiasBuf = try vBias.map { metal.leaseResident(try metal.copy($0)) }
             self.qNorm = qNorm
             self.kNorm = kNorm
+            self.qNormBuf = try qNorm.map { metal.leaseResident(try metal.copy($0)) }
+            self.kNormBuf = try kNorm.map { metal.leaseResident(try metal.copy($0)) }
             self.routed = routed
-            self.sharedUp = sharedUp
-            self.sharedGate = sharedGate
+            self.sharedGateUp = sharedGateUp
             self.sharedDown = sharedDown
+            self.sharedHiddenWidth = sharedDown?.columns ?? 0
             self.sharedExpertGate = sharedExpertGate
+            self.sharedExpertGateBuf = try sharedExpertGate.map { metal.leaseResident(try metal.copy($0)) }
+        }
+    }
+
+    /// Reusable GPU scratch enabling zero-allocation single-command-buffer MoE forward passes.
+    final class GPUScratch: @unchecked Sendable {
+        private let metal: MetalExecutor
+        let width: Int
+        let queryWidth: Int
+        let kvWidth: Int
+        let maxSharedHidden: Int
+        let vocabSize: Int
+        let moeScratch: QuantizedMetalExperts.GPUScratch
+
+        private(set) var capacityRows: Int = 0
+        private(set) var logitsCapacityRows: Int = 0
+        private(set) var xBuf: any MTLBuffer
+        private(set) var normBuf: any MTLBuffer
+        private(set) var qkvBuf: any MTLBuffer
+        private(set) var qBuf: any MTLBuffer
+        private(set) var kBuf: any MTLBuffer
+        private(set) var vBuf: any MTLBuffer
+        private(set) var attnBuf: any MTLBuffer
+        private(set) var projBuf: any MTLBuffer
+        private(set) var moeOutBuf: any MTLBuffer
+        private(set) var sharedGateUpBuf: any MTLBuffer
+        private(set) var sharedActBuf: any MTLBuffer
+        private(set) var sharedOutBuf: any MTLBuffer
+        private(set) var logitsBuf: any MTLBuffer
+        let splitKOutBuf: any MTLBuffer
+        let splitKStatsBuf: any MTLBuffer
+
+        init(model: CompactMoEDecoder, initialRows: Int = 16) throws {
+            let m = model.metal
+            self.metal = m
+            self.width = model.modelWidth
+            self.queryWidth = model.attention.queryWidth
+            self.kvWidth = model.attention.kvWidth
+            self.maxSharedHidden = model.layers.map(\.sharedHiddenWidth).max() ?? 0
+            self.vocabSize = model.vocabSize
+            let first = model.layers[0].routed
+            self.moeScratch = try QuantizedMetalExperts.GPUScratch(
+                metal: m, layerCount: model.layers.count,
+                expertCount: model.expertCount, topK: model.topK,
+                inputWidth: first.inputWidth, outputWidth: first.outputWidth,
+                hiddenWidth: first.hiddenWidth, initialRows: initialRows)
+
+            func makeBuf(_ bytes: Int) throws -> any MTLBuffer {
+                guard let b = m.device.makeBuffer(length: max(16, bytes), options: .storageModeShared) else {
+                    throw AdmissionFailure.insufficientMemory
+                }
+                return b
+            }
+            let rows = max(1, initialRows)
+            let sh = max(1, maxSharedHidden)
+            self.capacityRows = rows
+            self.logitsCapacityRows = rows
+            self.xBuf = try makeBuf(try product([rows, width, 2]))
+            self.normBuf = try makeBuf(try product([rows, width, 2]))
+            self.qkvBuf = try makeBuf(try product([rows, queryWidth + 2 * kvWidth, 2]))
+            self.qBuf = try makeBuf(try product([rows, queryWidth, 2]))
+            self.kBuf = try makeBuf(try product([rows, kvWidth, 2]))
+            self.vBuf = try makeBuf(try product([rows, kvWidth, 2]))
+            self.attnBuf = try makeBuf(try product([rows, queryWidth, 2]))
+            self.projBuf = try makeBuf(try product([rows, width, 2]))
+            self.moeOutBuf = try makeBuf(try product([rows, width, 2]))
+            self.sharedGateUpBuf = try makeBuf(try product([rows, 2 * sh, 2]))
+            self.sharedActBuf = try makeBuf(try product([rows, sh, 2]))
+            self.sharedOutBuf = try makeBuf(try product([rows, width, 2]))
+            self.logitsBuf = try makeBuf(try product([rows, vocabSize, 2]))
+            self.splitKOutBuf = try makeBuf(try product([model.attention.heads, 32, model.attention.width, 4]))
+            self.splitKStatsBuf = try makeBuf(try product([model.attention.heads, 32, 2, 4]))
+        }
+
+        func ensureCapacity(rows: Int, neededLogitRows: Int) throws {
+            func makeBuf(_ bytes: Int) throws -> any MTLBuffer {
+                guard let b = metal.device.makeBuffer(length: max(16, bytes), options: .storageModeShared) else {
+                    throw AdmissionFailure.insufficientMemory
+                }
+                return b
+            }
+            if rows > capacityRows {
+                let sh = max(1, maxSharedHidden)
+                self.xBuf = try makeBuf(try product([rows, width, 2]))
+                self.normBuf = try makeBuf(try product([rows, width, 2]))
+                self.qkvBuf = try makeBuf(try product([rows, queryWidth + 2 * kvWidth, 2]))
+                self.qBuf = try makeBuf(try product([rows, queryWidth, 2]))
+                self.kBuf = try makeBuf(try product([rows, kvWidth, 2]))
+                self.vBuf = try makeBuf(try product([rows, kvWidth, 2]))
+                self.attnBuf = try makeBuf(try product([rows, queryWidth, 2]))
+                self.projBuf = try makeBuf(try product([rows, width, 2]))
+                self.moeOutBuf = try makeBuf(try product([rows, width, 2]))
+                self.sharedGateUpBuf = try makeBuf(try product([rows, 2 * sh, 2]))
+                self.sharedActBuf = try makeBuf(try product([rows, sh, 2]))
+                self.sharedOutBuf = try makeBuf(try product([rows, width, 2]))
+                self.capacityRows = rows
+            }
+            try moeScratch.ensureCapacity(rows: rows)
+            if neededLogitRows > logitsCapacityRows {
+                self.logitsBuf = try makeBuf(try product([neededLogitRows, vocabSize, 2]))
+                self.logitsCapacityRows = neededLogitRows
+            }
         }
     }
 
@@ -133,6 +288,7 @@ public final class CompactMoEDecoder: Sendable {
     public let attention: Attention
     let embeddingTable: EmbeddingTable
     public let finalNorm: [Float]
+    let finalNormBuf: ResidentBufferLease
     public let lmHead: ResidentPackedWeights
     public let vocabSize: Int
     public let modelWidth: Int
@@ -144,9 +300,18 @@ public final class CompactMoEDecoder: Sendable {
     public let rmsNormEps: Float
     public let stopTokens: Set<Int>
     public let totalQ4WeightBytes: Int
+    public let residentWeightBytes: Int
+    public let mappedWeightBytes: Int
     public let mappedEmbeddingBytes: Int
+    public let loadedFromWeightCache: Bool
     public let metal: MetalExecutor
+    let mpp: Metal4MPPExecutor
+    let gpuKernels: CompactGPUKernels?
     private let vocabulary: Vocabulary?
+
+    public var supportsGPUResidentPipeline: Bool {
+        gpuKernels != nil && attention.width <= 256
+    }
 
     init(
         layers: [Layer],
@@ -162,6 +327,7 @@ public final class CompactMoEDecoder: Sendable {
         identity: String? = nil,
         family: MoEFamily? = nil,
         normTopKProb: Bool = true,
+        loadedFromWeightCache: Bool = false,
         vocabulary: Vocabulary? = nil
     ) throws {
         guard let first = layers.first else { throw AdaptiveError("CompactMoEDecoder requires at least one layer") }
@@ -171,6 +337,7 @@ public final class CompactMoEDecoder: Sendable {
         self.attention = attention
         self.embeddingTable = embeddingTable
         self.finalNorm = finalNorm
+        self.finalNormBuf = metal.leaseResident(try metal.copy(finalNorm))
         self.lmHead = lmHead
         self.vocabSize = embeddingTable.rows
         self.modelWidth = embeddingTable.columns
@@ -182,20 +349,33 @@ public final class CompactMoEDecoder: Sendable {
         self.rmsNormEps = rmsNormEps
         self.stopTokens = stopTokens
         self.mappedEmbeddingBytes = embeddingTable.mappedBytes
+        self.loadedFromWeightCache = loadedFromWeightCache
         self.metal = metal
+        self.mpp = try metal.mpp()
+        self.gpuKernels = try? metal.compactKernels()
         self.vocabulary = vocabulary
 
-        var total = lmHead.bytesLength + lmHead.scalesLength
+        var total = 0
+        var resident = 0
+        var mapped = embeddingTable.mappedBytes
+        func account(_ w: ResidentPackedWeights) {
+            let len = w.bytesLength + w.scalesLength
+            total += len
+            if w.zeroCopyMapped { mapped += len } else { resident += len }
+        }
+        account(lmHead)
         for l in layers {
-            for w in [l.qProj, l.kProj, l.vProj, l.oProj] {
-                total += w.bytesLength + w.scalesLength
-            }
-            total += l.routed.expertCount * l.routed.bytesPerExpert
-            for w in [l.sharedUp, l.sharedGate, l.sharedDown].compactMap({ $0 }) {
-                total += w.bytesLength + w.scalesLength
-            }
+            account(l.qkvProj)
+            account(l.oProj)
+            let routedBytes = l.routed.expertCount * l.routed.bytesPerExpert
+            total += routedBytes
+            if l.routed.zeroCopyMapped { mapped += routedBytes } else { resident += routedBytes }
+            if let sGU = l.sharedGateUp { account(sGU) }
+            if let sDn = l.sharedDown { account(sDn) }
         }
         self.totalQ4WeightBytes = total
+        self.residentWeightBytes = resident
+        self.mappedWeightBytes = mapped
     }
 
     public func encode(_ text: String) throws -> [Int] {
@@ -218,18 +398,21 @@ public final class CompactMoEDecoder: Sendable {
             finalNorm: finalNorm, lmHead: lmHead, context: context,
             ropeTheta: ropeTheta, rmsNormEps: rmsNormEps, stopTokens: stopTokens,
             metal: metal, identity: identity, family: family,
-            normTopKProb: normTopKProb, vocabulary: vocabulary)
+            normTopKProb: normTopKProb, loadedFromWeightCache: loadedFromWeightCache,
+            vocabulary: vocabulary)
     }
 
     /// Streams a Hugging Face MoE Safetensors checkpoint (`qwen2_moe`, `qwen3_moe`,
     /// or `mixtral`; single-shard or `model.safetensors.index.json` multi-shard)
-    /// into Q4 GPU-resident weights with zero-copy `mmap` token embeddings.
+    /// into Q4 GPU-resident weights with zero-copy `mmap` token embeddings and
+    /// optional `.aqpack` zero-copy weight caching (`CompactWeightCache`).
     public convenience init(
         at directory: URL,
         groupSize: Int = 64,
         metal: MetalExecutor? = nil,
         trustedDigest: String? = nil,
-        budget: Int? = nil
+        budget: Int? = nil,
+        weightCache: CompactWeightCache? = .shared
     ) throws {
         try require(groupSize > 0, "groupSize must be positive")
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
@@ -239,7 +422,8 @@ public final class CompactMoEDecoder: Sendable {
             .recommendedBudgets(availableBytes: Resources.current().available).stateBudgetBytes * 2
         let mode = CompactWeightMode.quantizedQ4(groupSize: groupSize)
         let parameters = try Parameters(
-            at: root, budget: resolvedBudget, compactBytesPerElement: mode.budgetBytesPerElement)
+            at: root, budget: resolvedBudget, compactBytesPerElement: mode.budgetBytesPerElement,
+            fileDigestCache: trustedDigest == nil ? weightCache : nil)
         try require(trustedDigest == nil || trustedDigest == parameters.identity, "unexpected MoE model digest")
         let vocab = try Vocabulary(AssetInventory.checkedURL(root, "tokenizer.json"), prepareEncoding: true)
 
@@ -247,6 +431,8 @@ public final class CompactMoEDecoder: Sendable {
         let g = config.attention
         let eCount = config.numExperts
         let eHidden = config.moeIntermediateSize
+        let expertGS = min(max(1, groupSize), min(d, eHidden))
+        let modeKey = "moe-q4-g\(groupSize)-v1"
         var consumed = Set<String>()
 
         func readVector(_ name: String, _ expectedWidth: Int) throws -> [Float] {
@@ -254,12 +440,29 @@ public final class CompactMoEDecoder: Sendable {
             return try parameters.read(name, [expectedWidth])
         }
 
-        func packQ4(_ name: String, _ rows: Int, _ cols: Int) throws -> ResidentPackedWeights {
+        func checkLocation(_ name: String, _ rows: Int, _ cols: Int) throws {
+            consumed.insert(name)
+            guard let loc = parameters.locations[name], loc.shape == [rows, cols] else {
+                throw AdaptiveError("missing or mismatched MoE weight \(name)")
+            }
+        }
+
+        func packQ4(_ name: String, _ rows: Int, _ cols: Int) throws -> PackedWeights {
             consumed.insert(name)
             return try autoreleasepool {
                 let mat = try parameters.matrix(name, rows, cols)
                 let gs = min(max(1, groupSize), cols)
-                return try PackedWeights(mat, bits: 4, groupSize: gs).prepareResident(on: executor)
+                return try PackedWeights(mat, bits: 4, groupSize: gs)
+            }
+        }
+
+        func expertKeys(_ l: Int) -> (router: String, prefix: String, up: String, gate: String, down: String) {
+            let p = "model.layers.\(l)."
+            switch config.family {
+            case .mixtral:
+                return (p + "block_sparse_moe.gate.weight", p + "block_sparse_moe.experts.", ".w3.weight", ".w1.weight", ".w2.weight")
+            case .qwen2Moe, .qwen3Moe:
+                return (p + "mlp.gate.weight", p + "mlp.experts.", ".up_proj.weight", ".gate_proj.weight", ".down_proj.weight")
             }
         }
 
@@ -295,108 +498,252 @@ public final class CompactMoEDecoder: Sendable {
         } else {
             headName = "lm_head.weight"
         }
-        let lmHead = try packQ4(headName, config.vocabSize, d)
+        try checkLocation(headName, config.vocabSize, d)
         let finalNorm = try readVector("model.norm.weight", d)
 
-        let expertGS = min(max(1, groupSize), min(d, eHidden))
-        var layers = [Layer]()
-        layers.reserveCapacity(config.layers)
+        // Build `.aqpack` tensor descriptors for ALL Q4 weights (fused QKV, O, routed banks, shared GateUp/Down, lm_head).
+        var descriptors = [CompactWeightCache.TensorDescriptor]()
+        descriptors.reserveCapacity(1 + config.layers * (config.sharedExpertIntermediateSize != nil ? 7 : 5))
+        descriptors.append(.init(
+            name: "lm_head", rows: config.vocabSize, columns: d, bits: 4, groupSize: min(max(1, groupSize), d)))
         for l in 0..<config.layers {
-            try Task.checkCancellation()
-            let layer = try autoreleasepool { () throws -> Layer in
-                let p = "model.layers.\(l)."
-                let inNorm = try readVector(p + "input_layernorm.weight", d)
-                let postNorm = try readVector(p + "post_attention_layernorm.weight", d)
-                let qProj = try packQ4(p + "self_attn.q_proj.weight", g.queryWidth, d)
-                let kProj = try packQ4(p + "self_attn.k_proj.weight", g.kvWidth, d)
-                let vProj = try packQ4(p + "self_attn.v_proj.weight", g.kvWidth, d)
-                let oProj = try packQ4(p + "self_attn.o_proj.weight", d, g.queryWidth)
-
-                let qBias = parameters.names.contains(p + "self_attn.q_proj.bias")
-                    ? try readVector(p + "self_attn.q_proj.bias", g.queryWidth) : nil
-                let kBias = parameters.names.contains(p + "self_attn.k_proj.bias")
-                    ? try readVector(p + "self_attn.k_proj.bias", g.kvWidth) : nil
-                let vBias = parameters.names.contains(p + "self_attn.v_proj.bias")
-                    ? try readVector(p + "self_attn.v_proj.bias", g.kvWidth) : nil
-
-                let qNorm = parameters.names.contains(p + "self_attn.q_norm.weight")
-                    ? try readVector(p + "self_attn.q_norm.weight", g.width) : nil
-                let kNorm = parameters.names.contains(p + "self_attn.k_norm.weight")
-                    ? try readVector(p + "self_attn.k_norm.weight", g.width) : nil
-
-                let routerName: String
-                let expertPrefix: String
-                let upSuffix: String, gateSuffix: String, downSuffix: String
-                switch config.family {
-                case .mixtral:
-                    routerName = p + "block_sparse_moe.gate.weight"
-                    expertPrefix = p + "block_sparse_moe.experts."
-                    upSuffix = ".w3.weight"
-                    gateSuffix = ".w1.weight"
-                    downSuffix = ".w2.weight"
-                case .qwen2Moe, .qwen3Moe:
-                    routerName = p + "mlp.gate.weight"
-                    expertPrefix = p + "mlp.experts."
-                    upSuffix = ".up_proj.weight"
-                    gateSuffix = ".gate_proj.weight"
-                    downSuffix = ".down_proj.weight"
-                }
-
-                consumed.insert(routerName)
-                let router = try parameters.matrix(routerName, eCount, d)
-
-                var packedExperts = [(up: PackedWeights, gate: PackedWeights, down: PackedWeights)]()
-                packedExperts.reserveCapacity(eCount)
-                for e in 0..<eCount {
-                    try Task.checkCancellation()
-                    let packed = try autoreleasepool { () throws -> (up: PackedWeights, gate: PackedWeights, down: PackedWeights) in
-                        let upName = expertPrefix + "\(e)" + upSuffix
-                        let gateName = expertPrefix + "\(e)" + gateSuffix
-                        let downName = expertPrefix + "\(e)" + downSuffix
-                        consumed.insert(upName)
-                        consumed.insert(gateName)
-                        consumed.insert(downName)
-                        let u = try PackedWeights(parameters.matrix(upName, eHidden, d), bits: 4, groupSize: expertGS)
-                        let gt = try PackedWeights(parameters.matrix(gateName, eHidden, d), bits: 4, groupSize: expertGS)
-                        let dn = try PackedWeights(parameters.matrix(downName, d, eHidden), bits: 4, groupSize: expertGS)
-                        return (up: u, gate: gt, down: dn)
-                    }
-                    packedExperts.append(packed)
-                }
-
-                let routed = try QuantizedMetalExperts(
-                    router: router, packedExperts: packedExperts,
-                    topK: config.topK, normTopKProb: config.normTopKProb, metal: executor)
-
-                var sUp: ResidentPackedWeights?, sGate: ResidentPackedWeights?, sDown: ResidentPackedWeights?
-                var sExpertGate: [Float]?
-                if let sh = config.sharedExpertIntermediateSize {
-                    sUp = try packQ4(p + "mlp.shared_expert.up_proj.weight", sh, d)
-                    sGate = try packQ4(p + "mlp.shared_expert.gate_proj.weight", sh, d)
-                    sDown = try packQ4(p + "mlp.shared_expert.down_proj.weight", d, sh)
-                    let segName = p + "mlp.shared_expert_gate.weight"
-                    if parameters.names.contains(segName) {
-                        consumed.insert(segName)
-                        guard let loc = parameters.locations[segName],
-                            loc.shape == [1, d] || loc.shape == [d]
-                        else { throw AdaptiveError("invalid shared_expert_gate shape for \(segName)") }
-                        sExpertGate = try parameters.read(segName, loc.shape)
-                    }
-                }
-
-                return Layer(
-                    inputNorm: inNorm, postNorm: postNorm,
-                    qProj: qProj, kProj: kProj, vProj: vProj, oProj: oProj,
-                    qBias: qBias, kBias: kBias, vBias: vBias,
-                    qNorm: qNorm, kNorm: kNorm,
-                    routed: routed,
-                    sharedUp: sUp, sharedGate: sGate, sharedDown: sDown,
-                    sharedExpertGate: sExpertGate)
+            let lp = "L\(l)."
+            descriptors.append(.init(
+                name: lp + "qkv", rows: g.queryWidth + 2 * g.kvWidth, columns: d,
+                bits: 4, groupSize: min(max(1, groupSize), d)))
+            descriptors.append(.init(
+                name: lp + "o", rows: d, columns: g.queryWidth,
+                bits: 4, groupSize: min(max(1, groupSize), g.queryWidth)))
+            descriptors.append(.init(name: lp + "routed.up", rows: eCount * eHidden, columns: d, bits: 4, groupSize: expertGS))
+            descriptors.append(.init(name: lp + "routed.gate", rows: eCount * eHidden, columns: d, bits: 4, groupSize: expertGS))
+            descriptors.append(.init(name: lp + "routed.down", rows: eCount * d, columns: eHidden, bits: 4, groupSize: expertGS))
+            if let sh = config.sharedExpertIntermediateSize {
+                descriptors.append(.init(
+                    name: lp + "sharedGateUp", rows: 2 * sh, columns: d,
+                    bits: 4, groupSize: min(max(1, groupSize), d)))
+                descriptors.append(.init(
+                    name: lp + "sharedDown", rows: d, columns: sh,
+                    bits: 4, groupSize: min(max(1, groupSize), sh)))
             }
-            layers.append(layer)
         }
 
+        // Validate all source safetensors shapes upfront & mark consumed (even on `.aqpack` cache hit).
+        var routers = [Matrix]()
+        routers.reserveCapacity(config.layers)
+        var inNorms = [[Float]](), postNorms = [[Float]]()
+        var qBiases = [[Float]?](), kBiases = [[Float]?](), vBiases = [[Float]?]()
+        var qNorms = [[Float]?](), kNorms = [[Float]?]()
+        var sharedGates = [[Float]?]()
+        for l in 0..<config.layers {
+            let p = "model.layers.\(l)."
+            inNorms.append(try readVector(p + "input_layernorm.weight", d))
+            postNorms.append(try readVector(p + "post_attention_layernorm.weight", d))
+            try checkLocation(p + "self_attn.q_proj.weight", g.queryWidth, d)
+            try checkLocation(p + "self_attn.k_proj.weight", g.kvWidth, d)
+            try checkLocation(p + "self_attn.v_proj.weight", g.kvWidth, d)
+            try checkLocation(p + "self_attn.o_proj.weight", d, g.queryWidth)
+            qBiases.append(parameters.names.contains(p + "self_attn.q_proj.bias")
+                ? try readVector(p + "self_attn.q_proj.bias", g.queryWidth) : nil)
+            kBiases.append(parameters.names.contains(p + "self_attn.k_proj.bias")
+                ? try readVector(p + "self_attn.k_proj.bias", g.kvWidth) : nil)
+            vBiases.append(parameters.names.contains(p + "self_attn.v_proj.bias")
+                ? try readVector(p + "self_attn.v_proj.bias", g.kvWidth) : nil)
+            qNorms.append(parameters.names.contains(p + "self_attn.q_norm.weight")
+                ? try readVector(p + "self_attn.q_norm.weight", g.width) : nil)
+            kNorms.append(parameters.names.contains(p + "self_attn.k_norm.weight")
+                ? try readVector(p + "self_attn.k_norm.weight", g.width) : nil)
+
+            let ek = expertKeys(l)
+            consumed.insert(ek.router)
+            routers.append(try parameters.matrix(ek.router, eCount, d))
+            for e in 0..<eCount {
+                try checkLocation(ek.prefix + "\(e)" + ek.up, eHidden, d)
+                try checkLocation(ek.prefix + "\(e)" + ek.gate, eHidden, d)
+                try checkLocation(ek.prefix + "\(e)" + ek.down, d, eHidden)
+            }
+            if let sh = config.sharedExpertIntermediateSize {
+                try checkLocation(p + "mlp.shared_expert.up_proj.weight", sh, d)
+                try checkLocation(p + "mlp.shared_expert.gate_proj.weight", sh, d)
+                try checkLocation(p + "mlp.shared_expert.down_proj.weight", d, sh)
+                let segName = p + "mlp.shared_expert_gate.weight"
+                if parameters.names.contains(segName) {
+                    consumed.insert(segName)
+                    guard let loc = parameters.locations[segName],
+                        loc.shape == [1, d] || loc.shape == [d]
+                    else { throw AdaptiveError("invalid shared_expert_gate shape for \(segName)") }
+                    sharedGates.append(try parameters.read(segName, loc.shape))
+                } else {
+                    sharedGates.append(nil)
+                }
+            } else {
+                sharedGates.append(nil)
+            }
+        }
         try require(consumed == parameters.names, "unexpected MoE parameters")
+
+        func validateCached(_ map: [String: ResidentPackedWeights]) -> Bool {
+            guard map.count == descriptors.count else { return false }
+            for desc in descriptors {
+                guard let entry = map[desc.name],
+                    entry.rows == desc.rows, entry.columns == desc.columns,
+                    entry.bits == desc.bits, entry.groupSize == desc.groupSize
+                else { return false }
+            }
+            return true
+        }
+
+        var cachedWeights: [String: ResidentPackedWeights]?
+        var cacheHit = false
+        if let cache = weightCache {
+            if let loaded = cache.loadZeroCopy(identity: parameters.identity, modeKey: modeKey, on: executor),
+                validateCached(loaded)
+            {
+                cachedWeights = loaded
+                cacheHit = true
+            } else {
+                let producedOK: Bool = (try? {
+                    try cache.saveStreaming(
+                        identity: parameters.identity, modeKey: modeKey, descriptors: descriptors
+                    ) { desc in
+                        if desc.name == "lm_head" {
+                            let mat = try parameters.matrix(headName, config.vocabSize, d)
+                            return try PackedWeights(mat, bits: 4, groupSize: desc.groupSize)
+                        }
+                        let parts = desc.name.split(separator: ".", maxSplits: 1)
+                        let l = Int(parts[0].dropFirst())!
+                        let kind = String(parts[1])
+                        let p = "model.layers.\(l)."
+                        let ek = expertKeys(l)
+                        switch kind {
+                        case "qkv":
+                            let qP = try PackedWeights(try parameters.matrix(p + "self_attn.q_proj.weight", g.queryWidth, d), bits: 4, groupSize: desc.groupSize)
+                            let kP = try PackedWeights(try parameters.matrix(p + "self_attn.k_proj.weight", g.kvWidth, d), bits: 4, groupSize: desc.groupSize)
+                            let vP = try PackedWeights(try parameters.matrix(p + "self_attn.v_proj.weight", g.kvWidth, d), bits: 4, groupSize: desc.groupSize)
+                            return try PackedWeights.concatenateRowWise([qP, kP, vP])
+                        case "o":
+                            return try PackedWeights(try parameters.matrix(p + "self_attn.o_proj.weight", d, g.queryWidth), bits: 4, groupSize: desc.groupSize)
+                        case "routed.up":
+                            var list = [PackedWeights](); list.reserveCapacity(eCount)
+                            for e in 0..<eCount {
+                                list.append(try autoreleasepool {
+                                    try PackedWeights(try parameters.matrix(ek.prefix + "\(e)" + ek.up, eHidden, d), bits: 4, groupSize: expertGS)
+                                })
+                            }
+                            return try PackedWeights.concatenateRowWise(list)
+                        case "routed.gate":
+                            var list = [PackedWeights](); list.reserveCapacity(eCount)
+                            for e in 0..<eCount {
+                                list.append(try autoreleasepool {
+                                    try PackedWeights(try parameters.matrix(ek.prefix + "\(e)" + ek.gate, eHidden, d), bits: 4, groupSize: expertGS)
+                                })
+                            }
+                            return try PackedWeights.concatenateRowWise(list)
+                        case "routed.down":
+                            var list = [PackedWeights](); list.reserveCapacity(eCount)
+                            for e in 0..<eCount {
+                                list.append(try autoreleasepool {
+                                    try PackedWeights(try parameters.matrix(ek.prefix + "\(e)" + ek.down, d, eHidden), bits: 4, groupSize: expertGS)
+                                })
+                            }
+                            return try PackedWeights.concatenateRowWise(list)
+                        case "sharedGateUp":
+                            let sh = config.sharedExpertIntermediateSize!
+                            let gP = try PackedWeights(try parameters.matrix(p + "mlp.shared_expert.gate_proj.weight", sh, d), bits: 4, groupSize: desc.groupSize)
+                            let uP = try PackedWeights(try parameters.matrix(p + "mlp.shared_expert.up_proj.weight", sh, d), bits: 4, groupSize: desc.groupSize)
+                            return try PackedWeights.concatenateRowWise([gP, uP])
+                        case "sharedDown":
+                            let sh = config.sharedExpertIntermediateSize!
+                            return try PackedWeights(try parameters.matrix(p + "mlp.shared_expert.down_proj.weight", d, sh), bits: 4, groupSize: desc.groupSize)
+                        default:
+                            throw AdaptiveError("unknown MoE .aqpack descriptor \(desc.name)")
+                        }
+                    }
+                    return true
+                }()) ?? false
+                if producedOK,
+                    let loaded = cache.loadZeroCopy(identity: parameters.identity, modeKey: modeKey, on: executor),
+                    validateCached(loaded)
+                {
+                    cachedWeights = loaded
+                    cacheHit = true
+                }
+            }
+        }
+
+        let lmHead: ResidentPackedWeights
+        var layers = [Layer]()
+        layers.reserveCapacity(config.layers)
+        if let cw = cachedWeights {
+            lmHead = cw["lm_head"]!
+            for l in 0..<config.layers {
+                let lp = "L\(l)."
+                let routed = try QuantizedMetalExperts(
+                    router: routers[l],
+                    upBank: cw[lp + "routed.up"]!,
+                    gateBank: cw[lp + "routed.gate"]!,
+                    downBank: cw[lp + "routed.down"]!,
+                    expertCount: eCount, topK: config.topK,
+                    normTopKProb: config.normTopKProb, metal: executor)
+                layers.append(try Layer(
+                    inputNorm: inNorms[l], postNorm: postNorms[l],
+                    qkvProj: cw[lp + "qkv"]!, oProj: cw[lp + "o"]!,
+                    qBias: qBiases[l], kBias: kBiases[l], vBias: vBiases[l],
+                    qNorm: qNorms[l], kNorm: kNorms[l],
+                    routed: routed,
+                    sharedGateUp: cw[lp + "sharedGateUp"],
+                    sharedDown: cw[lp + "sharedDown"],
+                    sharedExpertGate: sharedGates[l],
+                    metal: executor))
+            }
+        } else {
+            lmHead = try packQ4(headName, config.vocabSize, d).prepareResident(on: executor)
+            for l in 0..<config.layers {
+                try Task.checkCancellation()
+                let layer = try autoreleasepool { () throws -> Layer in
+                    let p = "model.layers.\(l)."
+                    let qP = try packQ4(p + "self_attn.q_proj.weight", g.queryWidth, d)
+                    let kP = try packQ4(p + "self_attn.k_proj.weight", g.kvWidth, d)
+                    let vP = try packQ4(p + "self_attn.v_proj.weight", g.kvWidth, d)
+                    let qkvProj = try PackedWeights.concatenateRowWise([qP, kP, vP]).prepareResident(on: executor)
+                    let oProj = try packQ4(p + "self_attn.o_proj.weight", d, g.queryWidth).prepareResident(on: executor)
+
+                    let ek = expertKeys(l)
+                    var packedExperts = [(up: PackedWeights, gate: PackedWeights, down: PackedWeights)]()
+                    packedExperts.reserveCapacity(eCount)
+                    for e in 0..<eCount {
+                        try Task.checkCancellation()
+                        let packed = try autoreleasepool { () throws -> (up: PackedWeights, gate: PackedWeights, down: PackedWeights) in
+                            let u = try PackedWeights(parameters.matrix(ek.prefix + "\(e)" + ek.up, eHidden, d), bits: 4, groupSize: expertGS)
+                            let gt = try PackedWeights(parameters.matrix(ek.prefix + "\(e)" + ek.gate, eHidden, d), bits: 4, groupSize: expertGS)
+                            let dn = try PackedWeights(parameters.matrix(ek.prefix + "\(e)" + ek.down, d, eHidden), bits: 4, groupSize: expertGS)
+                            return (up: u, gate: gt, down: dn)
+                        }
+                        packedExperts.append(packed)
+                    }
+                    let routed = try QuantizedMetalExperts(
+                        router: routers[l], packedExperts: packedExperts,
+                        topK: config.topK, normTopKProb: config.normTopKProb, metal: executor)
+
+                    var sGU: ResidentPackedWeights?, sDown: ResidentPackedWeights?
+                    if let sh = config.sharedExpertIntermediateSize {
+                        let sg = try packQ4(p + "mlp.shared_expert.gate_proj.weight", sh, d)
+                        let su = try packQ4(p + "mlp.shared_expert.up_proj.weight", sh, d)
+                        sGU = try PackedWeights.concatenateRowWise([sg, su]).prepareResident(on: executor)
+                        sDown = try packQ4(p + "mlp.shared_expert.down_proj.weight", d, sh).prepareResident(on: executor)
+                    }
+                    return try Layer(
+                        inputNorm: inNorms[l], postNorm: postNorms[l],
+                        qkvProj: qkvProj, oProj: oProj,
+                        qBias: qBiases[l], kBias: kBiases[l], vBias: vBiases[l],
+                        qNorm: qNorms[l], kNorm: kNorms[l],
+                        routed: routed,
+                        sharedGateUp: sGU, sharedDown: sDown,
+                        sharedExpertGate: sharedGates[l],
+                        metal: executor)
+                }
+                layers.append(layer)
+            }
+        }
 
         try self.init(
             layers: layers,
@@ -412,6 +759,7 @@ public final class CompactMoEDecoder: Sendable {
             identity: parameters.identity,
             family: config.family,
             normTopKProb: config.normTopKProb,
+            loadedFromWeightCache: cacheHit,
             vocabulary: vocab)
     }
 
@@ -474,9 +822,10 @@ public final class CompactMoEDecoder: Sendable {
         layers.reserveCapacity(layerCount)
         for _ in 0..<layerCount {
             try Task.checkCancellation()
-            let q = try packQ4(attention.queryWidth, modelWidth, scale: weightScale)
-            let k = try packQ4(attention.kvWidth, modelWidth, scale: weightScale)
-            let v = try packQ4(attention.kvWidth, modelWidth, scale: weightScale)
+            let qP = try PackedWeights(randMatrix(attention.queryWidth, modelWidth, scale: weightScale), bits: 4, groupSize: groupSize)
+            let kP = try PackedWeights(randMatrix(attention.kvWidth, modelWidth, scale: weightScale), bits: 4, groupSize: groupSize)
+            let vP = try PackedWeights(randMatrix(attention.kvWidth, modelWidth, scale: weightScale), bits: 4, groupSize: groupSize)
+            let qkv = try PackedWeights.concatenateRowWise([qP, kP, vP]).prepareResident(on: metal)
             let o = try packQ4(modelWidth, attention.queryWidth, scale: weightScale)
 
             let router: Matrix
@@ -499,15 +848,16 @@ public final class CompactMoEDecoder: Sendable {
             let routed = try QuantizedMetalExperts(
                 router: router, packedExperts: packedExperts, topK: topK, metal: metal)
 
-            var sUp: ResidentPackedWeights?, sGate: ResidentPackedWeights?, sDown: ResidentPackedWeights?
+            var sGU: ResidentPackedWeights?, sDown: ResidentPackedWeights?
             if let sh = sharedHidden, sh > 0 {
-                sUp = try packQ4(sh, modelWidth, scale: weightScale)
-                sGate = try packQ4(sh, modelWidth, scale: weightScale)
+                let sg = try PackedWeights(randMatrix(sh, modelWidth, scale: weightScale), bits: 4, groupSize: groupSize)
+                let su = try PackedWeights(randMatrix(sh, modelWidth, scale: weightScale), bits: 4, groupSize: groupSize)
+                sGU = try PackedWeights.concatenateRowWise([sg, su]).prepareResident(on: metal)
                 sDown = try packQ4(modelWidth, sh, scale: weightScale)
             }
-            layers.append(Layer(
-                inputNorm: ones, postNorm: ones, qProj: q, kProj: k, vProj: v, oProj: o,
-                routed: routed, sharedUp: sUp, sharedGate: sGate, sharedDown: sDown))
+            layers.append(try Layer(
+                inputNorm: ones, postNorm: ones, qkvProj: qkv, oProj: o,
+                routed: routed, sharedGateUp: sGU, sharedDown: sDown, metal: metal))
         }
 
         return try CompactMoEDecoder(
@@ -599,6 +949,189 @@ public final class CompactMoEDecoder: Sendable {
         return try Matrix(rows: x.rows, columns: cols, out)
     }
 
+    private static func sliceColumns(_ m: Matrix, startCol: Int, width: Int) throws -> Matrix {
+        var out = [Float](repeating: 0, count: try product([m.rows, width]))
+        for r in 0..<m.rows {
+            let srcBase = r * m.columns + startCol
+            let dstBase = r * width
+            for c in 0..<width { out[dstBase + c] = m.elements[srcBase + c] }
+        }
+        return try Matrix(rows: m.rows, columns: width, out)
+    }
+
+    /// Single-command-buffer GPU-resident FP16 forward across all layers,
+    /// final RMSNorm, and `lm_head` (computing logits ONLY for the last `neededLogitRows` rows).
+    func forwardGPU(
+        tokens: [Int],
+        at startPosition: Int,
+        kvCaches: [CompactGPUKVLayer],
+        scratch: GPUScratch,
+        neededLogitRows: Int? = nil,
+        preferExactRowParity: Bool = true,
+        strategy: QuantizedMetalExperts.ExecutionStrategy = .automatic
+    ) throws -> (logits: [[Float]], uniqueExperts: Int, selections: Int, logicalRoutedWeightBytes: Int) {
+        guard let kernels = gpuKernels else {
+            throw AdaptiveError("CompactMoEDecoder GPU-resident pipeline unavailable")
+        }
+        try require(kvCaches.count == layers.count && !tokens.isEmpty, "invalid CompactMoEDecoder forwardGPU args")
+        let rows = tokens.count
+        let outRows = min(rows, max(1, neededLogitRows ?? rows))
+        try require(startPosition >= 0 && startPosition + rows <= context, "CompactMoEDecoder forwardGPU exceeds context")
+        for kv in kvCaches {
+            try require(kv.length == startPosition, "inconsistent CompactMoEDecoder GPU KV length")
+            try kv.ensureCapacity(for: startPosition + rows)
+        }
+        try scratch.ensureCapacity(rows: rows, neededLogitRows: outRows)
+        scratch.moeScratch.clearMeta()
+
+        let xHalfPtr = scratch.xBuf.contents().assumingMemoryBound(to: Float16.self)
+        try embeddingTable.embedIntoFP16(tokens, destination: xHalfPtr)
+
+        let qBytes = attention.queryWidth * 2
+        let kvBytes = attention.kvWidth * 2
+        let command = try metal.commandBuffer()
+        var encoder: (any MTLComputeCommandEncoder)? = command.makeComputeCommandEncoder()
+        guard encoder != nil else { throw AdaptiveError("no CompactMoE GPU compute encoder") }
+
+        do {
+            for (idx, layer) in layers.enumerated() {
+                guard let enc = encoder else { throw AdaptiveError("missing CompactMoE encoder") }
+                try kernels.encodeRMSNorm(
+                    on: enc, input: scratch.xBuf, gain: layer.inputNormBuf.buffer,
+                    output: scratch.normBuf, rows: rows, width: modelWidth, epsilon: rmsNormEps)
+                try mpp.encodeProjection(
+                    on: enc, input: scratch.normBuf, rows: rows,
+                    target: .packed(layer.qkvProj), output: scratch.qkvBuf,
+                    preferExactRowParity: preferExactRowParity)
+
+                let qBuf: any MTLBuffer, qOff: Int
+                let kBuf: any MTLBuffer, kOff: Int
+                let vBuf: any MTLBuffer, vOff: Int
+                if !preferExactRowParity && rows == 1 {
+                    qBuf = scratch.qkvBuf; qOff = 0
+                    kBuf = scratch.qkvBuf; kOff = qBytes
+                    vBuf = scratch.qkvBuf; vOff = qBytes + kvBytes
+                    try kernels.encodeFusedQKVRope(
+                        on: enc, qkv: scratch.qkvBuf,
+                        qBias: layer.qBiasBuf?.buffer, kBias: layer.kBiasBuf?.buffer,
+                        vBias: layer.vBiasBuf?.buffer, qNorm: layer.qNormBuf?.buffer,
+                        kNorm: layer.kNormBuf?.buffer, attention: attention,
+                        start: startPosition, theta: ropeTheta, epsilon: rmsNormEps)
+                } else {
+                    kernels.encodeSplitQKV(
+                        on: enc, qkv: scratch.qkvBuf,
+                        q: scratch.qBuf, k: scratch.kBuf, v: scratch.vBuf,
+                        rows: rows, qWidth: attention.queryWidth, kvWidth: attention.kvWidth)
+                    qBuf = scratch.qBuf; qOff = 0
+                    kBuf = scratch.kBuf; kOff = 0
+                    vBuf = scratch.vBuf; vOff = 0
+                    try kernels.encodeBiasHeadNormRope(
+                        on: enc, buffer: qBuf, bufferOffset: 0,
+                        bias: layer.qBiasBuf?.buffer, headGain: layer.qNormBuf?.buffer,
+                        rows: rows, heads: attention.heads, headDim: attention.width,
+                        start: startPosition, theta: ropeTheta, epsilon: rmsNormEps, applyRope: true)
+                    try kernels.encodeBiasHeadNormRope(
+                        on: enc, buffer: kBuf, bufferOffset: 0,
+                        bias: layer.kBiasBuf?.buffer, headGain: layer.kNormBuf?.buffer,
+                        rows: rows, heads: attention.kvHeads, headDim: attention.width,
+                        start: startPosition, theta: ropeTheta, epsilon: rmsNormEps, applyRope: true)
+                    if let vBiasBuf = layer.vBiasBuf?.buffer {
+                        try kernels.encodeBiasHeadNormRope(
+                            on: enc, buffer: vBuf, bufferOffset: 0,
+                            bias: vBiasBuf, headGain: nil,
+                            rows: rows, heads: attention.kvHeads, headDim: attention.width,
+                            start: startPosition, theta: ropeTheta, epsilon: rmsNormEps, applyRope: false)
+                    }
+                }
+
+                try kernels.encodeAttentionAndAppend(
+                    on: enc, q: qBuf, qOffset: qOff, k: kBuf, kOffset: kOff, v: vBuf, vOffset: vOff,
+                    out: scratch.attnBuf, layerKV: kvCaches[idx], attention: attention,
+                    start: startPosition, rows: rows,
+                    splitKOut: scratch.splitKOutBuf, splitKStats: scratch.splitKStatsBuf,
+                    preferExactRowParity: preferExactRowParity)
+                try mpp.encodeProjection(
+                    on: enc, input: scratch.attnBuf, rows: rows,
+                    target: .packed(layer.oProj), output: scratch.projBuf,
+                    preferExactRowParity: preferExactRowParity)
+                try kernels.encodeBiasResidualRMSNorm(
+                    on: enc, residual: scratch.xBuf, delta: scratch.projBuf, bias: nil,
+                    gain: layer.postNormBuf.buffer, normOut: scratch.normBuf,
+                    rows: rows, width: modelWidth, epsilon: rmsNormEps)
+
+                try layer.routed.encodeOnGPU(
+                    on: command, encoder: &encoder,
+                    xHBuf: scratch.normBuf, yHBuf: scratch.moeOutBuf,
+                    rows: rows, layerIndex: idx, scratch: scratch.moeScratch,
+                    strategy: strategy)
+
+                guard let encAfter = encoder else { throw AdaptiveError("missing CompactMoE post-router encoder") }
+                let hasShared = layer.sharedGateUp != nil && layer.sharedDown != nil
+                if let sGU = layer.sharedGateUp, let sDn = layer.sharedDown {
+                    try mpp.encodeProjection(
+                        on: encAfter, input: scratch.normBuf, rows: rows,
+                        target: .packed(sGU), output: scratch.sharedGateUpBuf,
+                        preferExactRowParity: preferExactRowParity)
+                    kernels.encodeSwiGLUConcat(
+                        on: encAfter, gateUp: scratch.sharedGateUpBuf,
+                        gateBias: nil, upBias: nil, output: scratch.sharedActBuf,
+                        rows: rows, width: layer.sharedHiddenWidth)
+                    try mpp.encodeProjection(
+                        on: encAfter, input: scratch.sharedActBuf, rows: rows,
+                        target: .packed(sDn), output: scratch.sharedOutBuf,
+                        preferExactRowParity: preferExactRowParity)
+                }
+                try layer.routed.encodeResidualAdd(
+                    on: encAfter, residual: scratch.xBuf, moeOut: scratch.moeOutBuf,
+                    sharedOut: hasShared ? scratch.sharedOutBuf : nil,
+                    gateWeight: layer.sharedExpertGateBuf?.buffer,
+                    norm2: scratch.normBuf, rows: rows, width: modelWidth)
+            }
+
+            guard let finalEnc = encoder else { throw AdaptiveError("missing CompactMoE final encoder") }
+            try kernels.encodeRMSNorm(
+                on: finalEnc, input: scratch.xBuf, gain: finalNormBuf.buffer,
+                output: scratch.normBuf, rows: rows, width: modelWidth, epsilon: rmsNormEps)
+            let logitStartOffset = (rows - outRows) * modelWidth * 2
+            try mpp.encodeProjection(
+                on: finalEnc, input: scratch.normBuf, inputOffset: logitStartOffset, rows: outRows,
+                target: .packed(lmHead), output: scratch.logitsBuf, outputOffset: 0,
+                preferExactRowParity: preferExactRowParity)
+            finalEnc.endEncoding()
+            encoder = nil
+        } catch {
+            encoder?.endEncoding()
+            throw error
+        }
+
+        try metal.finish(command)
+        try require(scratch.moeScratch.invalidBuf.contents().load(as: UInt32.self) == 0, "non-finite CompactMoE GPU output")
+        for kv in kvCaches { kv.commitLength(startPosition + rows) }
+
+        let metaPtr = scratch.moeScratch.uniqueMetaBuf.contents().assumingMemoryBound(to: UInt32.self)
+        var totalUnique = 0
+        var totalSel = 0
+        var totalBytes = 0
+        for (idx, layer) in layers.enumerated() {
+            let u = Int(metaPtr[idx * 2])
+            let s = Int(metaPtr[idx * 2 + 1])
+            totalUnique += u
+            totalSel += s
+            totalBytes += u * layer.routed.bytesPerExpert
+        }
+
+        let ptr = scratch.logitsBuf.contents().assumingMemoryBound(to: Float16.self)
+        var outLogits = [[Float]]()
+        outLogits.reserveCapacity(outRows)
+        for r in 0..<outRows {
+            let base = r * vocabSize
+            var row = [Float](repeating: 0, count: vocabSize)
+            for c in 0..<vocabSize { row[c] = Float(ptr[base + c]) }
+            outLogits.append(row)
+        }
+        return (outLogits, totalUnique, totalSel, totalBytes)
+    }
+
     func forward(
         tokens: [Int],
         at startPosition: Int,
@@ -613,9 +1146,10 @@ public final class CompactMoEDecoder: Sendable {
 
         for (idx, layer) in layers.enumerated() {
             let norm1 = try Self.rmsNorm(h, weight: layer.inputNorm, eps: rmsNormEps)
-            var qRaw = try layer.qProj.project(norm1)
-            var kRaw = try layer.kProj.project(norm1)
-            var v = try layer.vProj.project(norm1)
+            let qkv = try layer.qkvProj.project(norm1)
+            var qRaw = try Self.sliceColumns(qkv, startCol: 0, width: attention.queryWidth)
+            var kRaw = try Self.sliceColumns(qkv, startCol: attention.queryWidth, width: attention.kvWidth)
+            var v = try Self.sliceColumns(qkv, startCol: attention.queryWidth + attention.kvWidth, width: attention.kvWidth)
             if let qBias = layer.qBias { qRaw = try Self.addRowBias(qRaw, bias: qBias) }
             if let kBias = layer.kBias { kRaw = try Self.addRowBias(kRaw, bias: kBias) }
             if let vBias = layer.vBias { v = try Self.addRowBias(v, bias: vBias) }
@@ -643,9 +1177,11 @@ public final class CompactMoEDecoder: Sendable {
             totalBytes += moeRes.logicalRoutedWeightBytes
 
             var ffn = moeRes.output
-            if let sUp = layer.sharedUp, let sGate = layer.sharedGate, let sDown = layer.sharedDown {
-                let u = try sUp.project(norm2)
-                let g = try sGate.project(norm2).silu()
+            if let sGU = layer.sharedGateUp, let sDown = layer.sharedDown {
+                let gu = try sGU.project(norm2)
+                let sh = layer.sharedHiddenWidth
+                let g = try Self.sliceColumns(gu, startCol: 0, width: sh).silu()
+                let u = try Self.sliceColumns(gu, startCol: sh, width: sh)
                 var sOut = try sDown.project(g.combine(u, *))
                 if let gateW = layer.sharedExpertGate {
                     let cols = sOut.columns
@@ -676,18 +1212,23 @@ public final class CompactMoEDecoder: Sendable {
     }
 }
 
-/// Stateful FP16 `PagedKV` speculative target verifier backed by Q4 `CompactMoEDecoder`.
+/// Stateful GPU-resident (single `MTLCommandBuffer` per step) speculative target
+/// verifier backed by Q4 `CompactMoEDecoder` with FP16 KV and `O(1)` rollback.
+/// Falls back cleanly to `PagedKV` if the GPU-resident pipeline is unavailable.
 public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
     public nonisolated let backend: Backend = .metal
     public nonisolated let stopTokens: Set<Int>
     public let model: CompactMoEDecoder
 
     private let budget: MemoryBudget
-    private let caches: [PagedKV]
+    private let gpuCaches: [CompactGPUKVLayer]?
+    private let gpuScratch: CompactMoEDecoder.GPUScratch?
+    private let cpuCaches: [PagedKV]?
     private var cachedTokens = [Int]()
 
     public private(set) var totalTokensComputed = 0
     public private(set) var rollbackCount = 0
+    public private(set) var gpuCommandBuffersSubmitted = 0
     public private(set) var totalUniqueExperts = 0
     public private(set) var totalSelections = 0
     public private(set) var totalLogicalRoutedWeightBytes = 0
@@ -701,21 +1242,35 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
         self.stopTokens = model.stopTokens
         let localBudget = try MemoryBudget(bytes: budgetBytes)
         self.budget = localBudget
-        self.caches = try (0..<model.layers.count).map { _ in
-            try PagedKV(
-                attention: model.attention, pageSize: pageSize,
-                limit: model.context, budget: localBudget, precision: .float16)
+        if model.supportsGPUResidentPipeline {
+            self.gpuCaches = try (0..<model.layers.count).map { _ in
+                try CompactGPUKVLayer(
+                    attention: model.attention, limit: model.context, window: nil,
+                    precision: .float16, metal: model.metal, budget: localBudget)
+            }
+            self.gpuScratch = try CompactMoEDecoder.GPUScratch(model: model, initialRows: 16)
+            self.cpuCaches = nil
+        } else {
+            self.gpuCaches = nil
+            self.gpuScratch = nil
+            self.cpuCaches = try (0..<model.layers.count).map { _ in
+                try PagedKV(
+                    attention: model.attention, pageSize: pageSize,
+                    limit: model.context, budget: localBudget, precision: .float16)
+            }
         }
     }
 
     public func reset() {
-        for kv in caches { kv.reset() }
+        if let gpuCaches { for kv in gpuCaches { kv.reset() } }
+        if let cpuCaches { for kv in cpuCaches { kv.reset() } }
         cachedTokens.removeAll()
     }
 
     public func resetCounters() {
         totalTokensComputed = 0
         rollbackCount = 0
+        gpuCommandBuffersSubmitted = 0
         totalUniqueExperts = 0
         totalSelections = 0
         totalLogicalRoutedWeightBytes = 0
@@ -748,18 +1303,61 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
         let keep = min(lcp, prefix.count - 1)
         let neededCount = draftTokens.count + 1
 
-        let res: (logits: Matrix, uniqueExperts: Int, selections: Int, logicalRoutedWeightBytes: Int)
+        let rows: [[Float]]
+        let uExperts: Int
+        let sels: Int
+        let lBytes: Int
+
         do {
-            if keep > 0 && caches.allSatisfy({ $0.canRollback(to: keep) }) {
-                if keep < cachedTokens.count { rollbackCount += 1 }
-                for kv in caches { try kv.rollback(to: keep) }
-                let suffix = Array(full[keep...])
-                res = try model.forward(tokens: suffix, at: keep, kvCaches: caches)
-                totalTokensComputed += suffix.count
+            if let gpuCaches, let gpuScratch {
+                let res: (logits: [[Float]], uniqueExperts: Int, selections: Int, logicalRoutedWeightBytes: Int)
+                if keep > 0 && gpuCaches.allSatisfy({ $0.canRollback(to: keep) }) {
+                    if keep < cachedTokens.count { rollbackCount += 1 }
+                    for kv in gpuCaches { try kv.rollback(to: keep) }
+                    let suffix = Array(full[keep...])
+                    res = try model.forwardGPU(
+                        tokens: suffix, at: keep, kvCaches: gpuCaches, scratch: gpuScratch,
+                        neededLogitRows: neededCount, preferExactRowParity: true)
+                    totalTokensComputed += suffix.count
+                } else {
+                    for kv in gpuCaches { kv.reset() }
+                    res = try model.forwardGPU(
+                        tokens: full, at: 0, kvCaches: gpuCaches, scratch: gpuScratch,
+                        neededLogitRows: neededCount, preferExactRowParity: true)
+                    totalTokensComputed += full.count
+                }
+                gpuCommandBuffersSubmitted += 1
+                rows = res.logits
+                uExperts = res.uniqueExperts
+                sels = res.selections
+                lBytes = res.logicalRoutedWeightBytes
+            } else if let cpuCaches {
+                let res: (logits: Matrix, uniqueExperts: Int, selections: Int, logicalRoutedWeightBytes: Int)
+                if keep > 0 && cpuCaches.allSatisfy({ $0.canRollback(to: keep) }) {
+                    if keep < cachedTokens.count { rollbackCount += 1 }
+                    for kv in cpuCaches { try kv.rollback(to: keep) }
+                    let suffix = Array(full[keep...])
+                    res = try model.forward(tokens: suffix, at: keep, kvCaches: cpuCaches)
+                    totalTokensComputed += suffix.count
+                } else {
+                    for kv in cpuCaches { kv.reset() }
+                    res = try model.forward(tokens: full, at: 0, kvCaches: cpuCaches)
+                    totalTokensComputed += full.count
+                }
+                let vocab = model.vocabSize
+                let startRow = res.logits.rows - neededCount
+                var extracted = [[Float]]()
+                extracted.reserveCapacity(neededCount)
+                for r in startRow..<res.logits.rows {
+                    let base = r * vocab
+                    extracted.append(Array(res.logits.elements[base..<(base + vocab)]))
+                }
+                rows = extracted
+                uExperts = res.uniqueExperts
+                sels = res.selections
+                lBytes = res.logicalRoutedWeightBytes
             } else {
-                for kv in caches { kv.reset() }
-                res = try model.forward(tokens: full, at: 0, kvCaches: caches)
-                totalTokensComputed += full.count
+                throw AdaptiveError("CompactMoESpeculativeTarget has no initialized KV cache")
             }
             cachedTokens = full
         } catch {
@@ -767,22 +1365,14 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
             throw error
         }
 
-        totalUniqueExperts += res.uniqueExperts
-        totalSelections += res.selections
-        totalLogicalRoutedWeightBytes += res.logicalRoutedWeightBytes
+        totalUniqueExperts += uExperts
+        totalSelections += sels
+        totalLogicalRoutedWeightBytes += lBytes
 
-        let vocab = model.vocabSize
-        let startRow = res.logits.rows - neededCount
-        var rows = [[Float]]()
-        rows.reserveCapacity(neededCount)
-        for r in startRow..<res.logits.rows {
-            let base = r * vocab
-            rows.append(Array(res.logits.elements[base..<(base + vocab)]))
-        }
         let telemetry = SpeculativeVerificationTelemetry(
-            uniqueExperts: res.uniqueExperts,
-            selections: res.selections,
-            logicalRoutedWeightBytes: res.logicalRoutedWeightBytes,
+            uniqueExperts: uExperts,
+            selections: sels,
+            logicalRoutedWeightBytes: lBytes,
             expertLayers: model.layers.count,
             topK: model.topK,
             totalExperts: model.expertCount)
@@ -790,7 +1380,7 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
     }
 
     /// Reference single-token autoregressive greedy decode on the exact same
-    /// Q4 `CompactMoEDecoder` + FP16 `PagedKV` (`γ = 0`).
+    /// Q4 `CompactMoEDecoder` + GPU-resident FP16 KV (`γ = 0`).
     public func generateGreedyAR(
         prompt: [Int], maximumTokens: Int
     ) throws -> (tokens: [Int], elapsedMS: Double, uniqueExperts: Int, logicalBytes: Int, layerCalls: Int) {
@@ -798,31 +1388,55 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
             !prompt.isEmpty && maximumTokens > 0 && prompt.count + maximumTokens <= model.context,
             "invalid CompactMoE AR prompt")
         let arBudget = try MemoryBudget(bytes: budget.limit)
-        let arCaches = try (0..<model.layers.count).map { _ in
-            try PagedKV(
-                attention: model.attention, pageSize: 16,
-                limit: model.context, budget: arBudget, precision: .float16)
-        }
         let start = ContinuousClock.now
-        var res = try model.forward(tokens: prompt, at: 0, kvCaches: arCaches)
-        var pos = prompt.count
         var emitted = [Int]()
         emitted.reserveCapacity(maximumTokens)
         var dUnique = 0
         var dBytes = 0
         var dLayers = 0
-        let vocab = model.vocabSize
+        var pos = prompt.count
 
-        while emitted.count < maximumTokens {
-            let lastBase = (res.logits.rows - 1) * vocab
-            let next = Self.argmax(Array(res.logits.elements[lastBase..<(lastBase + vocab)]))
-            emitted.append(next)
-            if stopTokens.contains(next) || emitted.count == maximumTokens { break }
-            res = try model.forward(tokens: [next], at: pos, kvCaches: arCaches)
-            pos += 1
-            dUnique += res.uniqueExperts
-            dBytes += res.logicalRoutedWeightBytes
-            dLayers += model.layers.count
+        if model.supportsGPUResidentPipeline {
+            let arCaches = try (0..<model.layers.count).map { _ in
+                try CompactGPUKVLayer(
+                    attention: model.attention, limit: model.context, window: nil,
+                    precision: .float16, metal: model.metal, budget: arBudget)
+            }
+            let arScratch = try CompactMoEDecoder.GPUScratch(model: model, initialRows: max(16, prompt.count))
+            var res = try model.forwardGPU(
+                tokens: prompt, at: 0, kvCaches: arCaches, scratch: arScratch,
+                neededLogitRows: 1, preferExactRowParity: true)
+            while emitted.count < maximumTokens {
+                let next = Self.argmax(res.logits[0])
+                emitted.append(next)
+                if stopTokens.contains(next) || emitted.count == maximumTokens { break }
+                res = try model.forwardGPU(
+                    tokens: [next], at: pos, kvCaches: arCaches, scratch: arScratch,
+                    neededLogitRows: 1, preferExactRowParity: true)
+                pos += 1
+                dUnique += res.uniqueExperts
+                dBytes += res.logicalRoutedWeightBytes
+                dLayers += model.layers.count
+            }
+        } else {
+            let arCaches = try (0..<model.layers.count).map { _ in
+                try PagedKV(
+                    attention: model.attention, pageSize: 16,
+                    limit: model.context, budget: arBudget, precision: .float16)
+            }
+            var res = try model.forward(tokens: prompt, at: 0, kvCaches: arCaches)
+            let vocab = model.vocabSize
+            while emitted.count < maximumTokens {
+                let lastBase = (res.logits.rows - 1) * vocab
+                let next = Self.argmax(Array(res.logits.elements[lastBase..<(lastBase + vocab)]))
+                emitted.append(next)
+                if stopTokens.contains(next) || emitted.count == maximumTokens { break }
+                res = try model.forward(tokens: [next], at: pos, kvCaches: arCaches)
+                pos += 1
+                dUnique += res.uniqueExperts
+                dBytes += res.logicalRoutedWeightBytes
+                dLayers += model.layers.count
+            }
         }
         return (emitted, milliseconds(.now - start), dUnique, dBytes, dLayers)
     }

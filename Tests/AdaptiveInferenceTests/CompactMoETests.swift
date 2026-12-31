@@ -400,12 +400,12 @@ private func cpuMoEReference(
     }
     try writer.encode().write(to: dir.appending(path: "model.safetensors"), options: .atomic)
 
-    let model = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal)
-    #expect(model.family == .qwen2Moe && !model.normTopKProb)
+    let model = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, weightCache: nil)
+    #expect(model.family == .qwen2Moe && !model.normTopKProb && !model.loadedFromWeightCache)
     #expect(model.identity != nil && model.mappedEmbeddingBytes == vocab * d * 2)
-    let _ = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, trustedDigest: model.identity)
+    let _ = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, trustedDigest: model.identity, weightCache: nil)
     #expect(throws: AdaptiveError.self) {
-        _ = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, trustedDigest: "0000-wrong-digest")
+        _ = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, trustedDigest: "0000-wrong-digest", weightCache: nil)
     }
 
     let encoded = try model.encode("t1 t2 t3 t4 t1 t2")
@@ -420,6 +420,9 @@ private func cpuMoEReference(
         maxDraftTokens: 4, moePolicy: MoEHorizonPolicy())
     let gen = try await dec.generate(prompt: encoded, maximumTokens: 16)
     #expect(gen.tokens == ar.tokens)
+    if model.supportsGPUResidentPipeline {
+        #expect(await target.gpuCommandBuffersSubmitted == gen.totalTargetCalls)
+    }
 }
 
 @Test func safetensorsMixtralMultiShardLoaderAndBitExactSDParity() async throws {
@@ -484,7 +487,7 @@ private func cpuMoEReference(
     let indexData = try JSONSerialization.data(withJSONObject: ["weight_map": weightMap], options: [.sortedKeys])
     try indexData.write(to: dir.appending(path: "model.safetensors.index.json"), options: .atomic)
 
-    let model = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal)
+    let model = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, weightCache: nil)
     #expect(model.family == .mixtral && model.normTopKProb && model.mappedEmbeddingBytes == vocab * d * 2)
     let target = try CompactMoESpeculativeTarget(model: model)
     let prompt = [0, 3, 5, 7, 0, 3]
@@ -494,6 +497,9 @@ private func cpuMoEReference(
         maxDraftTokens: 4, moePolicy: MoEHorizonPolicy())
     let gen = try await dec.generate(prompt: prompt, maximumTokens: 16)
     #expect(gen.tokens == ar.tokens)
+    if model.supportsGPUResidentPipeline {
+        #expect(await target.gpuCommandBuffersSubmitted == gen.totalTargetCalls)
+    }
 
     // Extra unexpected tensor must be rejected.
     s2.add("model.unexpected_extra.weight", shape: [4], dtype: .f16)
@@ -502,7 +508,7 @@ private func cpuMoEReference(
     let badIndex = try JSONSerialization.data(withJSONObject: ["weight_map": weightMap], options: [.sortedKeys])
     try badIndex.write(to: dir.appending(path: "model.safetensors.index.json"), options: .atomic)
     #expect(throws: AdaptiveError.self) {
-        _ = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal)
+        _ = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, weightCache: nil)
     }
 }
 
@@ -549,7 +555,7 @@ private func cpuMoEReference(
     }
     try writer.encode().write(to: dir.appending(path: "model.safetensors"), options: .atomic)
 
-    let model = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal)
+    let model = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, weightCache: nil)
     #expect(model.family == .qwen3Moe && model.normTopKProb && model.mappedEmbeddingBytes == vocab * d * 4)
     let target = try CompactMoESpeculativeTarget(model: model)
     let prompt = [2, 5, 8, 11, 2, 5]
@@ -559,4 +565,109 @@ private func cpuMoEReference(
         maxDraftTokens: 4, moePolicy: MoEHorizonPolicy())
     let gen = try await dec.generate(prompt: prompt, maximumTokens: 16)
     #expect(gen.tokens == ar.tokens)
+    if model.supportsGPUResidentPipeline {
+        #expect(await target.gpuCommandBuffersSubmitted == gen.totalTargetCalls)
+    }
+}
+
+@Test func safetensorsAqpackCacheColdWarmZeroCopyAndParity() async throws {
+    guard let metal = try? MetalExecutor() else { return }
+    let dir = try makeTempMoEDir("aqpack-model")
+    let cacheDir = try makeTempMoEDir("aqpack-cache")
+    defer {
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.removeItem(at: cacheDir)
+    }
+
+    let d = 32, eHidden = 32, sHidden = 16, vocab = 32, heads = 4, kvHeads = 4, headDim = 8
+    let layers = 2, eCount = 4, topK = 2
+    let config: [String: Any] = [
+        "model_type": "qwen2_moe", "hidden_act": "silu",
+        "hidden_size": d, "num_hidden_layers": layers,
+        "num_attention_heads": heads, "num_key_value_heads": kvHeads,
+        "vocab_size": vocab, "max_position_embeddings": 64,
+        "num_experts": eCount, "num_experts_per_tok": topK,
+        "moe_intermediate_size": eHidden,
+        "shared_expert_intermediate_size": sHidden,
+        "norm_topk_prob": false,
+        "tie_word_embeddings": true,
+    ]
+    try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
+        .write(to: dir.appending(path: "config.json"), options: .atomic)
+    try writeSyntheticTokenizer(to: dir, vocabSize: vocab)
+
+    var writer = SyntheticShardWriter(seed: 505)
+    writer.add("model.embed_tokens.weight", shape: [vocab, d], dtype: .f16, scale: 0.35)
+    writer.add("model.norm.weight", shape: [d], dtype: .f16, fillOnes: true)
+    for l in 0..<layers {
+        let p = "model.layers.\(l)."
+        writer.add(p + "input_layernorm.weight", shape: [d], dtype: .f16, fillOnes: true)
+        writer.add(p + "post_attention_layernorm.weight", shape: [d], dtype: .f16, fillOnes: true)
+        writer.add(p + "self_attn.q_proj.weight", shape: [heads * headDim, d], dtype: .f16)
+        writer.add(p + "self_attn.k_proj.weight", shape: [kvHeads * headDim, d], dtype: .f16)
+        writer.add(p + "self_attn.v_proj.weight", shape: [kvHeads * headDim, d], dtype: .f16)
+        writer.add(p + "self_attn.o_proj.weight", shape: [d, heads * headDim], dtype: .f16)
+        writer.add(p + "self_attn.q_proj.bias", shape: [heads * headDim], dtype: .f16, scale: 0.05)
+        writer.add(p + "self_attn.k_proj.bias", shape: [kvHeads * headDim], dtype: .f16, scale: 0.05)
+        writer.add(p + "self_attn.v_proj.bias", shape: [kvHeads * headDim], dtype: .f16, scale: 0.05)
+        writer.add(p + "mlp.gate.weight", shape: [eCount, d], dtype: .f16, scale: 0.4)
+        for e in 0..<eCount {
+            writer.add(p + "mlp.experts.\(e).up_proj.weight", shape: [eHidden, d], dtype: .f16)
+            writer.add(p + "mlp.experts.\(e).gate_proj.weight", shape: [eHidden, d], dtype: .f16)
+            writer.add(p + "mlp.experts.\(e).down_proj.weight", shape: [d, eHidden], dtype: .f16)
+        }
+        writer.add(p + "mlp.shared_expert.up_proj.weight", shape: [sHidden, d], dtype: .f16)
+        writer.add(p + "mlp.shared_expert.gate_proj.weight", shape: [sHidden, d], dtype: .f16)
+        writer.add(p + "mlp.shared_expert.down_proj.weight", shape: [d, sHidden], dtype: .f16)
+        writer.add(p + "mlp.shared_expert_gate.weight", shape: [1, d], dtype: .f16, scale: 0.2)
+    }
+    try writer.encode().write(to: dir.appending(path: "model.safetensors"), options: .atomic)
+
+    let cache = CompactWeightCache(directory: cacheDir)
+    let uncached = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, weightCache: nil)
+    #expect(!uncached.loadedFromWeightCache && uncached.residentWeightBytes == uncached.totalQ4WeightBytes)
+
+    let coldCached = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, weightCache: cache)
+    #expect(coldCached.loadedFromWeightCache && coldCached.residentWeightBytes == 0)
+    #expect(coldCached.mappedWeightBytes == coldCached.totalQ4WeightBytes + coldCached.mappedEmbeddingBytes)
+
+    let cacheFiles = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
+        .filter { $0.hasSuffix(".aqpack") }
+    #expect(cacheFiles.count == 1)
+
+    let warmCached = try CompactMoEDecoder(at: dir, groupSize: 64, metal: metal, weightCache: cache)
+    #expect(warmCached.loadedFromWeightCache && warmCached.residentWeightBytes == 0)
+    #expect(warmCached.totalQ4WeightBytes == uncached.totalQ4WeightBytes)
+
+    let prompt = [1, 2, 3, 4, 1, 2]
+    let tUncached = try CompactMoESpeculativeTarget(model: uncached)
+    let tWarm = try CompactMoESpeculativeTarget(model: warmCached)
+    let arUncached = try await tUncached.generateGreedyAR(prompt: prompt, maximumTokens: 16)
+    let arWarm = try await tWarm.generateGreedyAR(prompt: prompt, maximumTokens: 16)
+    #expect(arWarm.tokens == arUncached.tokens)
+
+    let dec = try HeterogeneousSpeculativeDecoder(
+        draft: SuffixNGramDraft(maxNGramOrder: 4), target: tWarm,
+        maxDraftTokens: 4, moePolicy: MoEHorizonPolicy())
+    let gen = try await dec.generate(prompt: prompt, maximumTokens: 16)
+    #expect(gen.tokens == arWarm.tokens)
+    if warmCached.supportsGPUResidentPipeline {
+        #expect(await tWarm.gpuCommandBuffersSubmitted == gen.totalTargetCalls)
+    }
+
+    // Verify exact logit parity between uncached and zero-copy `.aqpack` cached model.
+    if uncached.supportsGPUResidentPipeline {
+        let budget = try MemoryBudget(bytes: 64 * 1024 * 1024)
+        let kvA = try (0..<uncached.layers.count).map { _ in
+            try CompactGPUKVLayer(attention: uncached.attention, limit: uncached.context, window: nil, precision: .float16, metal: metal, budget: budget)
+        }
+        let kvB = try (0..<warmCached.layers.count).map { _ in
+            try CompactGPUKVLayer(attention: warmCached.attention, limit: warmCached.context, window: nil, precision: .float16, metal: metal, budget: budget)
+        }
+        let scA = try CompactMoEDecoder.GPUScratch(model: uncached, initialRows: 8)
+        let scB = try CompactMoEDecoder.GPUScratch(model: warmCached, initialRows: 8)
+        let rA = try uncached.forwardGPU(tokens: prompt, at: 0, kvCaches: kvA, scratch: scA, neededLogitRows: 1, preferExactRowParity: true)
+        let rB = try warmCached.forwardGPU(tokens: prompt, at: 0, kvCaches: kvB, scratch: scB, neededLogitRows: 1, preferExactRowParity: true)
+        #expect(rA.logits == rB.logits)
+    }
 }

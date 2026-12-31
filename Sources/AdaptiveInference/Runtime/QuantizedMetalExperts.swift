@@ -36,22 +36,123 @@ struct QuantizedMetalExperts: Sendable {
     let normTopKProb: Bool
     let bytesPerExpert: Int
 
+    let zeroCopyMapped: Bool
+
     private let routerBuffer: MetalAllocation
-    private let qBytesBank: MetalAllocation
-    private let scalesBank: MetalAllocation
+    private let qBytesLease: ResidentBufferLease
+    private let qBytesOffset: Int
+    private let scalesLease: ResidentBufferLease
+    private let scalesOffset: Int
     private let descriptors: MetalAllocation
     private let pipelines: [Kernel: any MTLComputePipelineState]
 
     private enum Kernel: String, CaseIterable, Sendable {
         case f32ToF16 = "adaptive_q4moe_f32_to_f16"
         case logits = "adaptive_q4moe_logits"
+        case logitsF16 = "adaptive_q4moe_logits_f16"
         case select = "adaptive_q4moe_select"
+        case countUnique = "adaptive_q4moe_count_unique"
         case expand = "adaptive_q4moe_expand"
         case reduce = "adaptive_q4moe_reduce"
+        case reduceF16 = "adaptive_q4moe_reduce_f16"
         case cluster = "adaptive_q4moe_cluster"
         case expandGrouped = "adaptive_q4moe_expand_grouped"
         case downGrouped = "adaptive_q4moe_down_grouped"
         case combine = "adaptive_q4moe_combine"
+        case combineF16 = "adaptive_q4moe_combine_f16"
+        case residualAddF16 = "adaptive_q4moe_residual_add_f16"
+    }
+
+    /// Reusable GPU scratch for zero-allocation single-command-buffer MoE execution.
+    final class GPUScratch: @unchecked Sendable {
+        private let metal: MetalExecutor
+        let expertCount: Int
+        let topK: Int
+        let inputWidth: Int
+        let outputWidth: Int
+        let hiddenWidth: Int
+        let layerCount: Int
+        private(set) var capacityRows: Int = 0
+
+        private(set) var logitsBuf: any MTLBuffer
+        private(set) var idsBuf: any MTLBuffer
+        private(set) var massBuf: any MTLBuffer
+        private(set) var hiddenHBuf: any MTLBuffer
+        private(set) var countsBuf: any MTLBuffer
+        private(set) var offsetsBuf: any MTLBuffer
+        private(set) var cursorBuf: any MTLBuffer
+        private(set) var sortedSlotsBuf: any MTLBuffer
+        private(set) var activeExpertsBuf: any MTLBuffer
+        private(set) var indirectBuf: any MTLBuffer
+        private(set) var slotOutBuf: any MTLBuffer
+        let uniqueMetaBuf: any MTLBuffer
+        let invalidBuf: any MTLBuffer
+
+        init(
+            metal: MetalExecutor,
+            layerCount: Int,
+            expertCount: Int,
+            topK: Int,
+            inputWidth: Int,
+            outputWidth: Int,
+            hiddenWidth: Int,
+            initialRows: Int = 16
+        ) throws {
+            self.metal = metal
+            self.layerCount = max(1, layerCount)
+            self.expertCount = expertCount
+            self.topK = topK
+            self.inputWidth = inputWidth
+            self.outputWidth = outputWidth
+            self.hiddenWidth = hiddenWidth
+
+            func makeBuf(_ bytes: Int) throws -> any MTLBuffer {
+                guard let b = metal.device.makeBuffer(length: max(16, bytes), options: .storageModeShared) else {
+                    throw AdmissionFailure.insufficientMemory
+                }
+                return b
+            }
+            let rows = max(1, initialRows)
+            let slots = try product([rows, topK])
+            self.capacityRows = rows
+            self.logitsBuf = try makeBuf(try product([rows, expertCount, 4]))
+            self.idsBuf = try makeBuf(try product([slots, 4]))
+            self.massBuf = try makeBuf(try product([slots, 4]))
+            self.hiddenHBuf = try makeBuf(try product([slots, hiddenWidth, 2]))
+            self.countsBuf = try makeBuf(try product([expertCount, 4]))
+            self.offsetsBuf = try makeBuf(try product([expertCount + 1, 4]))
+            self.cursorBuf = try makeBuf(try product([expertCount, 4]))
+            self.sortedSlotsBuf = try makeBuf(try product([slots, 4]))
+            self.activeExpertsBuf = try makeBuf(try product([expertCount, 4]))
+            self.indirectBuf = try makeBuf(MemoryLayout<UInt32>.stride * 6)
+            self.slotOutBuf = try makeBuf(try product([slots, outputWidth, 4]))
+            self.uniqueMetaBuf = try makeBuf(try product([self.layerCount, 8]))
+            self.invalidBuf = try makeBuf(16)
+            self.invalidBuf.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+        }
+
+        func ensureCapacity(rows: Int) throws {
+            guard rows > capacityRows else { return }
+            func makeBuf(_ bytes: Int) throws -> any MTLBuffer {
+                guard let b = metal.device.makeBuffer(length: max(16, bytes), options: .storageModeShared) else {
+                    throw AdmissionFailure.insufficientMemory
+                }
+                return b
+            }
+            let slots = try product([rows, topK])
+            self.logitsBuf = try makeBuf(try product([rows, expertCount, 4]))
+            self.idsBuf = try makeBuf(try product([slots, 4]))
+            self.massBuf = try makeBuf(try product([slots, 4]))
+            self.hiddenHBuf = try makeBuf(try product([slots, hiddenWidth, 2]))
+            self.sortedSlotsBuf = try makeBuf(try product([slots, 4]))
+            self.slotOutBuf = try makeBuf(try product([slots, outputWidth, 4]))
+            self.capacityRows = rows
+        }
+
+        func clearMeta() {
+            invalidBuf.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+            memset(uniqueMetaBuf.contents(), 0, layerCount * 8)
+        }
     }
 
     init(
@@ -129,10 +230,13 @@ struct QuantizedMetalExperts: Sendable {
         self.topK = topK
         self.groupSize = groupSize
         self.normTopKProb = normTopKProb
+        self.zeroCopyMapped = false
         self.bytesPerExpert = (2 * upBytes + downBytes) + (2 * upScales + downScales) * MemoryLayout<Float>.stride
         self.routerBuffer = try MetalAllocation(metal.copy(router.elements))
-        self.qBytesBank = try MetalAllocation(metal.copy(allBytes))
-        self.scalesBank = try MetalAllocation(metal.copy(allScales))
+        self.qBytesLease = metal.leaseResident(try metal.copy(allBytes))
+        self.qBytesOffset = 0
+        self.scalesLease = metal.leaseResident(try metal.copy(allScales))
+        self.scalesOffset = 0
         self.descriptors = try MetalAllocation(metal.copy(desc))
         self.pipelines = try metal.sequencePipelines(Kernel.allCases, source: Self.source)
     }
@@ -181,10 +285,95 @@ struct QuantizedMetalExperts: Sendable {
         self.topK = topK
         self.groupSize = gs
         self.normTopKProb = normTopKProb
+        self.zeroCopyMapped = false
         self.bytesPerExpert = perExpertBytes
         self.routerBuffer = try MetalAllocation(metal.copy(router.elements))
-        self.qBytesBank = try MetalAllocation(metal.copy(allBytes))
-        self.scalesBank = try MetalAllocation(metal.copy(allScales))
+        self.qBytesLease = metal.leaseResident(try metal.copy(allBytes))
+        self.qBytesOffset = 0
+        self.scalesLease = metal.leaseResident(try metal.copy(allScales))
+        self.scalesOffset = 0
+        self.descriptors = try MetalAllocation(metal.copy(desc))
+        self.pipelines = try metal.sequencePipelines(Kernel.allCases, source: Self.source)
+    }
+
+    /// Zero-copy bank initializer sharing a single mapped `.aqpack` `MTLBuffer` lease
+    /// across stacked `[E * hidden, width]` up/gate banks and `[E * output, hidden]` down bank.
+    init(
+        router: Matrix,
+        upBank: ResidentPackedWeights,
+        gateBank: ResidentPackedWeights,
+        downBank: ResidentPackedWeights,
+        expertCount: Int,
+        topK: Int,
+        normTopKProb: Bool = true,
+        metal: MetalExecutor
+    ) throws {
+        try require(expertCount >= 2 && (1...expertCount).contains(topK), "invalid Q4 MoE bank expert/topK count")
+        try require(router.rows == expertCount, "Q4 MoE bank router row mismatch")
+        let width = router.columns
+        try require(upBank.rows.isMultiple(of: expertCount) && downBank.rows.isMultiple(of: expertCount), "Q4 MoE bank row divisibility")
+        let hidden = upBank.rows / expertCount
+        let output = downBank.rows / expertCount
+        let gs = upBank.groupSize
+        try require(
+            upBank.columns == width && gateBank.columns == width
+                && gateBank.rows == expertCount * hidden
+                && downBank.columns == hidden && downBank.rows == expertCount * output
+                && upBank.bits == 4 && gateBank.bits == 4 && downBank.bits == 4
+                && gateBank.groupSize == gs && downBank.groupSize == gs
+                && width.isMultiple(of: 2) && hidden.isMultiple(of: 2),
+            "Q4 MoE bank geometry mismatch")
+        try require(
+            upBank.bytesBuffer === gateBank.bytesBuffer && upBank.bytesBuffer === downBank.bytesBuffer
+                && upBank.scalesBuffer === gateBank.scalesBuffer && upBank.scalesBuffer === downBank.scalesBuffer,
+            "Q4 MoE banks must share the same mapped MTLBuffer lease")
+        let minB = min(upBank.bytesOffset, min(gateBank.bytesOffset, downBank.bytesOffset))
+        let minS = min(upBank.scalesOffset, min(gateBank.scalesOffset, downBank.scalesOffset))
+        try require(
+            (upBank.scalesOffset - minS).isMultiple(of: 4)
+                && (gateBank.scalesOffset - minS).isMultiple(of: 4)
+                && (downBank.scalesOffset - minS).isMultiple(of: 4),
+            "Q4 MoE bank scale alignment mismatch")
+
+        let inGroups = (width - 1) / gs + 1
+        let hidGroups = (hidden - 1) / gs + 1
+        let upBStride = (hidden * width) / 2
+        let upSStride = hidden * inGroups
+        let dnBStride = (output * hidden) / 2
+        let dnSStride = output * hidGroups
+
+        let upBBase = upBank.bytesOffset - minB
+        let upSBase = (upBank.scalesOffset - minS) / 4
+        let gateBBase = gateBank.bytesOffset - minB
+        let gateSBase = (gateBank.scalesOffset - minS) / 4
+        let dnBBase = downBank.bytesOffset - minB
+        let dnSBase = (downBank.scalesOffset - minS) / 4
+
+        var desc = [UInt32]()
+        desc.reserveCapacity(expertCount * 6)
+        for e in 0..<expertCount {
+            desc.append(UInt32(upBBase + e * upBStride))
+            desc.append(UInt32(upSBase + e * upSStride))
+            desc.append(UInt32(gateBBase + e * upBStride))
+            desc.append(UInt32(gateSBase + e * upSStride))
+            desc.append(UInt32(dnBBase + e * dnBStride))
+            desc.append(UInt32(dnSBase + e * dnSStride))
+        }
+
+        self.inputWidth = width
+        self.outputWidth = output
+        self.hiddenWidth = hidden
+        self.expertCount = expertCount
+        self.topK = topK
+        self.groupSize = gs
+        self.normTopKProb = normTopKProb
+        self.zeroCopyMapped = upBank.zeroCopyMapped && gateBank.zeroCopyMapped && downBank.zeroCopyMapped
+        self.bytesPerExpert = (2 * upBStride + dnBStride) + (2 * upSStride + dnSStride) * MemoryLayout<Float>.stride
+        self.routerBuffer = try MetalAllocation(metal.copy(router.elements))
+        self.qBytesLease = upBank.bytesLease
+        self.qBytesOffset = minB
+        self.scalesLease = upBank.scalesLease
+        self.scalesOffset = minS
         self.descriptors = try MetalAllocation(metal.copy(desc))
         self.pipelines = try metal.sequencePipelines(Kernel.allCases, source: Self.source)
     }
@@ -253,14 +442,17 @@ struct QuantizedMetalExperts: Sendable {
         }
 
         func encodeSimple(
-            _ op: Kernel, on enc: any MTLComputeCommandEncoder, grid: Int, simdGrid: Bool, buffers: [any MTLBuffer]
+            _ op: Kernel, on enc: any MTLComputeCommandEncoder, grid: Int, simdGrid: Bool,
+            buffers: [any MTLBuffer], offsets: [Int]? = nil
         ) throws {
             guard let pso = pipelines[op] else { throw AdaptiveError("missing Q4 MoE pipeline \(op.rawValue)") }
             let (lanes, sg) = simdGroups(pso)
             let shape = makeShape(lanes: lanes, sg: sg)
             enc.setComputePipelineState(pso)
             shape.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 0) }
-            for (i, buf) in buffers.enumerated() { enc.setBuffer(buf, offset: 0, index: i + 1) }
+            for (i, buf) in buffers.enumerated() {
+                enc.setBuffer(buf, offset: offsets?[i] ?? 0, index: i + 1)
+            }
             if simdGrid {
                 let tgCount = (grid + sg - 1) / sg
                 enc.dispatchThreadgroups(
@@ -320,13 +512,15 @@ struct QuantizedMetalExperts: Sendable {
 
             // Encoder 2: expandGrouped -> downGrouped -> combine.
             guard let enc2 = command.makeComputeCommandEncoder() else { throw AdaptiveError("missing Q4 encoder 2") }
-            func encodeIndirect(_ op: Kernel, offset: Int, buffers: [any MTLBuffer]) throws {
+            func encodeIndirect(_ op: Kernel, offset: Int, buffers: [any MTLBuffer], offsets: [Int]? = nil) throws {
                 guard let pso = pipelines[op] else { throw AdaptiveError("missing Q4 indirect pipeline \(op.rawValue)") }
                 let (lanes, sg) = simdGroups(pso)
                 let shape = makeShape(lanes: lanes, sg: sg)
                 enc2.setComputePipelineState(pso)
                 shape.withUnsafeBytes { enc2.setBytes($0.baseAddress!, length: $0.count, index: 0) }
-                for (i, buf) in buffers.enumerated() { enc2.setBuffer(buf, offset: 0, index: i + 1) }
+                for (i, buf) in buffers.enumerated() {
+                    enc2.setBuffer(buf, offset: offsets?[i] ?? 0, index: i + 1)
+                }
                 enc2.dispatchThreadgroups(
                     indirectBuffer: indirect, indirectBufferOffset: offset,
                     threadsPerThreadgroup: MTLSize(width: lanes * sg, height: 1, depth: 1))
@@ -334,15 +528,17 @@ struct QuantizedMetalExperts: Sendable {
             try encodeIndirect(
                 .expandGrouped, offset: 0,
                 buffers: [
-                    invalid, xHBuf, qBytesBank.buffer, scalesBank.buffer, descriptors.buffer,
+                    invalid, xHBuf, qBytesLease.buffer, scalesLease.buffer, descriptors.buffer,
                     offsets, sortedSlots, activeExperts, hiddenH,
-                ])
+                ],
+                offsets: [0, 0, qBytesOffset, scalesOffset, 0, 0, 0, 0, 0])
             try encodeIndirect(
                 .downGrouped, offset: MemoryLayout<UInt32>.stride * 3,
                 buffers: [
-                    invalid, qBytesBank.buffer, scalesBank.buffer, descriptors.buffer,
+                    invalid, qBytesLease.buffer, scalesLease.buffer, descriptors.buffer,
                     offsets, sortedSlots, activeExperts, hiddenH, slotOut,
-                ])
+                ],
+                offsets: [0, qBytesOffset, scalesOffset, 0, 0, 0, 0, 0, 0])
             try encodeSimple(.combine, on: enc2, grid: rows * outputWidth, simdGrid: false, buffers: [invalid, slotOut, mass, yBuf])
             enc2.endEncoding()
         } else {
@@ -353,14 +549,18 @@ struct QuantizedMetalExperts: Sendable {
             try encodeSimple(.select, on: enc, grid: rows, simdGrid: false, buffers: [invalid, logits, ids, mass])
             try encodeSimple(
                 .expand, on: enc, grid: slots * hiddenWidth, simdGrid: true,
-                buffers: [invalid, xHBuf, qBytesBank.buffer, scalesBank.buffer, descriptors.buffer, ids, hiddenH])
+                buffers: [invalid, xHBuf, qBytesLease.buffer, scalesLease.buffer, descriptors.buffer, ids, hiddenH],
+                offsets: [0, 0, qBytesOffset, scalesOffset, 0, 0, 0])
             guard let rPso = pipelines[.reduce] else { throw AdaptiveError("missing Q4 reduce pipeline") }
             let (rLanes, rSG) = simdGroups(rPso)
             let rShape = makeShape(lanes: rLanes, sg: rSG)
             enc.setComputePipelineState(rPso)
             rShape.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 0) }
-            let rBufs: [any MTLBuffer] = [invalid, qBytesBank.buffer, scalesBank.buffer, descriptors.buffer, ids, mass, hiddenH, yBuf]
-            for (i, buf) in rBufs.enumerated() { enc.setBuffer(buf, offset: 0, index: i + 1) }
+            let rBufs: [(any MTLBuffer, Int)] = [
+                (invalid, 0), (qBytesLease.buffer, qBytesOffset), (scalesLease.buffer, scalesOffset),
+                (descriptors.buffer, 0), (ids, 0), (mass, 0), (hiddenH, 0), (yBuf, 0),
+            ]
+            for (i, item) in rBufs.enumerated() { enc.setBuffer(item.0, offset: item.1, index: i + 1) }
             let rowGroups = (outputWidth + (rSG * nrDown) - 1) / (rSG * nrDown)
             enc.dispatchThreadgroups(
                 MTLSize(width: rowGroups, height: rows, depth: 1),
@@ -403,6 +603,200 @@ struct QuantizedMetalExperts: Sendable {
                 gpuMS: gpuMS,
                 idsForCheck: idsCopy)
         }
+    }
+
+    /// Encodes a native FP16-I/O Q4 MoE forward directly onto a caller-owned
+    /// `MTLCommandBuffer` so an entire transformer step executes inside ONE CB.
+    /// When `.clustered` is chosen, it closes the current encoder after `cluster`,
+    /// opens a fresh encoder on the SAME `command` for indirect GEMMs, and leaves
+    /// that new encoder open in `encoder`.
+    func encodeOnGPU(
+        on command: any MTLCommandBuffer,
+        encoder: inout (any MTLComputeCommandEncoder)?,
+        xHBuf: any MTLBuffer,
+        yHBuf: any MTLBuffer,
+        rows: Int,
+        layerIndex: Int,
+        scratch: GPUScratch,
+        strategy: ExecutionStrategy = .automatic
+    ) throws {
+        try require(rows > 0 && rows <= scratch.capacityRows, "Q4 MoE GPU scratch too small")
+        let slots = try product([rows, topK])
+        let inGroups = (inputWidth - 1) / groupSize + 1
+        let hidGroups = (hiddenWidth - 1) / groupSize + 1
+        let totalBankBytes = expertCount * bytesPerExpert
+        let useClustered: Bool
+        switch strategy {
+        case .automatic:
+            useClustered = rows >= 8 && totalBankBytes >= 16 * 1024 * 1024
+        case .unclustered: useClustered = false
+        case .clustered: useClustered = true
+        }
+        let nrDown = (hiddenWidth.isMultiple(of: 16) && groupSize >= 16
+            && (groupSize & (groupSize - 1)) == 0 && outputWidth >= 2) ? 2 : 1
+        let metaOffset = layerIndex * 8
+
+        func makeShape(lanes: Int, sg: Int) -> [UInt32] {
+            [
+                UInt32(rows), UInt32(inputWidth), UInt32(outputWidth), UInt32(expertCount),
+                UInt32(topK), UInt32(hiddenWidth), UInt32(groupSize), UInt32(lanes),
+                UInt32(inGroups), UInt32(hidGroups), UInt32(sg), UInt32(nrDown),
+                UInt32(normTopKProb ? 1 : 0),
+            ]
+        }
+        func simdGroups(_ pso: any MTLComputePipelineState) -> (lanes: Int, sg: Int) {
+            let lanes = max(1, pso.threadExecutionWidth)
+            let sg = min(4, max(1, pso.maxTotalThreadsPerThreadgroup / lanes))
+            return (lanes, sg)
+        }
+        func encodeOp(
+            _ op: Kernel, on enc: any MTLComputeCommandEncoder, grid: Int, simdGrid: Bool,
+            items: [(any MTLBuffer, Int)]
+        ) throws {
+            guard let pso = pipelines[op] else { throw AdaptiveError("missing Q4 MoE pipeline \(op.rawValue)") }
+            let (lanes, sg) = simdGroups(pso)
+            let shape = makeShape(lanes: lanes, sg: sg)
+            enc.setComputePipelineState(pso)
+            shape.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+            for (i, item) in items.enumerated() { enc.setBuffer(item.0, offset: item.1, index: i + 1) }
+            if simdGrid {
+                enc.dispatchThreadgroups(
+                    MTLSize(width: (grid + sg - 1) / sg, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: lanes * sg, height: 1, depth: 1))
+            } else {
+                enc.dispatchThreads(
+                    MTLSize(width: grid, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: min(lanes * sg, pso.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+            }
+        }
+
+        if encoder == nil {
+            guard let e = command.makeComputeCommandEncoder() else { throw AdaptiveError("missing Q4 GPU encoder") }
+            encoder = e
+        }
+        guard let enc1 = encoder else { throw AdaptiveError("missing Q4 GPU encoder") }
+        try encodeOp(
+            .logitsF16, on: enc1, grid: rows * expertCount, simdGrid: false,
+            items: [(scratch.invalidBuf, 0), (xHBuf, 0), (routerBuffer.buffer, 0), (scratch.logitsBuf, 0)])
+        try encodeOp(
+            .select, on: enc1, grid: rows, simdGrid: false,
+            items: [(scratch.invalidBuf, 0), (scratch.logitsBuf, 0), (scratch.idsBuf, 0), (scratch.massBuf, 0)])
+
+        if useClustered {
+            guard let cPso = pipelines[.cluster], let gPso = pipelines[.expandGrouped] else {
+                throw AdaptiveError("missing Q4 cluster pipeline")
+            }
+            let (cLanes, _) = simdGroups(cPso)
+            let (_, gSG) = simdGroups(gPso)
+            let cShape = makeShape(lanes: cLanes, sg: gSG)
+            enc1.setComputePipelineState(cPso)
+            cShape.withUnsafeBytes { enc1.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+            let cItems: [(any MTLBuffer, Int)] = [
+                (scratch.idsBuf, 0), (scratch.countsBuf, 0), (scratch.offsetsBuf, 0),
+                (scratch.cursorBuf, 0), (scratch.sortedSlotsBuf, 0), (scratch.activeExpertsBuf, 0),
+                (scratch.uniqueMetaBuf, metaOffset), (scratch.indirectBuf, 0),
+            ]
+            for (i, item) in cItems.enumerated() { enc1.setBuffer(item.0, offset: item.1, index: i + 1) }
+            enc1.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(256, cPso.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+            enc1.endEncoding()
+
+            guard let enc2 = command.makeComputeCommandEncoder() else { throw AdaptiveError("missing Q4 GPU encoder 2") }
+            encoder = enc2
+            func encodeIndirect(_ op: Kernel, offset: Int, items: [(any MTLBuffer, Int)]) throws {
+                guard let pso = pipelines[op] else { throw AdaptiveError("missing Q4 indirect pipeline \(op.rawValue)") }
+                let (lanes, sg) = simdGroups(pso)
+                let shape = makeShape(lanes: lanes, sg: sg)
+                enc2.setComputePipelineState(pso)
+                shape.withUnsafeBytes { enc2.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+                for (i, item) in items.enumerated() { enc2.setBuffer(item.0, offset: item.1, index: i + 1) }
+                enc2.dispatchThreadgroups(
+                    indirectBuffer: scratch.indirectBuf, indirectBufferOffset: offset,
+                    threadsPerThreadgroup: MTLSize(width: lanes * sg, height: 1, depth: 1))
+            }
+            try encodeIndirect(
+                .expandGrouped, offset: 0,
+                items: [
+                    (scratch.invalidBuf, 0), (xHBuf, 0), (qBytesLease.buffer, qBytesOffset),
+                    (scalesLease.buffer, scalesOffset), (descriptors.buffer, 0),
+                    (scratch.offsetsBuf, 0), (scratch.sortedSlotsBuf, 0),
+                    (scratch.activeExpertsBuf, 0), (scratch.hiddenHBuf, 0),
+                ])
+            try encodeIndirect(
+                .downGrouped, offset: MemoryLayout<UInt32>.stride * 3,
+                items: [
+                    (scratch.invalidBuf, 0), (qBytesLease.buffer, qBytesOffset),
+                    (scalesLease.buffer, scalesOffset), (descriptors.buffer, 0),
+                    (scratch.offsetsBuf, 0), (scratch.sortedSlotsBuf, 0),
+                    (scratch.activeExpertsBuf, 0), (scratch.hiddenHBuf, 0), (scratch.slotOutBuf, 0),
+                ])
+            try encodeOp(
+                .combineF16, on: enc2, grid: rows * outputWidth, simdGrid: false,
+                items: [(scratch.invalidBuf, 0), (scratch.slotOutBuf, 0), (scratch.massBuf, 0), (yHBuf, 0)])
+        } else {
+            guard let cuPso = pipelines[.countUnique] else { throw AdaptiveError("missing Q4 countUnique pipeline") }
+            let (cuLanes, cuSG) = simdGroups(cuPso)
+            let cuShape = makeShape(lanes: cuLanes, sg: cuSG)
+            enc1.setComputePipelineState(cuPso)
+            cuShape.withUnsafeBytes { enc1.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+            enc1.setBuffer(scratch.idsBuf, offset: 0, index: 1)
+            enc1.setBuffer(scratch.uniqueMetaBuf, offset: metaOffset, index: 2)
+            enc1.dispatchThreadgroups(
+                MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+
+            try encodeOp(
+                .expand, on: enc1, grid: slots * hiddenWidth, simdGrid: true,
+                items: [
+                    (scratch.invalidBuf, 0), (xHBuf, 0), (qBytesLease.buffer, qBytesOffset),
+                    (scalesLease.buffer, scalesOffset), (descriptors.buffer, 0),
+                    (scratch.idsBuf, 0), (scratch.hiddenHBuf, 0),
+                ])
+            guard let rPso = pipelines[.reduceF16] else { throw AdaptiveError("missing Q4 reduceF16 pipeline") }
+            let (rLanes, rSG) = simdGroups(rPso)
+            let rShape = makeShape(lanes: rLanes, sg: rSG)
+            enc1.setComputePipelineState(rPso)
+            rShape.withUnsafeBytes { enc1.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+            let rItems: [(any MTLBuffer, Int)] = [
+                (scratch.invalidBuf, 0), (qBytesLease.buffer, qBytesOffset), (scalesLease.buffer, scalesOffset),
+                (descriptors.buffer, 0), (scratch.idsBuf, 0), (scratch.massBuf, 0),
+                (scratch.hiddenHBuf, 0), (yHBuf, 0),
+            ]
+            for (i, item) in rItems.enumerated() { enc1.setBuffer(item.0, offset: item.1, index: i + 1) }
+            let rowGroups = (outputWidth + (rSG * nrDown) - 1) / (rSG * nrDown)
+            enc1.dispatchThreadgroups(
+                MTLSize(width: rowGroups, height: rows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: rLanes * rSG, height: 1, depth: 1))
+        }
+    }
+
+    /// Fuses `residual += moeOut [+ (hasGate ? sigmoid(dot(gateW, norm2[r])) : 1) * sharedOut]` in FP16.
+    func encodeResidualAdd(
+        on encoder: any MTLComputeCommandEncoder,
+        residual: any MTLBuffer,
+        moeOut: any MTLBuffer,
+        sharedOut: (any MTLBuffer)?,
+        gateWeight: (any MTLBuffer)?,
+        norm2: any MTLBuffer,
+        rows: Int,
+        width: Int
+    ) throws {
+        guard let pso = pipelines[.residualAddF16] else { throw AdaptiveError("missing Q4 residualAddF16 pipeline") }
+        var flags: UInt32 = 0
+        if sharedOut != nil { flags |= 1 }
+        if sharedOut != nil && gateWeight != nil { flags |= 2 }
+        var params = SIMD4<UInt32>(UInt32(rows), UInt32(width), flags, 0)
+        encoder.setComputePipelineState(pso)
+        encoder.setBytes(&params, length: 16, index: 0)
+        encoder.setBuffer(residual, offset: 0, index: 1)
+        encoder.setBuffer(moeOut, offset: 0, index: 2)
+        encoder.setBuffer(sharedOut ?? moeOut, offset: 0, index: 3)
+        encoder.setBuffer(gateWeight ?? routerBuffer.buffer, offset: 0, index: 4)
+        encoder.setBuffer(norm2, offset: 0, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: rows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
     private static let source = """
@@ -476,6 +870,47 @@ struct QuantizedMetalExperts: Sendable {
                 v = fma(x[row * p.width + c], w[offset + c], v);
             }
             scores[i] = checked(v, invalid);
+        }
+
+        kernel void adaptive_q4moe_logits_f16(
+            constant QShape &p [[buffer(0)]],
+            device atomic_uint *invalid [[buffer(1)]],
+            device const half *xH [[buffer(2)]],
+            device const float *w [[buffer(3)]],
+            device float *scores [[buffer(4)]],
+            uint i [[thread_position_in_grid]]) {
+            uint row = i / p.experts;
+            uint offset = (i % p.experts) * p.width;
+            float v = 0.0f;
+            for (uint c = 0u; c < p.width; ++c) {
+                v = fma(float(xH[row * p.width + c]), w[offset + c], v);
+            }
+            scores[i] = checked(v, invalid);
+        }
+
+        kernel void adaptive_q4moe_count_unique(
+            constant QShape &p [[buffer(0)]],
+            device const uint *ids [[buffer(1)]],
+            device uint *meta [[buffer(2)]],
+            uint tid [[thread_position_in_grid]]) {
+            if (tid != 0u) return;
+            uint slots = p.rows * p.k;
+            uint mask[16];
+            for (uint i = 0u; i < 16u; ++i) mask[i] = 0u;
+            uint unique = 0u;
+            for (uint s = 0u; s < slots; ++s) {
+                uint id = ids[s];
+                if (id < 512u) {
+                    uint w = id >> 5u;
+                    uint b = 1u << (id & 31u);
+                    if ((mask[w] & b) == 0u) {
+                        mask[w] |= b;
+                        unique += 1u;
+                    }
+                }
+            }
+            meta[0] = unique;
+            meta[1] = slots;
         }
 
         kernel void adaptive_q4moe_select(
@@ -701,6 +1136,7 @@ struct QuantizedMetalExperts: Sendable {
                 }
                 offsets[p.experts] = prefix;
                 uniqueOut[0] = unique;
+                uniqueOut[1] = slots;
                 uint downPerTG = p.sg * p.nrDown;
                 indirect[0] = DispatchArgs{ (p.hidden + p.sg - 1u) / p.sg, unique, 1u };
                 indirect[1] = DispatchArgs{ (p.output + downPerTG - 1u) / downPerTG, unique, 1u };
@@ -924,6 +1360,128 @@ struct QuantizedMetalExperts: Sendable {
                 value += slotOut[slot * p.output + out] * mass[slot];
             }
             y[i] = checked(value, invalid);
+        }
+
+        kernel void adaptive_q4moe_combine_f16(
+            constant QShape &p [[buffer(0)]],
+            device atomic_uint *invalid [[buffer(1)]],
+            device const float *slotOut [[buffer(2)]],
+            device const float *mass [[buffer(3)]],
+            device half *yH [[buffer(4)]],
+            uint i [[thread_position_in_grid]]) {
+            uint row = i / p.output;
+            uint out = i % p.output;
+            float value = 0.0f;
+            uint slotBase = row * p.k;
+            for (uint j = 0u; j < p.k; ++j) {
+                uint slot = slotBase + j;
+                value += slotOut[slot * p.output + out] * mass[slot];
+            }
+            yH[i] = half(clamp(checked(value, invalid), -65504.0f, 65504.0f));
+        }
+
+        kernel void adaptive_q4moe_reduce_f16(
+            constant QShape &p [[buffer(0)]],
+            device atomic_uint *invalid [[buffer(1)]],
+            device const uchar *qb [[buffer(2)]],
+            device const float *sc [[buffer(3)]],
+            device const QExpert *experts [[buffer(4)]],
+            device const uint *ids [[buffer(5)]],
+            device const float *mass [[buffer(6)]],
+            device const half *expandedH [[buffer(7)]],
+            device half *yH [[buffer(8)]],
+            uint2 tgPos [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+            uint out0 = (tgPos.x * p.sg + simd_id) * p.nrDown;
+            uint row = tgPos.y;
+            if (out0 >= p.output || row >= p.rows) return;
+            uint out1 = min(out0 + 1u, p.output - 1u);
+            bool has1 = (p.nrDown == 2u) && (out0 + 1u < p.output);
+            bool canVecBase = ((p.hidden & 15u) == 0u && p.group >= 16u && popcount(p.group) == 1u);
+            uint shift = canVecBase ? ctz(p.group >> 4u) : 0u;
+            uint total16 = p.hidden >> 4u;
+            uint halfRowB = p.hidden >> 1u;
+            const half4 scaleX = half4(4.0h, 0.25h, 4.0h, 0.25h);
+
+            float val0 = 0.0f, val1 = 0.0f;
+            for (uint j = 0u; j < p.k; ++j) {
+                uint slot = row * p.k + j;
+                QExpert b = experts[ids[slot]];
+                uint d0B = b.downBytes + out0 * halfRowB;
+                uint d0S = b.downScales + out0 * p.hidGroups;
+                uint d1B = b.downBytes + out1 * halfRowB;
+                uint d1S = b.downScales + out1 * p.hidGroups;
+                float a0 = 0.0f, a1 = 0.0f;
+                if (canVecBase && (d0B & 3u) == 0u && (d1B & 3u) == 0u) {
+                    device const half4 *e4 = (device const half4 *)(expandedH + slot * p.hidden);
+                    device const uchar4 *w0 = (device const uchar4 *)(qb + d0B);
+                    device const uchar4 *w1 = (device const uchar4 *)(qb + d1B);
+                    for (uint bi = lane; bi < total16; bi += p.lanes) {
+                        uint ei = bi << 2u;
+                        half4 e0 = e4[ei], e1 = e4[ei + 1u], e2 = e4[ei + 2u], e3 = e4[ei + 3u];
+                        half4 sm = (e0 + e1) + (e2 + e3);
+                        half bias32 = ((sm.x + sm.y) + (sm.z + sm.w)) * 32.0h;
+                        e0 *= scaleX; e1 *= scaleX; e2 *= scaleX; e3 *= scaleX;
+                        uint qi = bi << 1u;
+                        uint g = bi >> shift;
+                        a0 = fma(float(dot16_q4_h4(e0, e1, e2, e3, bias32, w0[qi], w0[qi + 1u])), sc[d0S + g], a0);
+                        if (has1) {
+                            a1 = fma(float(dot16_q4_h4(e0, e1, e2, e3, bias32, w1[qi], w1[qi + 1u])), sc[d1S + g], a1);
+                        }
+                    }
+                    a0 *= 0.25f;
+                    a1 *= 0.25f;
+                } else {
+                    for (uint c = lane; c < p.hidden; c += p.lanes) {
+                        float act = float(expandedH[slot * p.hidden + c]);
+                        float wd0 = dequant_nibble(uint(qb[d0B + (c >> 1u)]), (c & 1u) != 0u, sc[d0S + c / p.group]);
+                        a0 = fma(act, wd0, a0);
+                        if (has1) {
+                            float wd1 = dequant_nibble(uint(qb[d1B + (c >> 1u)]), (c & 1u) != 0u, sc[d1S + c / p.group]);
+                            a1 = fma(act, wd1, a1);
+                        }
+                    }
+                }
+                float w = mass[slot];
+                val0 += simd_sum(a0) * w;
+                if (has1) val1 += simd_sum(a1) * w;
+            }
+            if (lane == 0u) {
+                yH[row * p.output + out0] = half(clamp(checked(val0, invalid), -65504.0f, 65504.0f));
+                if (has1) yH[row * p.output + out1] = half(clamp(checked(val1, invalid), -65504.0f, 65504.0f));
+            }
+        }
+
+        kernel void adaptive_q4moe_residual_add_f16(
+            constant uint4 &p [[buffer(0)]],
+            device half *residual [[buffer(1)]],
+            device const half *moeOut [[buffer(2)]],
+            device const half *sharedOut [[buffer(3)]],
+            device const float *gateW [[buffer(4)]],
+            device const half *norm2 [[buffer(5)]],
+            uint row [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_simdgroup]]) {
+            uint rows = p.x, width = p.y, flags = p.z;
+            if (row >= rows) return;
+            bool hasShared = (flags & 1u) != 0u;
+            bool hasGate = (flags & 2u) != 0u;
+            uint base = row * width;
+            float s = 1.0f;
+            if (hasShared && hasGate) {
+                float z = 0.0f;
+                for (uint c = lane; c < width; c += 32u) {
+                    z = fma(gateW[c], float(norm2[base + c]), z);
+                }
+                z = simd_sum(z);
+                s = 1.0f / (1.0f + exp(-z));
+            }
+            for (uint c = lane; c < width; c += 32u) {
+                uint idx = base + c;
+                float v = float(residual[idx]) + float(moeOut[idx]);
+                if (hasShared) v += s * float(sharedOut[idx]);
+                residual[idx] = half(clamp(v, -65504.0f, 65504.0f));
+            }
         }
         """
 }
