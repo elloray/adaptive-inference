@@ -676,7 +676,7 @@ struct QuantizedMetalExperts: Sendable {
         }
         guard let enc1 = encoder else { throw AdaptiveError("missing Q4 GPU encoder") }
         try encodeOp(
-            .logitsF16, on: enc1, grid: rows * expertCount, simdGrid: false,
+            .logitsF16, on: enc1, grid: rows * expertCount, simdGrid: true,
             items: [(scratch.invalidBuf, 0), (xHBuf, 0), (routerBuffer.buffer, 0), (scratch.logitsBuf, 0)])
         try encodeOp(
             .select, on: enc1, grid: rows, simdGrid: false,
@@ -878,14 +878,35 @@ struct QuantizedMetalExperts: Sendable {
             device const half *xH [[buffer(2)]],
             device const float *w [[buffer(3)]],
             device float *scores [[buffer(4)]],
-            uint i [[thread_position_in_grid]]) {
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simd_id [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+            uint i = tgid * p.sg + simd_id;
+            if (i >= p.rows * p.experts) return;
             uint row = i / p.experts;
             uint offset = (i % p.experts) * p.width;
             float v = 0.0f;
-            for (uint c = 0u; c < p.width; ++c) {
-                v = fma(float(xH[row * p.width + c]), w[offset + c], v);
+            if ((p.width & 3u) == 0u) {
+                uint n4 = p.width >> 2u;
+                device const half4 *x4 = (device const half4 *)(xH + row * p.width);
+                device const float4 *w4 = (device const float4 *)(w + offset);
+                for (uint c4 = lane; c4 < n4; c4 += p.lanes) {
+                    half4 xv = x4[c4];
+                    float4 wv = w4[c4];
+                    v = fma(float(xv.x), wv.x, v);
+                    v = fma(float(xv.y), wv.y, v);
+                    v = fma(float(xv.z), wv.z, v);
+                    v = fma(float(xv.w), wv.w, v);
+                }
+            } else {
+                for (uint c = lane; c < p.width; c += p.lanes) {
+                    v = fma(float(xH[row * p.width + c]), w[offset + c], v);
+                }
             }
-            scores[i] = checked(v, invalid);
+            v = simd_sum(v);
+            if (lane == 0u) {
+                scores[i] = checked(v, invalid);
+            }
         }
 
         kernel void adaptive_q4moe_count_unique(

@@ -20,6 +20,12 @@ public protocol SpeculativeTargetModel: Sendable {
     func verifyBatchDetailed(
         prefix: [Int], draftTokens: [Int]
     ) async throws -> (logits: [[Float]], telemetry: SpeculativeVerificationTelemetry?)
+    /// Greedy verification returning the `draftTokens.count + 1` winning token IDs
+    /// directly (enabling zero-readback GPU-side `lm_head` argmax) alongside optional
+    /// per-step MoE telemetry.
+    func verifyBatchGreedyDetailed(
+        prefix: [Int], draftTokens: [Int]
+    ) async throws -> (tokens: [Int], telemetry: SpeculativeVerificationTelemetry?)
 }
 
 /// Per-verification-step aggregate MoE expert telemetry (privacy-preserving:
@@ -60,6 +66,25 @@ public extension SpeculativeTargetModel {
         prefix: [Int], draftTokens: [Int]
     ) async throws -> (logits: [[Float]], telemetry: SpeculativeVerificationTelemetry?) {
         (try await verifyBatch(prefix: prefix, draftTokens: draftTokens), nil)
+    }
+
+    func verifyBatchGreedyDetailed(
+        prefix: [Int], draftTokens: [Int]
+    ) async throws -> (tokens: [Int], telemetry: SpeculativeVerificationTelemetry?) {
+        let (rows, telemetry) = try await verifyBatchDetailed(prefix: prefix, draftTokens: draftTokens)
+        var ids = [Int]()
+        ids.reserveCapacity(rows.count)
+        for row in rows {
+            guard let first = row.first else { throw AdaptiveError("empty logit row") }
+            var bestIndex = 0
+            var bestValue = first
+            for i in 1..<row.count where row[i] > bestValue {
+                bestValue = row[i]
+                bestIndex = i
+            }
+            ids.append(bestIndex)
+        }
+        return (ids, telemetry)
     }
 }
 
@@ -275,7 +300,7 @@ public actor HeterogeneousSpeculativeDecoder<
             }
             totalDraft += proposals.count
 
-            let (batchLogits, stepTelemetry) = try await target.verifyBatchDetailed(
+            let (targetTokens, stepTelemetry) = try await target.verifyBatchGreedyDetailed(
                 prefix: sequence, draftTokens: proposals)
             targetCalls += 1
             if let t = stepTelemetry {
@@ -285,15 +310,15 @@ public actor HeterogeneousSpeculativeDecoder<
                 layerCalls += t.expertLayers
             }
             try require(
-                batchLogits.count == proposals.count + 1,
-                "target verifyBatch must return draftTokens.count + 1 logit rows")
+                targetTokens.count == proposals.count + 1,
+                "target verifyBatch must return draftTokens.count + 1 token IDs")
 
             var matched = 0
             var stopped = false
             var diverged = false
 
             for i in 0..<proposals.count {
-                let targetTok = try Self.argmax(batchLogits[i])
+                let targetTok = targetTokens[i]
                 if targetTok == proposals[i] {
                     emitted.append(targetTok)
                     sequence.append(targetTok)
@@ -316,7 +341,7 @@ public actor HeterogeneousSpeculativeDecoder<
 
             // All K draft tokens matched: emit the free bonus token from row K.
             if !stopped && !diverged {
-                let bonus = try Self.argmax(batchLogits[proposals.count])
+                let bonus = targetTokens[proposals.count]
                 emitted.append(bonus)
                 sequence.append(bonus)
                 if target.stopTokens.contains(bonus) { stopped = true }

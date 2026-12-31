@@ -594,9 +594,27 @@ final class CompactGPUKernels: Sendable {
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else {
             let fuseSingleF16 = !isInt8 && rows == 1
+            let preAppendInt8 = isInt8 && preferExactRowParity && layerKV.window == nil && (start + rows <= span)
+            if preAppendInt8 {
+                var appendParams: [UInt32] = [
+                    UInt32(attention.kvHeads), UInt32(attention.width), UInt32(span), UInt32(start), UInt32(rows), 0,
+                ]
+                encoder.setComputePipelineState(kvAppendI8)
+                encoder.setBuffer(k, offset: kOffset, index: 0)
+                encoder.setBuffer(v, offset: vOffset, index: 1)
+                encoder.setBuffer(layerKV.keysBuffer, offset: 0, index: 2)
+                encoder.setBuffer(layerKV.valuesBuffer, offset: 0, index: 3)
+                encoder.setBuffer(layerKV.keyScalesBuffer ?? dummyScalar.buffer, offset: 0, index: 4)
+                encoder.setBuffer(layerKV.valueScalesBuffer ?? dummyScalar.buffer, offset: 0, index: 5)
+                encoder.setBytes(&appendParams, length: appendParams.count * 4, index: 6)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: rows * attention.kvHeads, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                fusedAppendDone = true
+            }
             var params: [UInt32] = [
                 UInt32(attention.heads), UInt32(attention.kvHeads), UInt32(attention.width),
-                UInt32(span), UInt32(start), UInt32(rows), 0, fuseSingleF16 ? 1 : 0,
+                UInt32(span), UInt32(start), UInt32(rows), 0, (fuseSingleF16 || preAppendInt8) ? 1 : 0,
             ]
             encoder.setComputePipelineState(isInt8 ? attentionI8 : attentionF16)
             encoder.setBuffer(q, offset: qOffset, index: 0)
@@ -1627,8 +1645,9 @@ final class CompactGPUKernels: Sendable {
             float high = -INFINITY, sum = 0.0f, scale = rsqrt(float(d));
             uint end = start + row + 1u;
             uint first = end > span ? end - span : 0u;
+            bool allCached = p[7] != 0u;
             for (uint t = first; t < end; ++t) {
-                bool old = t < start;
+                bool old = allCached || (t < start);
                 uint localRow = old ? (t % span) : (t - start);
                 uint offset = localRow * n + kv;
                 float ks = old ? kScales[localRow * kvHeads + kvHead] : 1.0f;

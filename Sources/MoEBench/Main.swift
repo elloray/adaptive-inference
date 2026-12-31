@@ -332,6 +332,46 @@ struct MoEBenchMain {
                         mMeas.medianMS, Double(lastM.tokens.count) / (mMeas.medianMS / 1000.0), lastM.totalDraftTokens, lastM.acceptedDraftTokens, mRoll, mCB, lastM.meanUniqueExpertsPerLayerStep, Double(lastM.totalLogicalRoutedWeightBytes) / Double(lastM.tokens.count) / 1e6, formatPower(mMeas.medianMS, mMeas.watts, lastM.tokens.count)))
             }
         }
+
+        if mode == "full" && (precision == "q4" || precision == "both") {
+            print("\n--- P2-LargeVocab: Zero-Readback GPU Argmax (V=32000, FP16 vs INT8 GPU KV) ---")
+            let lvPrompt = [4, 9, 2, 7, 4, 9, 2, 7, 4, 9]
+            let lvModel = try CompactMoEDecoder.makeSynthetic(
+                layers: p2Layers, modelWidth: p2Width, expertHidden: p2Hidden, expertCount: 16, topK: 4,
+                sharedHidden: p2Shared, heads: 4, kvHeads: 2, vocabSize: 32000,
+                context: lvPrompt.count + p2MaxGen + 16, coactivationPool: 5, groupSize: 64,
+                seed: 1212, metal: metalP2)
+            print(String(format: "Model: %dL d=%d h=%d shared=%d N=16 K=4 V=32000 (%.2f MB Q4 weights, GPU-resident=%@)", p2Layers, p2Width, p2Hidden, p2Shared, Double(lvModel.totalQ4WeightBytes) / 1e6, lvModel.supportsGPUResidentPipeline ? "ON" : "OFF"))
+            for (kvName, kvPrec) in [("FP16-KV", KVStoragePrecision.float16), ("INT8-KV", KVStoragePrecision.int8)] {
+                let arT = try CompactMoESpeculativeTarget(model: lvModel, kvPrecision: kvPrec)
+                let mT = try CompactMoESpeculativeTarget(model: lvModel, kvPrecision: kvPrec)
+                let wAR = try await arT.generateGreedyAR(prompt: lvPrompt, maximumTokens: p2MaxGen)
+                _ = try await HeterogeneousSpeculativeDecoder(
+                    draft: SuffixNGramDraft(maxNGramOrder: 4), target: mT,
+                    maxDraftTokens: 7, moePolicy: MoEHorizonPolicy()).generate(prompt: lvPrompt, maximumTokens: p2MaxGen)
+                let arMeas = try await measureArm(label: "LV-AR-\(kvName)", requestsMin: p2Rounds) {
+                    try await arT.generateGreedyAR(prompt: lvPrompt, maximumTokens: p2MaxGen).elapsedMS
+                }
+                var lastM: SpeculativeGeneration!
+                var mRoll = 0
+                var mCB = 0
+                let mMeas = try await measureArm(label: "LV-NGram-\(kvName)", requestsMin: p2Rounds) {
+                    await mT.reset(); await mT.resetCounters()
+                    let r = try await HeterogeneousSpeculativeDecoder(
+                        draft: SuffixNGramDraft(maxNGramOrder: 4), target: mT,
+                        maxDraftTokens: 7, moePolicy: MoEHorizonPolicy()).generate(prompt: lvPrompt, maximumTokens: p2MaxGen)
+                    guard r.tokens == wAR.tokens else { throw AdaptiveError("P2-LV \(kvName) parity failure") }
+                    lastM = r; mRoll = await mT.rollbackCount; mCB = await mT.gpuCommandBuffersSubmitted
+                    return r.elapsedMS
+                }
+                print(
+                    String(
+                        format: "[%@] AR: %5.1f ms (%5.1f tok/s, %@) | NGram+MoECtrl: %5.1f ms (%5.1f tok/s, draft=%2d, acc=%2d, roll=%2d, cb=%2d, %.3f MB/tok, %@) | parity=EXACT",
+                        kvName,
+                        arMeas.medianMS, Double(wAR.tokens.count) / (arMeas.medianMS / 1000.0), formatPower(arMeas.medianMS, arMeas.watts, wAR.tokens.count),
+                        mMeas.medianMS, Double(lastM.tokens.count) / (mMeas.medianMS / 1000.0), lastM.totalDraftTokens, lastM.acceptedDraftTokens, mRoll, mCB, Double(lastM.totalLogicalRoutedWeightBytes) / Double(lastM.tokens.count) / 1e6, formatPower(mMeas.medianMS, mMeas.watts, lastM.tokens.count)))
+            }
+        }
         print("=== DONE ===")
     }
 }

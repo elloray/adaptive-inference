@@ -716,12 +716,14 @@ public final class Metal4MPPExecutor: Sendable {
         partialVals: any MTLBuffer,
         partialIds: any MTLBuffer,
         outIds: any MTLBuffer,
-        outIdsOffset: Int = 0
+        outIdsOffset: Int = 0,
+        preferExactRowParity: Bool = false
     ) throws {
         guard let reduceBatch = argmaxReduceBatchPipeline else { throw AdmissionFailure.unavailable }
         let groups = try encodeLMHeadPartialArgmax(
             on: encoder, hidden: hidden, hiddenOffset: hiddenOffset, rows: rows,
-            target: target, partialVals: partialVals, partialIds: partialIds)
+            target: target, partialVals: partialVals, partialIds: partialIds,
+            preferExactRowParity: preferExactRowParity)
         try require(
             outIdsOffset >= 0 && outIdsOffset.isMultiple(of: 4) && outIdsOffset + rows * 4 <= outIds.length,
             "batch lm_head outIds too small")
@@ -744,7 +746,8 @@ public final class Metal4MPPExecutor: Sendable {
         rows: Int,
         target: BatchTarget,
         partialVals: any MTLBuffer,
-        partialIds: any MTLBuffer
+        partialIds: any MTLBuffer,
+        preferExactRowParity: Bool = false
     ) throws -> Int {
         let width = target.columns, vocabSize = target.rows
         try require(rows > 0 && width > 0 && vocabSize > 0, "empty GPU-resident lm_head shape")
@@ -788,7 +791,7 @@ public final class Metal4MPPExecutor: Sendable {
             // Tiled batched lm_head argmax for multi-sequence batches (rows >= 12):
             // reads lm_head weights ONCE across all B rows via simdgroup_half8x8 (4x-10x faster!),
             // while keeping rows <= 11 (e.g. speculative verify) on bit-exact FP32-scale NR4/NR2.
-            if rows >= 12,
+            if !preferExactRowParity && rows >= 12,
                 weights.bytesOffset.isMultiple(of: 4),
                 let tiled = (weights.bits == 4 ? lmHeadArgmaxQ4TiledPipeline : lmHeadArgmaxQ8TiledPipeline),
                 (width & 31) == 0 && g >= 8 && (g & 7) == 0 && isPow2,

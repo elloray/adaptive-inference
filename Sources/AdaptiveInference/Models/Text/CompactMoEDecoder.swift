@@ -189,9 +189,11 @@ public final class CompactMoEDecoder: Sendable {
         let kvWidth: Int
         let maxSharedHidden: Int
         let vocabSize: Int
+        let argmaxGroups: Int
         let moeScratch: QuantizedMetalExperts.GPUScratch
 
         private(set) var capacityRows: Int = 0
+        private(set) var argmaxCapacityRows: Int = 0
         private(set) var logitsCapacityRows: Int = 0
         private(set) var xBuf: any MTLBuffer
         private(set) var normBuf: any MTLBuffer
@@ -205,7 +207,10 @@ public final class CompactMoEDecoder: Sendable {
         private(set) var sharedGateUpBuf: any MTLBuffer
         private(set) var sharedActBuf: any MTLBuffer
         private(set) var sharedOutBuf: any MTLBuffer
-        private(set) var logitsBuf: any MTLBuffer
+        private(set) var partialValsBuf: any MTLBuffer
+        private(set) var partialIdsBuf: any MTLBuffer
+        private(set) var outIdsBuf: any MTLBuffer
+        private var _logitsBuf: (any MTLBuffer)?
         let splitKOutBuf: any MTLBuffer
         let splitKStatsBuf: any MTLBuffer
 
@@ -217,6 +222,8 @@ public final class CompactMoEDecoder: Sendable {
             self.kvWidth = model.attention.kvWidth
             self.maxSharedHidden = model.layers.map(\.sharedHiddenWidth).max() ?? 0
             self.vocabSize = model.vocabSize
+            self.argmaxGroups = model.mpp.lmHeadArgmaxGroups(
+                vocabSize: model.vocabSize, target: .packed(model.lmHead))
             let first = model.layers[0].routed
             self.moeScratch = try QuantizedMetalExperts.GPUScratch(
                 metal: m, layerCount: model.layers.count,
@@ -233,7 +240,8 @@ public final class CompactMoEDecoder: Sendable {
             let rows = max(1, initialRows)
             let sh = max(1, maxSharedHidden)
             self.capacityRows = rows
-            self.logitsCapacityRows = rows
+            self.argmaxCapacityRows = rows
+            self.logitsCapacityRows = 0
             self.xBuf = try makeBuf(try product([rows, width, 2]))
             self.normBuf = try makeBuf(try product([rows, width, 2]))
             self.qkvBuf = try makeBuf(try product([rows, queryWidth + 2 * kvWidth, 2]))
@@ -246,19 +254,22 @@ public final class CompactMoEDecoder: Sendable {
             self.sharedGateUpBuf = try makeBuf(try product([rows, 2 * sh, 2]))
             self.sharedActBuf = try makeBuf(try product([rows, sh, 2]))
             self.sharedOutBuf = try makeBuf(try product([rows, width, 2]))
-            self.logitsBuf = try makeBuf(try product([rows, vocabSize, 2]))
+            self.partialValsBuf = try makeBuf(try product([rows, argmaxGroups, 4]))
+            self.partialIdsBuf = try makeBuf(try product([rows, argmaxGroups, 4]))
+            self.outIdsBuf = try makeBuf(try product([rows, 4]))
+            self._logitsBuf = nil
             self.splitKOutBuf = try makeBuf(try product([model.attention.heads, 32, model.attention.width, 4]))
             self.splitKStatsBuf = try makeBuf(try product([model.attention.heads, 32, 2, 4]))
         }
 
-        func ensureCapacity(rows: Int, neededLogitRows: Int) throws {
-            func makeBuf(_ bytes: Int) throws -> any MTLBuffer {
-                guard let b = metal.device.makeBuffer(length: max(16, bytes), options: .storageModeShared) else {
-                    throw AdmissionFailure.insufficientMemory
-                }
-                return b
-            }
+        func ensureRowsCapacity(_ rows: Int) throws {
             if rows > capacityRows {
+                func makeBuf(_ bytes: Int) throws -> any MTLBuffer {
+                    guard let b = metal.device.makeBuffer(length: max(16, bytes), options: .storageModeShared) else {
+                        throw AdmissionFailure.insufficientMemory
+                    }
+                    return b
+                }
                 let sh = max(1, maxSharedHidden)
                 self.xBuf = try makeBuf(try product([rows, width, 2]))
                 self.normBuf = try makeBuf(try product([rows, width, 2]))
@@ -275,10 +286,33 @@ public final class CompactMoEDecoder: Sendable {
                 self.capacityRows = rows
             }
             try moeScratch.ensureCapacity(rows: rows)
-            if neededLogitRows > logitsCapacityRows {
-                self.logitsBuf = try makeBuf(try product([neededLogitRows, vocabSize, 2]))
-                self.logitsCapacityRows = neededLogitRows
+        }
+
+        func ensureArgmaxCapacity(rows: Int) throws {
+            guard rows > argmaxCapacityRows else { return }
+            func makeBuf(_ bytes: Int) throws -> any MTLBuffer {
+                guard let b = metal.device.makeBuffer(length: max(16, bytes), options: .storageModeShared) else {
+                    throw AdmissionFailure.insufficientMemory
+                }
+                return b
             }
+            self.partialValsBuf = try makeBuf(try product([rows, argmaxGroups, 4]))
+            self.partialIdsBuf = try makeBuf(try product([rows, argmaxGroups, 4]))
+            self.outIdsBuf = try makeBuf(try product([rows, 4]))
+            self.argmaxCapacityRows = rows
+        }
+
+        func ensureLogitsBuffer(rows: Int) throws -> any MTLBuffer {
+            if let existing = _logitsBuf, logitsCapacityRows >= rows {
+                return existing
+            }
+            let bytes = max(16, try product([rows, vocabSize, 2]))
+            guard let b = metal.device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                throw AdmissionFailure.insufficientMemory
+            }
+            _logitsBuf = b
+            logitsCapacityRows = rows
+            return b
         }
     }
 
@@ -959,6 +993,138 @@ public final class CompactMoEDecoder: Sendable {
         return try Matrix(rows: m.rows, columns: width, out)
     }
 
+    private func encodeLayersAndFinalNorm(
+        on command: any MTLCommandBuffer,
+        encoder: inout (any MTLComputeCommandEncoder)?,
+        kernels: CompactGPUKernels,
+        tokens: [Int],
+        at startPosition: Int,
+        kvCaches: [CompactGPUKVLayer],
+        scratch: GPUScratch,
+        preferExactRowParity: Bool,
+        strategy: QuantizedMetalExperts.ExecutionStrategy
+    ) throws {
+        let rows = tokens.count
+        let xHalfPtr = scratch.xBuf.contents().assumingMemoryBound(to: Float16.self)
+        try embeddingTable.embedIntoFP16(tokens, destination: xHalfPtr)
+        let qBytes = attention.queryWidth * 2
+        let kvBytes = attention.kvWidth * 2
+
+        for (idx, layer) in layers.enumerated() {
+            guard let enc = encoder else { throw AdaptiveError("missing CompactMoE encoder") }
+            try kernels.encodeRMSNorm(
+                on: enc, input: scratch.xBuf, gain: layer.inputNormBuf.buffer,
+                output: scratch.normBuf, rows: rows, width: modelWidth, epsilon: rmsNormEps)
+            try mpp.encodeProjection(
+                on: enc, input: scratch.normBuf, rows: rows,
+                target: .packed(layer.qkvProj), output: scratch.qkvBuf,
+                preferExactRowParity: preferExactRowParity)
+
+            let qBuf: any MTLBuffer, qOff: Int
+            let kBuf: any MTLBuffer, kOff: Int
+            let vBuf: any MTLBuffer, vOff: Int
+            if !preferExactRowParity && rows == 1 {
+                qBuf = scratch.qkvBuf; qOff = 0
+                kBuf = scratch.qkvBuf; kOff = qBytes
+                vBuf = scratch.qkvBuf; vOff = qBytes + kvBytes
+                try kernels.encodeFusedQKVRope(
+                    on: enc, qkv: scratch.qkvBuf,
+                    qBias: layer.qBiasBuf?.buffer, kBias: layer.kBiasBuf?.buffer,
+                    vBias: layer.vBiasBuf?.buffer, qNorm: layer.qNormBuf?.buffer,
+                    kNorm: layer.kNormBuf?.buffer, attention: attention,
+                    start: startPosition, theta: ropeTheta, epsilon: rmsNormEps)
+            } else {
+                kernels.encodeSplitQKV(
+                    on: enc, qkv: scratch.qkvBuf,
+                    q: scratch.qBuf, k: scratch.kBuf, v: scratch.vBuf,
+                    rows: rows, qWidth: attention.queryWidth, kvWidth: attention.kvWidth)
+                qBuf = scratch.qBuf; qOff = 0
+                kBuf = scratch.kBuf; kOff = 0
+                vBuf = scratch.vBuf; vOff = 0
+                try kernels.encodeBiasHeadNormRope(
+                    on: enc, buffer: qBuf, bufferOffset: 0,
+                    bias: layer.qBiasBuf?.buffer, headGain: layer.qNormBuf?.buffer,
+                    rows: rows, heads: attention.heads, headDim: attention.width,
+                    start: startPosition, theta: ropeTheta, epsilon: rmsNormEps, applyRope: true)
+                try kernels.encodeBiasHeadNormRope(
+                    on: enc, buffer: kBuf, bufferOffset: 0,
+                    bias: layer.kBiasBuf?.buffer, headGain: layer.kNormBuf?.buffer,
+                    rows: rows, heads: attention.kvHeads, headDim: attention.width,
+                    start: startPosition, theta: ropeTheta, epsilon: rmsNormEps, applyRope: true)
+                if let vBiasBuf = layer.vBiasBuf?.buffer {
+                    try kernels.encodeBiasHeadNormRope(
+                        on: enc, buffer: vBuf, bufferOffset: 0,
+                        bias: vBiasBuf, headGain: nil,
+                        rows: rows, heads: attention.kvHeads, headDim: attention.width,
+                        start: startPosition, theta: ropeTheta, epsilon: rmsNormEps, applyRope: false)
+                }
+            }
+
+            try kernels.encodeAttentionAndAppend(
+                on: enc, q: qBuf, qOffset: qOff, k: kBuf, kOffset: kOff, v: vBuf, vOffset: vOff,
+                out: scratch.attnBuf, layerKV: kvCaches[idx], attention: attention,
+                start: startPosition, rows: rows,
+                splitKOut: scratch.splitKOutBuf, splitKStats: scratch.splitKStatsBuf,
+                preferExactRowParity: preferExactRowParity)
+            try mpp.encodeProjection(
+                on: enc, input: scratch.attnBuf, rows: rows,
+                target: .packed(layer.oProj), output: scratch.projBuf,
+                preferExactRowParity: preferExactRowParity)
+            try kernels.encodeBiasResidualRMSNorm(
+                on: enc, residual: scratch.xBuf, delta: scratch.projBuf, bias: nil,
+                gain: layer.postNormBuf.buffer, normOut: scratch.normBuf,
+                rows: rows, width: modelWidth, epsilon: rmsNormEps)
+
+            try layer.routed.encodeOnGPU(
+                on: command, encoder: &encoder,
+                xHBuf: scratch.normBuf, yHBuf: scratch.moeOutBuf,
+                rows: rows, layerIndex: idx, scratch: scratch.moeScratch,
+                strategy: strategy)
+
+            guard let encAfter = encoder else { throw AdaptiveError("missing CompactMoE post-router encoder") }
+            let hasShared = layer.sharedGateUp != nil && layer.sharedDown != nil
+            if let sGU = layer.sharedGateUp, let sDn = layer.sharedDown {
+                try mpp.encodeProjection(
+                    on: encAfter, input: scratch.normBuf, rows: rows,
+                    target: .packed(sGU), output: scratch.sharedGateUpBuf,
+                    preferExactRowParity: preferExactRowParity)
+                kernels.encodeSwiGLUConcat(
+                    on: encAfter, gateUp: scratch.sharedGateUpBuf,
+                    gateBias: nil, upBias: nil, output: scratch.sharedActBuf,
+                    rows: rows, width: layer.sharedHiddenWidth)
+                try mpp.encodeProjection(
+                    on: encAfter, input: scratch.sharedActBuf, rows: rows,
+                    target: .packed(sDn), output: scratch.sharedOutBuf,
+                    preferExactRowParity: preferExactRowParity)
+            }
+            try layer.routed.encodeResidualAdd(
+                on: encAfter, residual: scratch.xBuf, moeOut: scratch.moeOutBuf,
+                sharedOut: hasShared ? scratch.sharedOutBuf : nil,
+                gateWeight: layer.sharedExpertGateBuf?.buffer,
+                norm2: scratch.normBuf, rows: rows, width: modelWidth)
+        }
+
+        guard let finalEnc = encoder else { throw AdaptiveError("missing CompactMoE final encoder") }
+        try kernels.encodeRMSNorm(
+            on: finalEnc, input: scratch.xBuf, gain: finalNormBuf.buffer,
+            output: scratch.normBuf, rows: rows, width: modelWidth, epsilon: rmsNormEps)
+    }
+
+    private func readUniqueTelemetry(from scratch: GPUScratch) -> (unique: Int, selections: Int, bytes: Int) {
+        let metaPtr = scratch.moeScratch.uniqueMetaBuf.contents().assumingMemoryBound(to: UInt32.self)
+        var totalUnique = 0
+        var totalSel = 0
+        var totalBytes = 0
+        for (idx, layer) in layers.enumerated() {
+            let u = Int(metaPtr[idx * 2])
+            let s = Int(metaPtr[idx * 2 + 1])
+            totalUnique += u
+            totalSel += s
+            totalBytes += u * layer.routed.bytesPerExpert
+        }
+        return (totalUnique, totalSel, totalBytes)
+    }
+
     /// Single-command-buffer GPU-resident FP16 forward across all layers,
     /// final RMSNorm, and `lm_head` (computing logits ONLY for the last `neededLogitRows` rows).
     func forwardGPU(
@@ -981,121 +1147,24 @@ public final class CompactMoEDecoder: Sendable {
             try require(kv.length == startPosition, "inconsistent CompactMoEDecoder GPU KV length")
             try kv.ensureCapacity(for: startPosition + rows)
         }
-        try scratch.ensureCapacity(rows: rows, neededLogitRows: outRows)
+        try scratch.ensureRowsCapacity(rows)
+        let logitsBuf = try scratch.ensureLogitsBuffer(rows: outRows)
         scratch.moeScratch.clearMeta()
 
-        let xHalfPtr = scratch.xBuf.contents().assumingMemoryBound(to: Float16.self)
-        try embeddingTable.embedIntoFP16(tokens, destination: xHalfPtr)
-
-        let qBytes = attention.queryWidth * 2
-        let kvBytes = attention.kvWidth * 2
         let command = try metal.commandBuffer()
         var encoder: (any MTLComputeCommandEncoder)? = command.makeComputeCommandEncoder()
         guard encoder != nil else { throw AdaptiveError("no CompactMoE GPU compute encoder") }
 
         do {
-            for (idx, layer) in layers.enumerated() {
-                guard let enc = encoder else { throw AdaptiveError("missing CompactMoE encoder") }
-                try kernels.encodeRMSNorm(
-                    on: enc, input: scratch.xBuf, gain: layer.inputNormBuf.buffer,
-                    output: scratch.normBuf, rows: rows, width: modelWidth, epsilon: rmsNormEps)
-                try mpp.encodeProjection(
-                    on: enc, input: scratch.normBuf, rows: rows,
-                    target: .packed(layer.qkvProj), output: scratch.qkvBuf,
-                    preferExactRowParity: preferExactRowParity)
-
-                let qBuf: any MTLBuffer, qOff: Int
-                let kBuf: any MTLBuffer, kOff: Int
-                let vBuf: any MTLBuffer, vOff: Int
-                if !preferExactRowParity && rows == 1 {
-                    qBuf = scratch.qkvBuf; qOff = 0
-                    kBuf = scratch.qkvBuf; kOff = qBytes
-                    vBuf = scratch.qkvBuf; vOff = qBytes + kvBytes
-                    try kernels.encodeFusedQKVRope(
-                        on: enc, qkv: scratch.qkvBuf,
-                        qBias: layer.qBiasBuf?.buffer, kBias: layer.kBiasBuf?.buffer,
-                        vBias: layer.vBiasBuf?.buffer, qNorm: layer.qNormBuf?.buffer,
-                        kNorm: layer.kNormBuf?.buffer, attention: attention,
-                        start: startPosition, theta: ropeTheta, epsilon: rmsNormEps)
-                } else {
-                    kernels.encodeSplitQKV(
-                        on: enc, qkv: scratch.qkvBuf,
-                        q: scratch.qBuf, k: scratch.kBuf, v: scratch.vBuf,
-                        rows: rows, qWidth: attention.queryWidth, kvWidth: attention.kvWidth)
-                    qBuf = scratch.qBuf; qOff = 0
-                    kBuf = scratch.kBuf; kOff = 0
-                    vBuf = scratch.vBuf; vOff = 0
-                    try kernels.encodeBiasHeadNormRope(
-                        on: enc, buffer: qBuf, bufferOffset: 0,
-                        bias: layer.qBiasBuf?.buffer, headGain: layer.qNormBuf?.buffer,
-                        rows: rows, heads: attention.heads, headDim: attention.width,
-                        start: startPosition, theta: ropeTheta, epsilon: rmsNormEps, applyRope: true)
-                    try kernels.encodeBiasHeadNormRope(
-                        on: enc, buffer: kBuf, bufferOffset: 0,
-                        bias: layer.kBiasBuf?.buffer, headGain: layer.kNormBuf?.buffer,
-                        rows: rows, heads: attention.kvHeads, headDim: attention.width,
-                        start: startPosition, theta: ropeTheta, epsilon: rmsNormEps, applyRope: true)
-                    if let vBiasBuf = layer.vBiasBuf?.buffer {
-                        try kernels.encodeBiasHeadNormRope(
-                            on: enc, buffer: vBuf, bufferOffset: 0,
-                            bias: vBiasBuf, headGain: nil,
-                            rows: rows, heads: attention.kvHeads, headDim: attention.width,
-                            start: startPosition, theta: ropeTheta, epsilon: rmsNormEps, applyRope: false)
-                    }
-                }
-
-                try kernels.encodeAttentionAndAppend(
-                    on: enc, q: qBuf, qOffset: qOff, k: kBuf, kOffset: kOff, v: vBuf, vOffset: vOff,
-                    out: scratch.attnBuf, layerKV: kvCaches[idx], attention: attention,
-                    start: startPosition, rows: rows,
-                    splitKOut: scratch.splitKOutBuf, splitKStats: scratch.splitKStatsBuf,
-                    preferExactRowParity: preferExactRowParity)
-                try mpp.encodeProjection(
-                    on: enc, input: scratch.attnBuf, rows: rows,
-                    target: .packed(layer.oProj), output: scratch.projBuf,
-                    preferExactRowParity: preferExactRowParity)
-                try kernels.encodeBiasResidualRMSNorm(
-                    on: enc, residual: scratch.xBuf, delta: scratch.projBuf, bias: nil,
-                    gain: layer.postNormBuf.buffer, normOut: scratch.normBuf,
-                    rows: rows, width: modelWidth, epsilon: rmsNormEps)
-
-                try layer.routed.encodeOnGPU(
-                    on: command, encoder: &encoder,
-                    xHBuf: scratch.normBuf, yHBuf: scratch.moeOutBuf,
-                    rows: rows, layerIndex: idx, scratch: scratch.moeScratch,
-                    strategy: strategy)
-
-                guard let encAfter = encoder else { throw AdaptiveError("missing CompactMoE post-router encoder") }
-                let hasShared = layer.sharedGateUp != nil && layer.sharedDown != nil
-                if let sGU = layer.sharedGateUp, let sDn = layer.sharedDown {
-                    try mpp.encodeProjection(
-                        on: encAfter, input: scratch.normBuf, rows: rows,
-                        target: .packed(sGU), output: scratch.sharedGateUpBuf,
-                        preferExactRowParity: preferExactRowParity)
-                    kernels.encodeSwiGLUConcat(
-                        on: encAfter, gateUp: scratch.sharedGateUpBuf,
-                        gateBias: nil, upBias: nil, output: scratch.sharedActBuf,
-                        rows: rows, width: layer.sharedHiddenWidth)
-                    try mpp.encodeProjection(
-                        on: encAfter, input: scratch.sharedActBuf, rows: rows,
-                        target: .packed(sDn), output: scratch.sharedOutBuf,
-                        preferExactRowParity: preferExactRowParity)
-                }
-                try layer.routed.encodeResidualAdd(
-                    on: encAfter, residual: scratch.xBuf, moeOut: scratch.moeOutBuf,
-                    sharedOut: hasShared ? scratch.sharedOutBuf : nil,
-                    gateWeight: layer.sharedExpertGateBuf?.buffer,
-                    norm2: scratch.normBuf, rows: rows, width: modelWidth)
-            }
-
+            try encodeLayersAndFinalNorm(
+                on: command, encoder: &encoder, kernels: kernels,
+                tokens: tokens, at: startPosition, kvCaches: kvCaches, scratch: scratch,
+                preferExactRowParity: preferExactRowParity, strategy: strategy)
             guard let finalEnc = encoder else { throw AdaptiveError("missing CompactMoE final encoder") }
-            try kernels.encodeRMSNorm(
-                on: finalEnc, input: scratch.xBuf, gain: finalNormBuf.buffer,
-                output: scratch.normBuf, rows: rows, width: modelWidth, epsilon: rmsNormEps)
             let logitStartOffset = (rows - outRows) * modelWidth * 2
             try mpp.encodeProjection(
                 on: finalEnc, input: scratch.normBuf, inputOffset: logitStartOffset, rows: outRows,
-                target: .packed(lmHead), output: scratch.logitsBuf, outputOffset: 0,
+                target: .packed(lmHead), output: logitsBuf, outputOffset: 0,
                 preferExactRowParity: preferExactRowParity)
             finalEnc.endEncoding()
             encoder = nil
@@ -1108,19 +1177,8 @@ public final class CompactMoEDecoder: Sendable {
         try require(scratch.moeScratch.invalidBuf.contents().load(as: UInt32.self) == 0, "non-finite CompactMoE GPU output")
         for kv in kvCaches { kv.commitLength(startPosition + rows) }
 
-        let metaPtr = scratch.moeScratch.uniqueMetaBuf.contents().assumingMemoryBound(to: UInt32.self)
-        var totalUnique = 0
-        var totalSel = 0
-        var totalBytes = 0
-        for (idx, layer) in layers.enumerated() {
-            let u = Int(metaPtr[idx * 2])
-            let s = Int(metaPtr[idx * 2 + 1])
-            totalUnique += u
-            totalSel += s
-            totalBytes += u * layer.routed.bytesPerExpert
-        }
-
-        let ptr = scratch.logitsBuf.contents().assumingMemoryBound(to: Float16.self)
+        let telemetry = readUniqueTelemetry(from: scratch)
+        let ptr = logitsBuf.contents().assumingMemoryBound(to: Float16.self)
         var outLogits = [[Float]]()
         outLogits.reserveCapacity(outRows)
         for r in 0..<outRows {
@@ -1129,7 +1187,70 @@ public final class CompactMoEDecoder: Sendable {
             for c in 0..<vocabSize { row[c] = Float(ptr[base + c]) }
             outLogits.append(row)
         }
-        return (outLogits, totalUnique, totalSel, totalBytes)
+        return (outLogits, telemetry.unique, telemetry.selections, telemetry.bytes)
+    }
+
+    /// Zero-readback single-command-buffer GPU-resident greedy forward:
+    /// runs device-side `lm_head` argmax and reads back ONLY `outRows * 4` bytes
+    /// (zero vocab-sized logits buffer allocation or CPU readback).
+    func forwardGPUGreedy(
+        tokens: [Int],
+        at startPosition: Int,
+        kvCaches: [CompactGPUKVLayer],
+        scratch: GPUScratch,
+        neededTokenRows: Int? = nil,
+        preferExactRowParity: Bool = true,
+        strategy: QuantizedMetalExperts.ExecutionStrategy = .automatic
+    ) throws -> (tokens: [Int], uniqueExperts: Int, selections: Int, logicalRoutedWeightBytes: Int) {
+        guard let kernels = gpuKernels else {
+            throw AdaptiveError("CompactMoEDecoder GPU-resident pipeline unavailable")
+        }
+        try require(kvCaches.count == layers.count && !tokens.isEmpty, "invalid CompactMoEDecoder forwardGPUGreedy args")
+        let rows = tokens.count
+        let outRows = min(rows, max(1, neededTokenRows ?? rows))
+        try require(startPosition >= 0 && startPosition + rows <= context, "CompactMoEDecoder forwardGPUGreedy exceeds context")
+        for kv in kvCaches {
+            try require(kv.length == startPosition, "inconsistent CompactMoEDecoder GPU KV length")
+            try kv.ensureCapacity(for: startPosition + rows)
+        }
+        try scratch.ensureRowsCapacity(rows)
+        try scratch.ensureArgmaxCapacity(rows: outRows)
+        scratch.moeScratch.clearMeta()
+
+        let command = try metal.commandBuffer()
+        var encoder: (any MTLComputeCommandEncoder)? = command.makeComputeCommandEncoder()
+        guard encoder != nil else { throw AdaptiveError("no CompactMoE GPU compute encoder") }
+
+        do {
+            try encodeLayersAndFinalNorm(
+                on: command, encoder: &encoder, kernels: kernels,
+                tokens: tokens, at: startPosition, kvCaches: kvCaches, scratch: scratch,
+                preferExactRowParity: preferExactRowParity, strategy: strategy)
+            guard let finalEnc = encoder else { throw AdaptiveError("missing CompactMoE final encoder") }
+            let logitStartOffset = (rows - outRows) * modelWidth * 2
+            try mpp.encodeLMHeadArgmaxBatch(
+                on: finalEnc, hidden: scratch.normBuf, hiddenOffset: logitStartOffset, rows: outRows,
+                target: .packed(lmHead),
+                partialVals: scratch.partialValsBuf, partialIds: scratch.partialIdsBuf,
+                outIds: scratch.outIdsBuf, outIdsOffset: 0,
+                preferExactRowParity: preferExactRowParity)
+            finalEnc.endEncoding()
+            encoder = nil
+        } catch {
+            encoder?.endEncoding()
+            throw error
+        }
+
+        try metal.finish(command)
+        try require(scratch.moeScratch.invalidBuf.contents().load(as: UInt32.self) == 0, "non-finite CompactMoE GPU output")
+        for kv in kvCaches { kv.commitLength(startPosition + rows) }
+
+        let telemetry = readUniqueTelemetry(from: scratch)
+        let idPtr = scratch.outIdsBuf.contents().assumingMemoryBound(to: UInt32.self)
+        var outTokens = [Int]()
+        outTokens.reserveCapacity(outRows)
+        for r in 0..<outRows { outTokens.append(Int(idPtr[r])) }
+        return (outTokens, telemetry.unique, telemetry.selections, telemetry.bytes)
     }
 
     func forward(
@@ -1213,12 +1334,14 @@ public final class CompactMoEDecoder: Sendable {
 }
 
 /// Stateful GPU-resident (single `MTLCommandBuffer` per step) speculative target
-/// verifier backed by Q4 `CompactMoEDecoder` with FP16 KV and `O(1)` rollback.
+/// verifier backed by Q4 `CompactMoEDecoder` with FP16/INT8 KV, `O(1)` rollback,
+/// and zero-readback device-side `lm_head` argmax for greedy verification.
 /// Falls back cleanly to `PagedKV` if the GPU-resident pipeline is unavailable.
 public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
     public nonisolated let backend: Backend = .metal
     public nonisolated let stopTokens: Set<Int>
     public let model: CompactMoEDecoder
+    public let kvPrecision: KVStoragePrecision
 
     private let budget: MemoryBudget
     private let gpuCaches: [CompactGPUKVLayer]?
@@ -1235,10 +1358,12 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
 
     public init(
         model: CompactMoEDecoder,
+        kvPrecision: KVStoragePrecision = .float16,
         pageSize: Int = 16,
         budgetBytes: Int = 256 * 1024 * 1024
     ) throws {
         self.model = model
+        self.kvPrecision = kvPrecision
         self.stopTokens = model.stopTokens
         let localBudget = try MemoryBudget(bytes: budgetBytes)
         self.budget = localBudget
@@ -1246,7 +1371,7 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
             self.gpuCaches = try (0..<model.layers.count).map { _ in
                 try CompactGPUKVLayer(
                     attention: model.attention, limit: model.context, window: nil,
-                    precision: .float16, metal: model.metal, budget: localBudget)
+                    precision: kvPrecision, metal: model.metal, budget: localBudget)
             }
             self.gpuScratch = try CompactMoEDecoder.GPUScratch(model: model, initialRows: 16)
             self.cpuCaches = nil
@@ -1256,7 +1381,7 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
             self.cpuCaches = try (0..<model.layers.count).map { _ in
                 try PagedKV(
                     attention: model.attention, pageSize: pageSize,
-                    limit: model.context, budget: localBudget, precision: .float16)
+                    limit: model.context, budget: localBudget, precision: kvPrecision)
             }
         }
     }
@@ -1379,8 +1504,63 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
         return (rows, telemetry)
     }
 
+    public func verifyBatchGreedyDetailed(
+        prefix: [Int], draftTokens: [Int]
+    ) async throws -> (tokens: [Int], telemetry: SpeculativeVerificationTelemetry?) {
+        guard let gpuCaches, let gpuScratch else {
+            let (rows, telemetry) = try await verifyBatchDetailed(prefix: prefix, draftTokens: draftTokens)
+            return (rows.map(Self.argmax), telemetry)
+        }
+        try require(!prefix.isEmpty, "empty CompactMoE speculative prefix")
+        let full = prefix + draftTokens
+        try require(full.count <= model.context, "CompactMoE verification exceeds context limit")
+
+        var lcp = 0
+        let commonLimit = min(cachedTokens.count, prefix.count)
+        while lcp < commonLimit && cachedTokens[lcp] == prefix[lcp] { lcp += 1 }
+        let keep = min(lcp, prefix.count - 1)
+        let neededCount = draftTokens.count + 1
+
+        let res: (tokens: [Int], uniqueExperts: Int, selections: Int, logicalRoutedWeightBytes: Int)
+        do {
+            if keep > 0 && gpuCaches.allSatisfy({ $0.canRollback(to: keep) }) {
+                if keep < cachedTokens.count { rollbackCount += 1 }
+                for kv in gpuCaches { try kv.rollback(to: keep) }
+                let suffix = Array(full[keep...])
+                res = try model.forwardGPUGreedy(
+                    tokens: suffix, at: keep, kvCaches: gpuCaches, scratch: gpuScratch,
+                    neededTokenRows: neededCount, preferExactRowParity: true)
+                totalTokensComputed += suffix.count
+            } else {
+                for kv in gpuCaches { kv.reset() }
+                res = try model.forwardGPUGreedy(
+                    tokens: full, at: 0, kvCaches: gpuCaches, scratch: gpuScratch,
+                    neededTokenRows: neededCount, preferExactRowParity: true)
+                totalTokensComputed += full.count
+            }
+            gpuCommandBuffersSubmitted += 1
+            cachedTokens = full
+        } catch {
+            reset()
+            throw error
+        }
+
+        totalUniqueExperts += res.uniqueExperts
+        totalSelections += res.selections
+        totalLogicalRoutedWeightBytes += res.logicalRoutedWeightBytes
+
+        let telemetry = SpeculativeVerificationTelemetry(
+            uniqueExperts: res.uniqueExperts,
+            selections: res.selections,
+            logicalRoutedWeightBytes: res.logicalRoutedWeightBytes,
+            expertLayers: model.layers.count,
+            topK: model.topK,
+            totalExperts: model.expertCount)
+        return (res.tokens, telemetry)
+    }
+
     /// Reference single-token autoregressive greedy decode on the exact same
-    /// Q4 `CompactMoEDecoder` + GPU-resident FP16 KV (`γ = 0`).
+    /// Q4 `CompactMoEDecoder` + GPU-resident FP16/INT8 KV (`γ = 0`, zero-readback GPU argmax).
     public func generateGreedyAR(
         prompt: [Int], maximumTokens: Int
     ) throws -> (tokens: [Int], elapsedMS: Double, uniqueExperts: Int, logicalBytes: Int, layerCalls: Int) {
@@ -1400,19 +1580,19 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
             let arCaches = try (0..<model.layers.count).map { _ in
                 try CompactGPUKVLayer(
                     attention: model.attention, limit: model.context, window: nil,
-                    precision: .float16, metal: model.metal, budget: arBudget)
+                    precision: kvPrecision, metal: model.metal, budget: arBudget)
             }
             let arScratch = try CompactMoEDecoder.GPUScratch(model: model, initialRows: max(16, prompt.count))
-            var res = try model.forwardGPU(
+            var res = try model.forwardGPUGreedy(
                 tokens: prompt, at: 0, kvCaches: arCaches, scratch: arScratch,
-                neededLogitRows: 1, preferExactRowParity: true)
+                neededTokenRows: 1, preferExactRowParity: true)
             while emitted.count < maximumTokens {
-                let next = Self.argmax(res.logits[0])
+                let next = res.tokens[0]
                 emitted.append(next)
                 if stopTokens.contains(next) || emitted.count == maximumTokens { break }
-                res = try model.forwardGPU(
+                res = try model.forwardGPUGreedy(
                     tokens: [next], at: pos, kvCaches: arCaches, scratch: arScratch,
-                    neededLogitRows: 1, preferExactRowParity: true)
+                    neededTokenRows: 1, preferExactRowParity: true)
                 pos += 1
                 dUnique += res.uniqueExperts
                 dBytes += res.logicalRoutedWeightBytes
@@ -1422,7 +1602,7 @@ public actor CompactMoESpeculativeTarget: SpeculativeTargetModel {
             let arCaches = try (0..<model.layers.count).map { _ in
                 try PagedKV(
                     attention: model.attention, pageSize: 16,
-                    limit: model.context, budget: arBudget, precision: .float16)
+                    limit: model.context, budget: arBudget, precision: kvPrecision)
             }
             var res = try model.forward(tokens: prompt, at: 0, kvCaches: arCaches)
             let vocab = model.vocabSize

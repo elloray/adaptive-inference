@@ -671,3 +671,53 @@ private func cpuMoEReference(
         #expect(rA.logits == rB.logits)
     }
 }
+
+@Test func compactMoEGPUArgmaxMatchesFullLogitsAndInt8KVParity() async throws {
+    guard let metal = try? MetalExecutor() else { return }
+    let model = try CompactMoEDecoder.makeSynthetic(
+        layers: 2, modelWidth: 64, expertHidden: 64, expertCount: 8, topK: 2,
+        sharedHidden: 64, heads: 4, kvHeads: 2, vocabSize: 4096, context: 64,
+        groupSize: 64, seed: 999, metal: metal)
+    guard model.supportsGPUResidentPipeline else { return }
+
+    let prefix = [3, 17, 42, 100, 3, 17]
+    let fullTarget = try CompactMoESpeculativeTarget(model: model, kvPrecision: .float16)
+    let greedyTarget = try CompactMoESpeculativeTarget(model: model, kvPrecision: .float16)
+
+    for w in [1, 5, 8] {
+        await fullTarget.reset()
+        await greedyTarget.reset()
+        let draft = (0..<(w - 1)).map { ($0 * 13 + 7) % model.vocabSize }
+        let (rows, _) = try await fullTarget.verifyBatchDetailed(prefix: prefix, draftTokens: draft)
+        let (gpuIds, _) = try await greedyTarget.verifyBatchGreedyDetailed(prefix: prefix, draftTokens: draft)
+        let cpuIds = rows.map { row in
+            var bestI = 0
+            var bestV = -Float.infinity
+            for i in row.indices where row[i] > bestV { bestV = row[i]; bestI = i }
+            return bestI
+        }
+        #expect(gpuIds == cpuIds, "GPU zero-readback argmax diverged at W=\(w)")
+    }
+
+    // INT8 GPU KV: 100% bit-exact AR == SD parity with rollbacks & SuffixNGramDraft.
+    let i8Target = try CompactMoESpeculativeTarget(model: model, kvPrecision: .int8)
+    let arI8 = try await i8Target.generateGreedyAR(prompt: prefix, maximumTokens: 20)
+    #expect(arI8.tokens.count == 20)
+
+    await i8Target.reset(); await i8Target.resetCounters()
+    let schedDec = try HeterogeneousSpeculativeDecoder(
+        draft: CompactScheduledDraft(oracle: arI8.tokens, promptLen: prefix.count, vocab: model.vocabSize, pattern: [true, true, false]),
+        target: i8Target, maxDraftTokens: 5, moePolicy: MoEHorizonPolicy())
+    let schedGen = try await schedDec.generate(prompt: prefix, maximumTokens: 20)
+    #expect(schedGen.tokens == arI8.tokens)
+    #expect(await i8Target.rollbackCount > 0)
+    #expect(await i8Target.gpuCommandBuffersSubmitted == schedGen.totalTargetCalls)
+
+    await i8Target.reset(); await i8Target.resetCounters()
+    let ngDec = try HeterogeneousSpeculativeDecoder(
+        draft: SuffixNGramDraft(maxNGramOrder: 4), target: i8Target,
+        maxDraftTokens: 5, moePolicy: MoEHorizonPolicy())
+    let ngGen = try await ngDec.generate(prompt: prefix, maximumTokens: 20)
+    #expect(ngGen.tokens == arI8.tokens)
+    #expect(await i8Target.gpuCommandBuffersSubmitted == ngGen.totalTargetCalls)
+}
